@@ -1,5 +1,6 @@
 """Fixed FOMC navigation without credentials, arbitrary URLs or approval."""
 import copy
+from fractions import Fraction
 import socket
 import tempfile
 import unittest
@@ -12,7 +13,8 @@ from researchhelper.engine import ResearchAgent
 from researchhelper.contracts import ContractError, fingerprint
 from researchhelper.evidence import EvidenceCollector, data_request_contract
 from researchhelper.official_sources import (article_url, catalogue_url, parse_catalogue,
-    release_choices, validate_request, validate_original)
+    release_choices, validate_request, validate_original, fomc_rate_statement, fomc_statement_release_clock,
+    fomc_statement_requests)
 from researchhelper.output_schema import _planned_request_schemas, _matches
 from researchhelper.reasoning import extractable_source_views
 
@@ -44,6 +46,30 @@ class FOMCOfficialChannelTests(unittest.TestCase):
 
     def test_new_tasks_have_policy_channel_version(self):
         self.assertEqual(self.task.get('official_policy_channels_version'), 1)
+
+    def test_decision_with_preamble_and_mixed_number_typography_keeps_original_offsets(self):
+        day = '2025-12-10'
+        record = dict(source='official', operation='release_original', snapshot=dict(official_origin=dict(path_date_hint=day,
+            url='https://www.federalreserve.gov/newsevents/pressreleases/monetary20251210a.htm')))
+        parts = [
+            dict(locator='段落1', text='December 10, 2025'),
+            dict(locator='段落2', text='Federal Reserve issues FOMC statement'),
+            dict(locator='段落3', text='For release at 2:00 p.m. EST'),
+            dict(locator='段落4', text='In support of its goals and in light of the shift in the balance of risks, '
+                'the Committee decided to lower the target range for the federal funds rate '
+                'by 1/4 percentage point to 3-1/2 to 3‑3/4 percent. The Committee will assess incoming data.'),
+        ]
+        statement = fomc_rate_statement(record, parts)
+        self.assertIsNotNone(statement)
+        self.assertEqual(statement['rates'], (Fraction(7, 2), Fraction(15, 4)))
+        self.assertEqual(statement['part_index'], 3)
+        self.assertTrue(parts[3]['text'][statement['start']:statement['end']].endswith('3‑3/4 percent.'))
+        self.assertEqual(fomc_statement_release_clock(record, statement, parts)['scheduled_at'],
+                         '2025-12-10T14:00:00-05:00')
+        dissent = dict(locator='段落4', text='A member preferred to lower the target range '
+                                            'for the federal funds rate to 3-1/2 to 3‑3/4 percent.')
+        self.assertIsNone(fomc_rate_statement(record, [*parts[:3], dissent]))
+        self.assertIsNone(fomc_rate_statement(record, [*parts, dict(parts[3], locator='段落5')]))
 
     def test_only_pinned_fomc_statement_paths_are_accepted(self):
         self.assertEqual(article_url(URL, channel='fed_fomc'), URL)
@@ -102,6 +128,21 @@ class FOMCOfficialChannelTests(unittest.TestCase):
         self.assertEqual(record['source_check'], '待核验')
         self.assertEqual(len(extractable_source_views(self.task)), 1)
         self.assertFalse(self.task['evidence'] or self.task['calculations'])
+
+    def test_retained_statement_does_not_complete_current_version_acquisition(self):
+        self.catalogue()
+        choice = release_choices(self.task)[0]
+        parameters = {key: choice[key] for key in ('catalog_id', 'release_id')}
+        selection = dict(dates=('2026-09-16',), previous=False, compare=False)
+        with patch('researchhelper.source_transport.official_html', return_value=ORIGINAL):
+            latest = self.collector.external(self.task, 'official', 'release_original', parameters, {})
+        self.task['source_records'].append(latest)
+        self.assertEqual(fomc_statement_requests(self.task, selection), [])
+        self.task.update(research_mode='current')
+        latest['retained_from_version'] = 1
+        requests = fomc_statement_requests(self.task, selection)
+        self.assertEqual([(item['operation'], item['parameters']) for item in requests],
+                         [('release_original', parameters)])
 
     def test_strict_schema_keeps_channel_and_page_correlated(self):
         schemas = _planned_request_schemas(self.task)
