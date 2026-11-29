@@ -100,8 +100,10 @@ class ClientReportAudienceTests(unittest.TestCase):
                         excerpt = tree.get_element_by_id(link.get('href')[1:])
                         self.assertEqual(excerpt.xpath('./p[not(@class)]/text()'),[cited])
                         self.assertEqual(excerpt.xpath('./p[@class="figure-source"]/text()'),['段落2'])
-                        risk_target = 'logic-1' if profile == 'detailed' else 'risk'
-                        self.assertIn('比较采用同一收入定义。',tree.get_element_by_id(risk_target).text_content())
+                        risk = tree.get_element_by_id('risk')
+                        self.assertEqual(risk.text_content().count('比较采用同一收入定义。'), 1)
+                        self.assertNotIn('比较采用同一收入定义。',tree.get_element_by_id('logic-1').text_content())
+                        self.assertEqual(risk.xpath('following-sibling::*[not(self::footer)]'), [])
                         self.assertIn('用户提供材料',tree.xpath('//main/footer/p')[0].text_content())
                         self.assertNotIn(private_page,page)
                         self.assertNotIn(private_tail,page)
@@ -134,7 +136,7 @@ class ClientReportAudienceTests(unittest.TestCase):
         tree=html.document_fromstring(detail['html']);text=''.join(tree.xpath('//main//text()'))
         self.assertEqual(client['document']['content_hash'],detail['document']['content_hash'])
         self.assertEqual(client['document']['dataset'],detail['document']['dataset'])
-        for word in ('内部口径核验备注。','仅内部保存的接口诊断。','10000000000','数据依据','反证与验证条件'):
+        for word in ('内部口径核验备注。','仅内部保存的接口诊断。','10000000000','数据依据','风险提示'):
             self.assertIn(word,text)
         self.assertTrue(tree.xpath('//*[@data-logic-detail="logic-1"]'))
         self.assertTrue(tree.xpath('//main//table'))
@@ -143,8 +145,14 @@ class ClientReportAudienceTests(unittest.TestCase):
         content=deepcopy(self.content);content['draft']['risks']=[]
         from researchhelper.contracts import fingerprint
         content['content_hash']=fingerprint({k:v for k,v in content.items() if k!='content_hash'})
-        tree=html.document_fromstring(design(content,ROOT)['html'])
-        for logic in content['draft']['logics']:self.assertIn(logic['risk'],''.join(tree.xpath('//main//*[@id="risk"]//text()')))
+        for profile in ('standard', 'detailed'):
+            with self.subTest(profile=profile):
+                tree = html.document_fromstring(design(content, ROOT, profile=profile)['html'])
+                risk = tree.get_element_by_id('risk')
+                self.assertEqual(risk.xpath('following-sibling::*[not(self::footer)]'), [])
+                for index, logic in enumerate(content['draft']['logics'], 1):
+                    self.assertIn(logic['risk'], risk.text_content())
+                    self.assertNotIn(logic['risk'], tree.get_element_by_id('logic-'+str(index)).text_content())
 
     def test_current_draft_deduplicates_risks_without_losing_scope_or_evidence(self):
         from researchhelper.contracts import fingerprint
@@ -168,8 +176,8 @@ class ClientReportAudienceTests(unittest.TestCase):
                 main = tree.xpath('//main')[0].text_content()
                 for index, risk in enumerate((first, second, third), 1):
                     self.assertEqual(main.count(risk), 1)
-                    target = f'logic-{index}' if profile == 'detailed' else 'risk'
-                    self.assertIn(risk, tree.get_element_by_id(target).text_content())
+                    self.assertIn(risk, tree.get_element_by_id('risk').text_content())
+                    self.assertNotIn(risk, tree.get_element_by_id(f'logic-{index}').text_content())
                 self.assertEqual(main.count(distinct), 1)
                 self.assertEqual(main.count(extra), 1)
                 self.assertIn(extra, tree.get_element_by_id('risk').text_content())
@@ -178,6 +186,34 @@ class ClientReportAudienceTests(unittest.TestCase):
                 expected = ('numeric_text' if profile == 'standard' else 'numeric_table', 'numeric_text', 'numeric')
                 self.assertEqual(tuple(row['status'] for row in coverage.values()), expected)
                 self.assertEqual(set(coverage['logic-2']['data_refs']), {'D3', 'D6'})
+                self.assertEqual(canonical(content), before)
+
+    def test_adverse_condition_moves_without_removing_the_opportunity_or_workpaper(self):
+        from researchhelper.contracts import fingerprint
+
+        content = deepcopy(self.content)
+        logic = content['draft']['logics'][0]
+        upside = '若回款继续改善，利润表现可能更稳'
+        trigger = '若主要客户延后付款，则判断失效'
+        internal_trigger = '若应收融资中断，则判断被推翻'
+        logic['analysis'] = upside + '，' + trigger + '。历史订单仍可核对。'
+        logic['workpaper_notes'].append('内部约定以月报复核。风险：' + internal_trigger + '。')
+        content['content_hash'] = fingerprint({key: val for key, val in content.items() if key != 'content_hash'})
+        before = canonical(content)
+        for profile in ('standard', 'detailed'):
+            with self.subTest(profile=profile):
+                result = design(content, ROOT, profile=profile)
+                tree = html.document_fromstring(result['html'])
+                paper = tree.get_element_by_id('logic-1').text_content()
+                risk = tree.get_element_by_id('risk')
+                self.assertIn(upside + '。', paper)
+                self.assertIn('历史订单仍可核对。', paper)
+                self.assertNotIn(trigger, paper)
+                self.assertNotIn(internal_trigger, paper)
+                self.assertEqual(risk.text_content().count(trigger), 1)
+                self.assertEqual(internal_trigger in risk.text_content(), profile == 'detailed')
+                self.assertEqual('内部约定以月报复核。' in paper, profile == 'detailed')
+                self.assertEqual(tree.xpath('//aside[@class="report-toc"]//a/@href')[-1], '#risk')
                 self.assertEqual(canonical(content), before)
 
     def test_normalizer_retains_workpaper_notes_but_rejects_nontext(self):
