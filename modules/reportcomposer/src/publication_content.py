@@ -53,6 +53,131 @@ _CLIENT_STANDALONE_FILLER = re.compile(
     r'其余口径(?:仍)?待核验)[。！？]?')
 _CLIENT_RENDERING_NOTE = re.compile(r'(?:折线图|图表)(?:可)?(?:按|用|使用)[^。！？\n]*(?:复现|绘制|生成)[^。！？\n]*[。！？]?')
 _CLIENT_SENTENCE = re.compile(r'[^。！？\n]+[。！？]?')
+_CLIENT_CLAUSE = re.compile(r'(?P<body>[^，；。！？\n]+)(?P<end>[，；。！？]|$)?')
+_VALUATION_STATUS = (
+    r'(?:估值(?:数据|读数|序列)?\s*(?:缺失|缺项|未(?:取得|获得|获取)|尚未(?:取得|获得|获取))|'
+    r'(?:无法|暂不)判断(?:估值|市盈率|市净率|PE|PB))'
+)
+_CLIENT_STATUS = re.compile(
+    _VALUATION_STATUS
+    + r'|(?:数据|读数|原件|结论|分析|金额单位|计量单位)(?:尚|仍)?(?:未审核|未核验|未核实|未确认|待核对|待复核|'
+      r'未(?:取得|获得|获取))|缺少可核对的(?:读数|依据)'
+      r'|(?:未(?:取得|获得|获取|提取)|待补齐)(?:相关|所需)?(?:数据|读数|行情)'
+      r'|(?:金额|原始|财务金额|成交额|成交量)(?:计量)?单位(?:尚)?(?:未明确|未核实|未确认|待核对)'
+      r'|(?:报告|稿件)(?:状态为?)?(?:尚)?(?:未审核|待验证|待复核)'
+      r'|^(?:因此)?该逻辑不依赖估值修复$|^不给出估值修复空间$'
+)
+_REPEATED_DATE = re.compile(r'(?P<iso>\d{4}-(?P<month>\d{2})-(?P<day>\d{2}))'
+                            r'(?P<repeat>(?P<cn_month>\d{1,2})月(?P<cn_day>\d{1,2})日)')
+_RISK_LABEL = re.compile(r'^\s*(?:风险(?:提示|因素)?|失效条件|反证条件)[：:]\s*')
+_RISK_BREAK = re.compile(r'[。！？；;\n]|[，,](?=\s*(?:若|如果|一旦|否则|反之|风险[：:]|失效条件[：:]))')
+_INVALIDATION = re.compile(r'^(?:否则|条件不成立)|(?:^(?:若|如果|一旦|反之)|则)'
+                           r'[^，。！？；]{0,90}(?:判断失效|逻辑失效|观点失效|策略失效|复核失效|确认失败|判断被推翻)')
+_GENERIC_INVALIDATION = re.compile(r'[，,]?则(?:判断|复核)失效$')
+
+
+def _risk_clauses(text):
+    start = 0
+    for boundary in _RISK_BREAK.finditer(text):
+        yield start, boundary.end(), text[start:boundary.start()], boundary[0]
+        start = boundary.end()
+    if start < len(text):
+        yield start, len(text), text[start:], ''
+
+
+def _risk_key(text):
+    return _RISK_LABEL.sub('', text).strip('。！？；，.,; \t\r\n')
+
+
+def _risk_comparison_key(text):
+    key = _risk_key(text)
+    return _GENERIC_INVALIDATION.sub('则判断失效', key.removeprefix('若')) if _GENERIC_INVALIDATION.search(key) else key
+
+
+def risk_clause_keys(statements):
+    return {key for text in statements if isinstance(text, str)
+            for _, _, clause, _ in _risk_clauses(text) if (key := _risk_key(clause))}
+
+
+def draft_risk_statements(draft):
+    return [*draft.get('risks', ()), *(logic.get('risk', '') for logic in draft.get('logics', ()))]
+
+
+def _replace_prose_span(value, links, span, replacement):
+    start, end = span
+    step = len(replacement) - (end - start)
+    retained = []
+    for link in links:
+        if link['end'] <= start:
+            retained.append(link)
+        elif link['start'] >= end:
+            retained.append(dict(link, start=link['start'] + step, end=link['end'] + step))
+    return value[:start] + replacement + value[end:], retained
+
+
+def split_report_risks(value, known_risks, links=()):
+    """Move explicit risks and clear invalidation clauses while retaining other prose bindings."""
+    edits, moved = [], []
+    for start, end, clause, boundary in _risk_clauses(value):
+        key = _risk_key(clause)
+        if not key or (key not in known_risks and not _RISK_LABEL.match(clause) and not _INVALIDATION.search(key)):
+            continue
+        if key not in known_risks:
+            moved.append(key + (boundary if boundary in ('。', '！', '？') else '。'))
+        edits.append(((start, end), boundary if boundary in ('。', '！', '？', '\n') else ''))
+    if not edits:
+        return value, list(links), moved
+    retained = list(links)
+    for span, replacement in reversed(edits):
+        value, retained = _replace_prose_span(value, retained, span, replacement)
+    separators = r'[，,；;]+(?=[。！？]|\n|$)|(?:(?<=\n)|^)[。！？，,；;]+|(?<=[。！？])[。]+'
+    for match in reversed(list(re.finditer(separators, value))):
+        value, retained = _replace_prose_span(value, retained, match.span(), '')
+    return value, retained, moved
+
+
+def distinct_report_risks(statements, moved=()):
+    unique = {}
+    for text in statements:
+        if isinstance(text, str) and (key := _risk_key(text)):
+            unique.setdefault(key, _RISK_LABEL.sub('', text).strip())
+    result = list(unique.values())
+    covered = {_risk_comparison_key(clause) for clause in risk_clause_keys(result)}
+    for text in moved:
+        key = _risk_comparison_key(text)
+        if key and key not in covered:
+            result.append(text)
+            covered.add(key)
+    return result
+
+
+def _client_status_edits(text, section):
+    if section == 'heading':
+        suffix = re.search(r'[，；]?(?:但|且)?' + _VALUATION_STATUS + r'[^。！？]*$', text)
+        if suffix:
+            yield suffix.span(), ''
+        return
+    for clause in _CLIENT_CLAUSE.finditer(text):
+        body, end = clause['body'].strip(), clause['end']
+        if _CLIENT_STATUS.search(body):
+            # Drop the affected clause as a unit. Erasing the warning alone
+            # would turn a qualified or unsupported reading into a fact.
+            yield clause.span(), end if end in ('。', '！', '？') else ''
+        elif re.fullmatch(r'同比与比率以计量口径一致为比较前提', body):
+            yield clause.span('body'), '披露口径发生变化时，跨期财务比较需重新评估'
+        elif re.fullmatch(r'\d{1,2}月\d{1,2}日量价(?:均)?为(?:本)?区间高点', body):
+            # Price and turnover can peak on different dates. A combined
+            # superlative without separate readings supplies neither fact.
+            yield clause.span(), end if end in ('。', '！', '？') else ''
+
+
+def _client_calculation_mentions(text, ids):
+    if not ids:
+        return
+    for match in re.finditer(r'(?<![A-Za-z0-9])(?P<id>A[1-9]\d*)\s*(?:为|等于|[=＝])\s*'
+                             r'(?=[+\-−]?\d)', text):
+        if match['id'] in ids:
+            yield match.span()
 
 
 def _filler_spans(text):
@@ -263,23 +388,14 @@ def draft_logic_heading(organization, index, title):
     return prefix + numeral + '：' + title
 
 
-def client_research_text(value, links=(), *, hide_unverified_amounts=False, editorial=False):
+def client_research_text(value, links=(), *, hide_unverified_amounts=False, editorial=False,
+                         section=None, calculation_ids=()):
     """Project editorial notes out of a client paragraph and remap evidence links."""
     projected = list(links)
 
     def apply(span, replacement):
         nonlocal value, projected
-        start, end = span
-        step = len(replacement) - (end - start)
-        retained = []
-        for link in projected:
-            first, last = link['start'], link['end']
-            if last <= start:
-                retained.append(link)
-            elif first >= end:
-                retained.append(dict(link, start=first + step, end=last + step))
-        value = value[:start] + replacement + value[end:]
-        projected = retained
+        value, projected = _replace_prose_span(value, projected, span, replacement)
 
     for match in reversed(list(_EDITORIAL_SENTENCE.finditer(value))):
         apply(match.span(), '')
@@ -299,6 +415,18 @@ def client_research_text(value, links=(), *, hide_unverified_amounts=False, edit
         for first, last in reversed(list(_filler_spans(value))):
             if not any(link['start'] < last and link['end'] > first for link in projected):
                 apply((first, last), '')
+    if section:
+        for match in reversed(list(_REPEATED_DATE.finditer(value))):
+            if (int(match['month']), int(match['day'])) == (int(match['cn_month']), int(match['cn_day'])):
+                apply(match.span('repeat'), '')
+        for span in reversed(list(_client_calculation_mentions(value, set(calculation_ids)))):
+            apply(span, '')
+        for span, replacement in reversed(list(_client_status_edits(value, section))):
+            apply(span, replacement)
+        for match in reversed(list(re.finditer(r'作为本次设定的待验证观察条件(?:，不是已验证支撑位)?', value))):
+            apply(match.span(), '作为量价观察参考')
+        for match in reversed(list(re.finditer(r'[，；]+(?=[。！？]|\n|$)|(?:(?<=\n)|^)[，；。！？]+|(?<=[。！？])[。]+', value))):
+            apply(match.span(), '')
     return value, projected
 
 
@@ -619,6 +747,8 @@ def observation_presentation(row):
         if value is not None:
             shown = _valuation_label(value) or shown
     unit = observation_unit(row)
+    if unit == '点' and type(row.get('value')) in (int, float) and abs(row['value']) >= 1:
+        shown = f"{row['value']:,.2f}".rstrip('0').rstrip('.')
     return dict(value=shown, period=reader_period_label(row.get('period', '')),
                 unit='未确认' if unit == '原始单位待核对' else unit)
 
@@ -901,7 +1031,7 @@ def _peer_profit_detail_blocks(logic, verified, target):
 def project_content(content,profile='standard',bindings=None,*,presented_data_refs=()):
     if not isinstance(profile,str) or profile not in PROFILES:raise ContractError('请选择标准报告或详细报告')
     groups={};draft=content.get('draft');bindings=bindings or {}
-    risks_at_end = bool(draft) and draft_risks_at_end(content)
+    known_risks = risk_clause_keys(draft_risk_statements(draft)) if draft else set()
     scope_labels=financial_scope_labels(content,draft.get('facts',[]) if draft else content.get('evidence',[]))
     if profile=='detailed':
         facts={r['id']:r for r in (draft.get('facts',[]) if draft else content.get('evidence',[]))}
@@ -1028,22 +1158,22 @@ def project_content(content,profile='standard',bindings=None,*,presented_data_re
                     output=calc.get('output',{})
                     blocks.append(dict(kind='paragraph',text='结果：'+str(calc.get('display',output.get('value','')))+str(calc.get('unit',output.get('unit','')))))
                     for block in blocks[first:]:block['calculation_ref']=calc['id']
-            notes=logic.get('workpaper_notes',[])
+            notes = [text for note in logic.get('workpaper_notes', [])
+                     if (text := split_report_risks(note, known_risks)[0].strip())]
             if notes:
                 blocks.append(dict(kind='heading',level=3,text='研究备注'))
                 blocks.extend(dict(kind='paragraph',text=note) for note in notes)
-            risk=logic.get('risk',logic.get('limitation',''))
-            if risk and not (risks_at_end or draft and draft_reading_enabled(draft)):
-                blocks.extend([dict(kind='heading',level=3,text='反证与验证条件'),dict(kind='paragraph',text=risk)])
             names=[]
             for row in rows:
                 source=source_records.get(row.get('artifact_id'),{});name=source.get('source',row.get('source',''))
                 if name:names.append(labels.get(source.get('id'),source_label(name)))
             if names:blocks.extend([dict(kind='heading',level=3,text='原始来源'),dict(kind='paragraph',text='、'.join(dict.fromkeys(names)))])
             if blocks:groups[key]=blocks
-        if draft and draft.get('workpaper_notes'):
+        summary_notes = [text for note in draft.get('workpaper_notes', [])
+                         if (text := split_report_risks(note, known_risks)[0].strip())] if draft else []
+        if summary_notes:
             groups['summary']=[dict(kind='heading',level=3,text='研究备注')]+[
-                dict(kind='paragraph',text=note) for note in draft['workpaper_notes']]
+                dict(kind='paragraph',text=note) for note in summary_notes]
         if not logics:
             shown = set(presented_data_refs)
             rows = [row for ref, row in facts.items() if ref not in shown]
