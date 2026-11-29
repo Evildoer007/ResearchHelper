@@ -14,7 +14,8 @@ import re
 from .contracts import ContractError, canonical, fingerprint, unique_json_object, validate_tracking
 from .layout import resource_directory
 from .publication_content import (source_label, publication_source_labels, calculation_title, draft_logic_heading,
-                                  draft_logic_data_refs, draft_logic_reading, draft_risks_at_end, observation_unit,
+                                  draft_logic_data_refs, draft_logic_reading, draft_risk_statements, observation_unit,
+                                  distinct_report_risks, risk_clause_keys, split_report_risks,
                                   DRAFT_EDITORIAL_POLICY, DRAFT_EDITORIAL_VERSION, DRAFT_READING_POLICY,
                                   draft_editorial_enabled, draft_reading_enabled)
 
@@ -1681,7 +1682,19 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
     visible_facts = [row for row in facts if not row.get('previous_close_for')] if scoped_points else facts
     source_labels = publication_source_labels(content)
     internal = report_profile == 'detailed'
-    risks_at_end = draft_risks_at_end(content)
+    declared_risks = draft_risk_statements(draft)
+    known_risks = risk_clause_keys(declared_risks)
+    moved_risks = []
+
+    def reading_without_risks(value, links=()):
+        reading, bindings, risks = split_report_risks(value, known_risks, links)
+        moved_risks.extend(risks)
+        return reading, bindings
+
+    if internal:
+        for item in (draft, *draft['logics']):
+            for note in (*item.get('workpaper_notes', ()), *item.get('reference_notes', ())):
+                reading_without_risks(note)
     from .event_market import asks_first_event_session, event_reading_enabled
     from .tinyshare_sources import analysis_field
 
@@ -1721,6 +1734,13 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
     withheld_amounts = ({row['id'] for row in facts if analysis_field(row) in FINANCIAL
                          and observation_unit(row) in UNKNOWN_FINANCIAL_UNITS}
                         if protect_amounts or editorial and research_paper else set())
+    if not internal:
+        withheld_amounts.update(row['id'] for row in facts if row.get('value') is None
+            or observation_unit(row) == '原始单位待核对'
+            or analysis_field(row) in ('amount', 'volume')
+            and observation_unit(row) in UNKNOWN_FINANCIAL_UNITS)
+        visible_facts = [row for row in visible_facts if row['id'] not in withheld_amounts]
+    calculation_ids = {row['id'] for row in draft.get('calculations', ())}
     published_calculations = {ref for spec in chart_specs if spec.get('coverage_kind') != 'mechanism'
                               for ref in spec.get('calculation_refs', ())}
     periods = {_sequence_day(row['period']) for row in facts} if not internal and draft.get('observed_argument_sections') else set()
@@ -1980,7 +2000,7 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
         return ' ' if before[-1:].isascii() and after[:1].isascii() else ''
 
     def public_prose(value, rows, binding=None, *, charted_lines=(), section=None, separate_lines=False,
-                     named_calculations=None, named_observations=None):
+                     named_calculations=None, named_observations=None, argument=None):
         from .numeric_integrity import _DRAFT_QUANTITY
         from .publication_content import draft_quantity_presentation
         value = str(value)
@@ -1994,9 +2014,21 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
                 if (type(start) is int and type(end) is int and 0 <= start < end <= len(value)
                         and value[start:end] == link.get('original') and (basis := quantity_basis(link))):
                     retained.append(dict(link, label=link['original'], basis=basis))
-        if project_paper or editorial:
+        if not internal:
+            # Older drafts append their structured argument to the same
+            # narrative. Present the authored paragraphs once and keep the
+            # full argument in the detailed edition.
+            suffix = '\n'.join(argument.values()) if argument else ''
+            if suffix and value.endswith('\n' + suffix):
+                prefix = value.removesuffix('\n' + suffix)
+                if prefix.strip():
+                    reading_without_risks(suffix)
+                    value = prefix
+                    retained = [link for link in retained if link['end'] <= len(value)]
+        value, retained = reading_without_risks(value, retained)
+        if not internal:
             value, retained = client_research_text(value, retained, hide_unverified_amounts=protect_amounts,
-                                                   editorial=editorial)
+                editorial=editorial, section=section or 'body', calculation_ids=calculation_ids)
         market_level_links = content.get(CLIENT_COPY_POLICY) in CLIENT_COPY_VERSIONS[
             CLIENT_COPY_VERSIONS.index(CLIENT_COPY_MARKET_LEVEL_VERSION):]
         paragraphs = []
@@ -2137,7 +2169,10 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
             unconfirmed_amount = (internal and analysis_field(row) in FINANCIAL
                                   and shown['unit'] in UNKNOWN_FINANCIAL_UNITS)
             raw_reading = not internal and shown['unit'] in ('未确认', '原始单位待核对', '接口原值')
-            label = ' '.join(dict.fromkeys(filter(None, (row.get('object_label') or row.get('code'),
+            subject = row.get('object_label') or row.get('code', '')
+            if not internal and row.get('source') == 'ifind' and re.fullmatch(r'M\d+', subject):
+                subject = ''
+            label = ' '.join(dict.fromkeys(filter(None, (subject,
                                                        shown['period'], scoped_label(row)))))
             value = inspection_link(target, shown['value'], '查看' + row['label'] + '的原始数据',
                                     observation_ref=row['id'])
@@ -2219,8 +2254,9 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
 
         def original_cells(row):
             period = row['period']
+            unit = '—' if not internal and row['id'] in withheld_amounts else observation_unit(row)
             cells = [row['code'], scoped_label(row), period,
-                     '未返回' if row['value'] is None else row.get('raw_value', row['value']), observation_unit(row)]
+                     '未返回' if row['value'] is None else row.get('raw_value', row['value']), unit]
             if row.get('qualifier') == 'lower_exclusive':
                 cells[3] = '超过' + str(cells[3])
             if comparison:
@@ -2241,7 +2277,7 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
             sources = (next(iter(sources_by_label)) if len(sources_by_label) == 1 else
                        '、'.join('和'.join(roles) + ' ' + label for label, roles in sources_by_label.items()))
             body += '<p class="figure-source">来源：' + escape(sources) + '</p>'
-        unit_rows=unit_basis_table(rows,records)
+        unit_rows=unit_basis_table(rows,records) if internal else None
         if unit_rows:
             body+='<h3>单位依据</h3><div class="table-wrap" tabindex="0"><table><thead><tr>'+''.join('<th>'+escape(value)+'</th>' for value in unit_rows[0])+'</tr></thead><tbody>'
             body+=''.join('<tr>'+''.join('<td>'+escape(value)+'</td>' for value in values)+'</tr>' for values in unit_rows[1:])+'</tbody></table></div>'
@@ -2260,7 +2296,7 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
             symbols = dict(zip(('a', 'b'), (role+'原值' for role in comparison.values()))) if comparison else None
             body+='<h3>'+escape(calculation_title(calculation))+'</h3>'+formula_mathml(calculation['method'], labels=symbols)
             body+='<p>结果：'+escape(calculation['display'])+escape(calculation['unit'])+'</p>'
-            if not comparison and calculation['method'] != WEIGHT_TOTAL_METHOD:
+            if internal and not comparison and calculation['method'] != WEIGHT_TOTAL_METHOD:
                 input_names = {}
                 if calculation['method'] in GROSS_BRIDGE_METHODS:
                     input_names = dict(zip('abcd', GROSS_BRIDGE_INPUTS, strict=True))
@@ -2269,7 +2305,8 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
                 body+='<p>'+escape('，'.join(input_names.get(key, key)+'='+str(value)
                                           for key,value in calculation['inputs'].items()))+'</p>'
             body+=paragraph(calculation.get('condition') or METHODS[calculation['method']]['condition'])
-            if calculation.get('conditional_equal_scale'):body+='<p>原始单位未明确，比较以各输入尺度一致为前提。</p>'
+            if internal and calculation.get('conditional_equal_scale'):
+                body+='<p>原始单位未明确，比较以各输入尺度一致为前提。</p>'
             if calculation.get('comparison_kind') == 'previous_session':
                 for source_ref in calculation.get('session_basis', {}).get('source_refs', []):
                     calendar_dates.setdefault(source_ref, set()).update((calculation['window_start'], calculation['window_end']))
@@ -2327,9 +2364,8 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
                 for locator, lines in quotes.items():
                     body += '<p class="figure-source">' + escape(locator) + '</p>'
                     body += ''.join(paragraph(line) for line in lines)
-        notes=item.get('workpaper_notes',[])+item.get('reference_notes',[]) if internal else []
-        if item.get('risk') and not (risks_at_end or (internal and draft.get('observed_argument_sections') is True)):
-            notes = [item['risk'], *notes]
+        notes = [text for note in (*item.get('workpaper_notes', ()), *item.get('reference_notes', ()))
+                 if (text := split_report_risks(note, known_risks)[0].strip())] if internal else []
         if notes:body+='<h3>判断边界</h3>'+''.join(paragraph(note) for note in notes)
         return '<section id="' + target + '" data-inspection-title="' + escape(item['title']) + '"><h3>研究依据</h3>' + body + '</section>'
 
@@ -2479,6 +2515,10 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
         return {part.strip() for value in values if isinstance(value, str)
                 for part in (value, *value.splitlines()) if part.strip()}
 
+    scope_notes = [text for note in scope_notes if isinstance(note, str)
+                   and (text := reading_without_risks(note)[0].strip())]
+    recent_notes = [text for note in recent_notes if isinstance(note, str)
+                    and (text := reading_without_risks(note)[0].strip())]
     printed = visible_paragraphs(draft['conclusion'], *scope_notes, *recent_notes) if concise else set()
     conclusion = public_prose(draft['conclusion'], summary_rows, field_links(draft, 'conclusion'), section='summary')
     sections = ['<section id="summary"><h2>核心结论</h2>' + prose_markup(conclusion)
@@ -2504,8 +2544,6 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
             sections.append('<section id="indicator-definitions"><h2>指标口径</h2>'+''.join(paragraphs)+'</section>')
     future_rules = ({row['logic_index']: row['tracking'] for row in draft_conditions(content) if row['tracking']}
                     if internal else {})
-    logic_risks = [item['risk'] for item in draft['logics'] if item.get('risk')]
-    client_risk_lines = {risk.strip() for risk in [*draft['risks'], *logic_risks]} if not internal else set()
     theory_sources = []
     for index, item in enumerate(draft['logics'], 1):
         item = draft_logic_reading(item, draft.get('calculations', ()))
@@ -2531,16 +2569,16 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
                        financial_peer_tables(content, [row for row in basis_rows if row['id'] not in withheld_amounts]))
         peer_refs = {ref for table in peer_tables for ref in table['data_refs']}
         charted_lines = {group['line'] for spec in related for group in spec.get('document_groups', [])} if not internal else set()
-        charted_lines.update(client_risk_lines)
         named_calculations, named_observations = set(), set()
         earlier_calculations = set(published_calculations) if editorial and research_paper else set()
         narrative = public_prose(item['analysis'], basis_rows, field_links(item, 'analysis'),
                                  charted_lines=charted_lines, section='logic',
                                  separate_lines=has_peer_bridge or etf_narrative
                                  or bool(peer_summary or item.get('peer_growth_series')),
-                                 named_calculations=named_calculations, named_observations=named_observations)
+                                 named_calculations=named_calculations, named_observations=named_observations,
+                                 argument=_written_argument(item))
         implications = public_prose(item['implication'], basis_rows, field_links(item, 'implication'),
-                                   charted_lines=client_risk_lines, named_calculations=named_calculations,
+                                   named_calculations=named_calculations,
                                    named_observations=named_observations)
         if narrative and implications:
             narrative[-1] += prose_space(item['analysis'].rstrip(), item['implication'].lstrip()) + implications.pop(0)
@@ -2552,25 +2590,17 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
         prose = ''
         if item.get('document_excerpts'):
             prose += retained_original_paragraphs(item)
-        risk = item['risk']
         if concise:
-            paragraphs = visible_paragraphs(item['analysis'], item['implication'])
-            printed.update(paragraphs - client_risk_lines)
-            if risk.strip() in paragraphs:
-                risk = ''
-            if internal and not risks_at_end:
-                printed.update(visible_paragraphs(risk))
-        if risk and internal and not risks_at_end:
-            prose += '<p class="argument-boundary">风险：' + escape(risk) + '</p>'
-        if index in future_rules:
+            printed.update(visible_paragraphs(item['analysis'], item['implication']))
+        if index in future_rules and (condition := reading_without_risks(future_rules[index]['condition'])[0].strip()):
             rule = future_rules[index]
             if concise:
-                printed.update(visible_paragraphs(rule['condition']))
+                printed.update(visible_paragraphs(condition))
             metadata = '指标：' + rule['indicator'] + '；窗口：' + rule['window']
             if rule.get('benchmark'):
                 metadata += '；比较基准：' + rule['benchmark']
             prose += ('<div class="draft-tracking-rule"><p><strong>跟踪口径</strong>：'
-                + escape(rule['condition']) + '</p><p>' + escape(metadata)
+                + escape(condition) + '</p><p>' + escape(metadata)
                 + '；来源：' + escape(rule['source']) + '</p></div>')
         for spec in reused:
             anchor = escape(spec['target'])
@@ -2624,7 +2654,11 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
                 limited = bool(conditional.intersection(spec.get('calculation_refs', [])))
                 charts.append(figure(spec, scale_note=scale_note if limited else ''))
             prose = '<div class="argument-reading"><div class="argument-introduction">' + prose + '</div><div class="argument-visual"><div class="draft-figures">' + ''.join(charts) + '</div></div></div>'
-        label = item.get('display_heading') or draft_logic_heading(draft.get('organization'), index, item['title'])
+        title = item['title']
+        if not internal:
+            title = client_research_text(title, section='heading')[0].strip() or title
+        label = (item.get('display_heading') if title == item['title'] else None) or draft_logic_heading(
+            draft.get('organization'), index, title)
         for table in peer_tables:
             prose += peer_table(table, target)
         prose += calculation_markup
@@ -2666,10 +2700,10 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
         if numeric:
             prose += observation_reading(numeric, target) if len(numeric) <= 2 else observation_table(sparse, target)
             displayed_data.update(row['id'] for row in sparse)
-        if results or (not item.get('document_excerpts') and (basis_rows or basis_sources or knowledge_entries or item.get('risk')
+        if results or (not item.get('document_excerpts') and (basis_rows or basis_sources or knowledge_entries
                 or (internal and item.get('workpaper_notes')))):
-            inspection_records.append(basis_record(target, item, basis_rows, basis_sources, knowledge_entries))
-            heading = inspection_link(target, label, '查看' + item['title'] + '的研究依据')
+            inspection_records.append(basis_record(target, dict(item, title=title), basis_rows, basis_sources, knowledge_entries))
+            heading = inspection_link(target, label, '查看' + title + '的研究依据')
         else:
             heading = escape(label)
         sections.append('<section id="logic-' + str(index) + '"><div class="argument-heading"><h2>'
@@ -2741,8 +2775,10 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
         aligned=temporal_table(content)
         for table in (matrix,aligned):
             if table:
-                units={observation_unit(row) for group in table['rows'] for row in group['observations']}
-                if len(units)==1:table['unit']=next(iter(units))
+                observations = [row for group in table['rows'] for row in group['observations']]
+                units = {observation_unit(row) for row in observations}
+                if len(units)==1 and all(row['id'] not in withheld_amounts for row in observations):
+                    table['unit']=next(iter(units))
                 elif table is aligned:aligned=None
                 else:matrix=None
         if aligned:
@@ -2786,25 +2822,6 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
                     visible_data = complete_data if len(published) == len(visible_facts) else observation_table(
                         published, 'complete-report-data')
                     sections.append('<section id="data"><h2>关键数据</h2>'+visible_data+'</section>')
-    from .publication_content import reader_notes
-    basis_notes=[note for note in reader_notes(content, client=not internal,
-        comparison_refs=published_calculations if editorial else None) if note != draft['conclusion']]
-    public_risks = [*draft['risks'], *logic_risks] if not internal or risks_at_end else (draft['risks'] or logic_risks)
-    if project_paper or editorial:
-        public_risks = [text for risk in public_risks if (text := client_research_text(
-            risk, hide_unverified_amounts=protect_amounts, editorial=editorial)[0].strip())]
-        basis_notes = [text for note in basis_notes if (text := client_research_text(
-            note, hide_unverified_amounts=protect_amounts, editorial=editorial)[0].strip())]
-    if concise:
-        public_risks = [risk for risk in (draft['risks'] if internal and not risks_at_end else public_risks)
-                        if risk.strip() not in printed]
-        printed.update(visible_paragraphs(*public_risks))
-        basis_notes = [note for note in basis_notes if note.strip() not in printed]
-    if public_risks or basis_notes:
-        heading = '口径与限制' if concise and not public_risks else '风险提示'
-        sections.append('<section id="risk"><h2>' + heading + '</h2>'
-            + ('<ul>'+''.join('<li>' + escape(item) + '</li>' for item in dict.fromkeys(public_risks))+'</ul>' if public_risks else '')
-            + ''.join('<p class="reader-basis">'+escape(note)+'</p>' for note in basis_notes)+'</section>')
     comparison = (content.get('changes') or {}).get('draft_observations')
     if report_profile == 'detailed' and comparison:
         table = ''
@@ -2815,6 +2832,26 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
             table = ('<div class="report-data-scroll report-observation-delta" tabindex="0" role="region" aria-label="版本读数对照">'
                      '<table><thead><tr>' + headings + '</tr></thead><tbody>' + rows + '</tbody></table></div>')
         sections.append('<section id="changes"><h2>观测变化</h2><p>' + escape(comparison['summary']) + '</p>' + table + '</section>')
+
+    from .publication_content import reader_notes
+    basis_notes = [note for note in reader_notes(content, client=not internal,
+        comparison_refs=published_calculations if editorial else None) if note != draft['conclusion']]
+    public_risks = distinct_report_risks(declared_risks, moved_risks)
+    if not internal:
+        def client_risk_text(value):
+            return client_research_text(value, hide_unverified_amounts=protect_amounts, editorial=editorial,
+                section='risk', calculation_ids=calculation_ids)[0].strip()
+
+        public_risks = distinct_report_risks(client_risk_text(risk) for risk in public_risks)
+        basis_notes = [text for note in basis_notes if (text := client_risk_text(note))]
+    printed_risks = risk_clause_keys(public_risks)
+    basis_notes = [note for note in dict.fromkeys(basis_notes) if note.strip() not in printed
+                   and not risk_clause_keys([note]).issubset(printed_risks)]
+    if public_risks or basis_notes:
+        heading = '口径与限制' if concise and not public_risks else '风险提示'
+        sections.append('<section id="risk"><h2>' + heading + '</h2>'
+            + ('<ul>'+''.join('<li>' + escape(item) + '</li>' for item in public_risks)+'</ul>' if public_risks else '')
+            + ''.join('<p class="reader-basis">'+escape(note)+'</p>' for note in basis_notes)+'</section>')
     referenced_sources = {row.get('artifact_id') for row in facts}
     if directory.get('source_ref'):
         referenced_sources.add(directory['source_ref'])
@@ -2882,7 +2919,7 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
             source_text += '，' + '、'.join(stock_links)
         source_line = '<footer class="report-source-line"><p>来源：' + source_text + data_link + '</p></footer>'
     css = (resource_directory(resources, 'frontend') / 'report.css').read_text()
-    if facts and aligned:
+    if visible_facts and aligned:
         css+='\n.temporal-comparison-table th:not(:first-child){white-space:normal;line-height:1.5}.temporal-comparison-table th:first-child,.temporal-comparison-table td:first-child{white-space:nowrap}'
     vendor = (resource_directory(resources, 'vendor') / 'echarts.min.js').read_text() if chart_specs else ''
     data = json.dumps(chart_specs, ensure_ascii=False).replace('<', '\\u003c')
