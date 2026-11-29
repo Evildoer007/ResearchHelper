@@ -843,32 +843,6 @@ def compose_strategy_document(source,resources,*,figures=None,profile='standard'
     source = slots['source']
     if not _text(source).strip():
         source.getparent().remove(source)
-    identifiers=set(template.xpath('//*[@id]/@id'))
-    def anchor(node,default):
-        if node.get('id'):return node.get('id')
-        target=default;index=2
-        while target in identifiers:
-            target=default+'-'+str(index);index+=1
-        identifiers.add(target);node.set('id',target)
-        return target
-    headings=template.xpath('//main//h2')
-    for index,heading in enumerate(headings,1):
-        section=next((parent for parent in heading.iterancestors() if parent in logics),heading.getparent())
-        target=anchor(section,'paper-section-'+str(index))
-        heading_text = _text(heading)
-        label=re.sub(r'^[一二三四五六七八九十]+、','',heading_text)
-        if label.startswith(('策略逻辑', '传导逻辑')):
-            label = label.partition('：')[0]
-        link=etree.SubElement(slots['contents'],'a',href='#'+target);number=etree.SubElement(link,'span');number.text=str(index)+'.';number.tail=label
-        if label != heading_text:
-            link.set('title', heading_text)
-        if section.tag=='article' and section.get('data-thesis-ref') is not None:
-            link.set('title',_text(heading))
-            link.set('style','display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap')
-    if not template.xpath('//*[@id="summary"]'):
-        report_body=template.find('.//main');report_body.set('tabindex','-1')
-        for link in template.xpath('//a[@class="skip-link"]'):
-            link.set('href','#'+anchor(report_body,'report-body'))
     for name,node in slots.items():
         if node.getparent() is not None:node.attrib.pop('data-paper-slot',None)
     new_head=template.find('head');old_head=tree.find('head')
@@ -903,7 +877,38 @@ def compose_strategy_document(source,resources,*,figures=None,profile='standard'
                     for node in note.iter():
                         if node.get('id'):node.set('id','internal-'+logic.get('id','')+'-'+node.get('id'))
                     panel.append(note)
-    _table_sections(template.find('.//main'),keep_detail_units=profile=='detailed')
+    report_body = template.find('.//main')
+    # Some detailed appendices are mounted after the template slots. Finalize
+    # the order before numbering the contents and extracting export blocks.
+    for node in (slots['risk'], slots['source']):
+        if node.getparent() is report_body:
+            report_body.append(node)
+    identifiers=set(template.xpath('//*[@id]/@id'))
+    def anchor(node,default):
+        if node.get('id'):return node.get('id')
+        target=default;index=2
+        while target in identifiers:
+            target=default+'-'+str(index);index+=1
+        identifiers.add(target);node.set('id',target)
+        return target
+    for index,heading in enumerate(report_body.xpath('.//h2'),1):
+        section=next((parent for parent in heading.iterancestors() if parent in logics),heading.getparent())
+        target=anchor(section,'paper-section-'+str(index))
+        heading_text = _text(heading)
+        label=re.sub(r'^[一二三四五六七八九十]+、','',heading_text)
+        if label.startswith(('策略逻辑', '传导逻辑')):
+            label = label.partition('：')[0]
+        link=etree.SubElement(slots['contents'],'a',href='#'+target);number=etree.SubElement(link,'span');number.text=str(index)+'.';number.tail=label
+        if label != heading_text:
+            link.set('title', heading_text)
+        if section.tag=='article' and section.get('data-thesis-ref') is not None:
+            link.set('title',heading_text)
+            link.set('style','display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap')
+    if not template.xpath('//*[@id="summary"]'):
+        report_body.set('tabindex','-1')
+        for link in template.xpath('//a[@class="skip-link"]'):
+            link.set('href','#'+anchor(report_body,'report-body'))
+    _table_sections(report_body,keep_detail_units=profile=='detailed')
     pagination=etree.SubElement(new_body,'script');pagination.text=(design_dir/'table-pagination.js').read_text()
     meta=etree.SubElement(new_head,'meta',name='rh-report-profile',content=profile)
     script=etree.SubElement(new_body,'script');script.text=TEMPLATE_SCRIPT.replace('__PAPER_FIGURES__',json.dumps(list(specs.values()),ensure_ascii=False,separators=(',',':')).replace('<','\\u003c'))
