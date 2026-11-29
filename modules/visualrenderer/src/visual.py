@@ -12,8 +12,9 @@ from urllib.parse import urlsplit
 from .contracts import METHOD_REGISTRY, DOCUMENT_CONTENT_INTENT, document_content_answer, fingerprint
 from .layout import resource_directory
 from .visual_selection import _shown, argument_charts, ledger_html, plot_values_fit_browser, report_chart_supported, select_figures
-from .publication_content import (observation_raw_unit, observation_title,
-                                  observation_value, reader_period_label, source_label)
+from .publication_content import (distinct_report_risks, observation_raw_unit, observation_title,
+                                  observation_value, reader_period_label, risk_clause_keys, source_label,
+                                  split_report_risks)
 
 
 MONEY_UNIT_FACTORS = {'元': 1, '千元': 1_000, '万元': 10_000,
@@ -192,11 +193,14 @@ def _quotation_presentation(record, field, content):
     return changes
 
 
-def statement_paragraphs(record, field, content):
+def statement_paragraphs(record, field, content, *, moved_risks=None, known_risks=()):
     text, changes = statement_presentation(record, field, content)
     combined = sorted(changes + _quotation_presentation(record, field, content), key=lambda item: item['start'])
     if all(first['end'] <= second['start'] for first, second in zip(combined, combined[1:])):
         changes = combined
+    if moved_risks is not None:
+        text, changes, risks = split_report_risks(text, known_risks, changes)
+        moved_risks.extend(risks)
     output, offset = [], 0
     for paragraph in reading_paragraphs(text):
         pieces, cursor = [], offset
@@ -1394,6 +1398,8 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
 
     quote_class = " class='document-content-quote'" if document_only else ""
     theses = content["theses"]
+    thesis_limits, counter_details, moved_risks = {}, [], []
+    known_risks = risk_clause_keys([*content['limitations'], *(thesis['limitation'] for thesis in theses)])
     # Composition already checks adopted prose against its independent review.
     # A missing obligation must not hide that reviewed prose in the appendix.
     answers = [q for q in content["questions"] if q.get("answer") and (
@@ -1403,7 +1409,8 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
                     and question['status'] == '已回答' and question['question'] == content.get('question')]
     main_answer = main_answers[0] if theses and not document_only and len(main_answers) == 1 else None
     core_conclusion = (''.join('<p data-core-answer-part>' + part + '</p>'
-        for part in statement_paragraphs(main_answer, 'answer', content)) if main_answer else '')
+        for part in statement_paragraphs(main_answer, 'answer', content,
+                                         moved_risks=moved_risks, known_risks=known_risks)) if main_answer else '')
     # A fact answer is already the conclusion. Do not concatenate complete
     # answers into a second lead or derive an unreviewed shorter financial claim.
     # Document scope and actual thesis summaries still have distinct purposes.
@@ -1429,7 +1436,9 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
                            for label, field in (('<strong>适用条件</strong> ', 'conditions'),
                                                 ('<strong>使用限制</strong> ', 'counterexample'))]
         else:
-            paragraphs = ([escape(question['answer'])] if document_only else statement_paragraphs(question,'answer',content))
+            paragraphs = ([escape(question['answer'])] if document_only else
+                          statement_paragraphs(question, 'answer', content,
+                                               moved_risks=moved_risks, known_risks=known_risks))
         answer_parts = [] if quoted_below else [f"<p{quote_class} data-answer-part>{part}</p>" for part in paragraphs]
         answer = ''.join(answer_parts)
         # A generated document answer is an index into the literal excerpts,
@@ -1482,6 +1491,10 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
     for index, thesis in enumerate(theses):
         refs = paper_references(thesis['support'], [], 'support-' + str(index + 1), '支持依据')
         counter = paper_references(thesis.get('counter', []), [], 'counter-' + str(index + 1), '反证依据')
+        if limitation := thesis['limitation'].strip():
+            thesis_limits.setdefault(limitation, ' '.join(statement_paragraphs(thesis, 'limitation', content)))
+        if counter:
+            counter_details.append('<li>' + escape(thesis['title']) + '：' + counter + '</li>')
         # A mechanism's actual prerequisites belong beside its explanation,
         # not buried in the question audit. The saved dependency graph is the
         # only authority for those links. Presentation never upgrades their
@@ -1499,7 +1512,8 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
             body = ("<div class='thesis-answer' data-main-question-ref='" + escape(ident)
                 + "' data-answer-role='" + ('prerequisite' if prerequisite else 'reasoning') + "'>"
                 + ''.join('<p data-main-answer-part>' + part + '</p>'
-                          for part in statement_paragraphs(question,'answer',content)))
+                          for part in statement_paragraphs(question, 'answer', content,
+                              moved_risks=moved_risks, known_risks=known_risks)))
             if prerequisite:
                 # A prerequisite keeps its own checked sources. Do not label
                 # those sources as thesis support when the Agent did not.
@@ -1509,7 +1523,8 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
                     body += "<p class='basis-references'>依据：" + ' '.join(evidence_link(ref) for ref in independent_refs) + '</p>'
             (prerequisites if prerequisite else explanations).append(body + '</div>')
         narrative = ''.join('<p>' + part + '</p>'
-            for part in statement_paragraphs(thesis,'investment_meaning',content))
+            for part in statement_paragraphs(thesis, 'investment_meaning', content,
+                                             moved_risks=moved_risks, known_risks=known_risks))
         basis = ''.join(prerequisites) + ''.join(explanations)
         admitted = []
         bound_figures = figures_for(calculation_refs, admitted)
@@ -1534,10 +1549,9 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
         proof_id = 'thesis-basis-' + str(index + 1)
         inspection_records.append(f"<section id='{proof_id}' data-inspection-title='{escape(thesis['title'])}'><h3>{escape(thesis['title'])}</h3>"
             f"<p>判断：{escape(thesis['judgment'])}</p><p>支持与评估依据：{refs}</p>"
-            f"<p>反证与相反渠道：{counter or '已评估范围内无独立反证；不能解释为风险不存在。'}</p>"
             + "<div class='report-references'>" + ' '.join(inspection_link('answer-' + ident, answered[ident]['question'])
                 for ident in ordered if ident in answered) + '</div>'
-            + f"<p>{escape(thesis['investment_meaning'])}</p><p>限制：{escape(thesis['limitation'])}</p></section>")
+            + narrative + '</section>')
         display_finding = statement_display_text(thesis,'title',content)
         if core_conclusion:
             investment = any(question['kind'] == 'investment' and question['id'] in related
@@ -1553,10 +1567,7 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
             finding = "<header id='summary' class='argument-summary'>" + finding + '</header>'
         direct_refs = "<div class='report-references argument-references'>" + refs + '</div>'
         arguments.append("<article class='research-argument' data-thesis-ref='" + escape(thesis['id']) + "'>" + finding + direct_refs
-                         + argument + "<div class='argument-boundary'>" + ''.join('<p>限制：' + part + '</p>'
-                             if index == 0 else '<p>' + part + '</p>' for index,part in enumerate(
-                                 statement_paragraphs(thesis,'limitation',content))) + '</div>'
-                         + ("<p class='counter-references'>反证与相反渠道：" + counter + '</p>' if counter else '') + '</article>')
+                         + argument + '</article>')
     no_answer = ('本次已取得原始资料，尚不足以形成财务判断。' if content.get('collection_coverage')
                  else '必要证据尚未完成，以下为受限材料报告。')
     fact_only = not arguments and not theses and not document_only
@@ -1688,12 +1699,12 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
     if unattached_figures:
         sections.append(('figures', f'{len(sections)+1}.数据与测算',
                          "<div class='measurement-figures'>" + ''.join(unattached_figures) + '</div>'))
-    risk_number = len(sections) + 1
     technical_reading = reading_diagnostics(content)
-    client_limits = [item for item in content['limitations'] + content.get('optional_findings', [])
-                     if item not in technical_reading]
-    limits = "".join("<li>" + escape(item) + "</li>" for item in client_limits)
+    client_limits = distinct_report_risks([item for item in content['limitations'] + content.get('optional_findings', [])
+                                           if item not in technical_reading], moved_risks)
+    limits = "".join("<li>" + escape(item) + "</li>" for item in client_limits if item not in thesis_limits)
     incomplete = [q for q in content['questions'] if q.get('required', True) and q['status'] != '已回答']
+    risk_notice = ''
     if incomplete and content['limitations'] and not document_only:
         # Client limits explain unfinished research, not interpreter/query
         # internals. Preserve every original diagnostic in the linked record;
@@ -1708,19 +1719,12 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
         notice = '研究状态：尚未完成。'
         notice += ('仅可采用已核验内容，不能替代完整投资判断。' if any(q['kind'] == 'investment' for q in incomplete)
                    else '部分必要回答未完成，请结合核验底稿阅读。')
-        findings = ''.join('<li>' + escape(item) + '</li>' for item in content.get('optional_findings', [])
-                           if item not in technical_reading)
-        limits = ('<p>' + escape(notice) + '</p>' + ('<ul>' + findings + '</ul>' if findings else '')
-                  + '<p>' + inspection_link(diagnosis, '查看核验底稿') + '</p>')
+        findings = distinct_report_risks([item for item in content.get('optional_findings', [])
+                                           if item not in technical_reading], moved_risks)
+        limits = ''.join('<li>' + escape(item) + '</li>' for item in findings if item not in thesis_limits)
+        risk_notice = '<p>' + escape(notice) + '</p><p>' + inspection_link(diagnosis, '查看核验底稿') + '</p>'
     tracks = "".join(f"<li>{escape(t['indicator'])}；来源{escape(t['source'])}；窗口{escape(t['window'])}；{escape(t['condition'])}"
                      + ("；比较基准：" + escape(t['benchmark']) if t.get('benchmark') else "") + "</li>" for t in content["tracking"])
-    # Do not manufacture a risk paragraph to fill a template slot. Actual
-    # limits and tracking rules stay visible; absence explanations and reading
-    # coverage belong to the lossless supporting record below.
-    if limits or tracks:
-        sections.append(("risk", f"{risk_number}.限制与验证条件",
-                         (limits if incomplete and content['limitations'] and not document_only else "<ul>" + limits + "</ul>" if limits else "") +
-                         ("<ul>" + tracks + "</ul>" if tracks else "")))
     reading_scope = ""
     if content.get("reading_coverage"):
         rows = []
@@ -1794,8 +1798,12 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
             if changes.get("prior_basis") and changes.get("current_basis"):
                 for key, version in (("prior_basis", previous), ("current_basis", content["research_version"])):
                     difference += f"<h3>版本{version}判断</h3>"
-                    theses = changes[key]["theses"]
-                    difference += "".join(f"<article><h4>{escape(t['title'])}：{escape(t['judgment'])}</h4><p>{escape(t['investment_meaning'])}</p><p>{escape(t['limitation'])}</p></article>" for t in theses) or "<p>该版未形成可核验论点。</p>"
+                    version_theses = changes[key]["theses"]
+                    difference += "".join(f"<article><h4>{escape(t['title'])}：{escape(t['judgment'])}</h4><p>{escape(t['investment_meaning'])}</p></article>" for t in version_theses) or "<p>该版未形成可核验论点。</p>"
+                    for thesis in version_theses:
+                        limitation = thesis['limitation'].strip()
+                        if limitation and limitation not in client_limits and limitation not in thesis_limits:
+                            thesis_limits[limitation] = '版本' + str(version) + '：' + escape(limitation)
             else:
                 difference += "<p>原判断：" + escape('、'.join(changes["prior_judgments"]) or '无') + "；本版判断：" + escape('、'.join(changes["current_judgments"]) or '无') + "。</p>"
         if changes.get("knowledge_changes"):
@@ -1848,6 +1856,10 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
         scope += "<p>判断追踪：" + escape(content["tracking_reason"]) + "</p>"
     scope += reading_scope
     sections.append(("scope", f"{len(sections)+1}.研究范围与知识依据", scope))
+    risk_items = (''.join('<li>' + text + '</li>' for text in thesis_limits.values() if text)
+                  + limits + ''.join(dict.fromkeys(counter_details)) + tracks)
+    if risk_items or risk_notice:
+        sections.append(('risk', '限制与验证条件', risk_notice + ('<ul>' + risk_items + '</ul>' if risk_items else '')))
     # A research paper is not the workbench. Keep the principal findings and
     # risks on the reading surface; preserve full supporting records on demand.
     principal_keys = {'summary', 'theses', 'figures', 'collection', 'risk', 'changes'}
