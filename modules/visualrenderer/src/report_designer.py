@@ -1245,7 +1245,8 @@ def design(content,resources,*,profile='standard',theme=None,visual_profile=None
             result.update(argument_data_refs=binding['data_refs'], context_data_refs=binding['plot_context_refs'])
         coverage[key] = result
     presented = main.xpath('.//table[contains(concat(" ",normalize-space(@class)," ")," adopted-data-table ")]//tr/@data-observation-id')
-    projection=project_content(content,profile,bindings,presented_data_refs=presented)
+    projection=project_content(content,profile,bindings,presented_data_refs=presented,
+                               policy_statement=main.get('data-policy-original'))
     if profile=='detailed':
         _compact_internal_data(main,content,bindings,projection)
         _remove_repeated_peer_ledgers(sections, specs, projection)
