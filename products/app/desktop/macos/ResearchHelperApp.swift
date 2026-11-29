@@ -148,7 +148,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
     var webView: WKWebView!
     var backend: Process?
     var backendLifetime: FileHandle?
-    private var backendQuitDeadline: DispatchWorkItem?
+    private var backendQuitDeadline: Timer?
     var runtimeURL: URL?
     var reportWindows: [NSWindow: WKWebView] = [:]
     struct ReportTarget {
@@ -175,6 +175,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var workspacePrintWindow: NSWindow?
     var activeSavePanel: NSSavePanel?
     private var activeArtifactSave: (operationID: String?, name: String, generation: Int)?
+    private let artifactWriter = DispatchQueue(label: "io.researchhelper.artifact-writer", qos: .userInitiated)
     var activeOpenPanel: NSOpenPanel?
     var failed = false
     var nativeControls: [NSButton] = []
@@ -392,18 +393,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
             if handle.availableData.isEmpty { handle.readabilityHandler = nil }
         }
         process.terminationHandler = { [weak self] terminated in
-            DispatchQueue.main.async {
-                guard let self = self, self.backend === terminated else { return }
-                if self.quitting {
-                    self.finishDeferredQuit()
-                    return
-                }
-                if let origin = self.runtimeURL {
-                    self.backendDisconnected(terminated, origin: origin)
-                } else if self.backendRecoveryPort != nil && self.startupTimer == nil {
-                    self.navigationRecoveryRetry?.isEnabled = true
-                }
-            }
+            self?.backendDidTerminate(terminated)
         }
         backend = process
         do {
@@ -1154,7 +1144,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         var result: [String: Any] = ["name": name, "status": "cancelled"]
         if let operationID { result["operation_id"] = operationID }
         guard response == .OK else { return result }
-        guard let destination else {
+        guard let destination, destination.isFileURL else {
             result["status"] = "failed"
             result["error"] = "未选择保存位置"
             return result
@@ -1171,6 +1161,25 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
             result["error"] = "文件未保存，请选择可写目录。报告仍保留在研究档案中。"
         }
         return result
+    }
+    func makeArtifactSavePanel(name: String) -> NSSavePanel {
+        let panel = NSSavePanel()
+        // AppKit otherwise restores the last location, which may be an
+        // unavailable iCloud or network directory from an earlier export.
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        panel.canCreateDirectories = true
+        panel.allowedContentTypes = [UTType(filenameExtension: (name as NSString).pathExtension) ?? .data]
+        panel.nameFieldStringValue = name
+        return panel
+    }
+    func writeSelectedArtifact(operationID: String?, name: String, data: Data, destination: URL?, generation: Int) {
+        // File providers may delay the write or readback. The window and its
+        // controls must stay responsive until the save result returns.
+        artifactWriter.async { [weak self] in
+            guard let self else { return }
+            let result = self.artifactSaveResult(operationID: operationID, name: name, response: .OK, data: data, destination: destination)
+            DispatchQueue.main.async { [weak self] in self?.artifactSaveFeedback(result, generation: generation) }
+        }
     }
     func receiveArtifactSave(_ body: [String: Any], sourceView: WKWebView?, sourceURL: URL, mainFrame: Bool) {
         guard sourceView === webView, mainFrame, allowed(sourceURL), sourceURL.path == "/",
@@ -1193,21 +1202,26 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
             reject("文件内容或格式无效，请重新导出")
             return
         }
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = name
-        panel.canCreateDirectories = true
-        panel.allowedContentTypes = [UTType(filenameExtension: (name as NSString).pathExtension) ?? .data]
+        guard let owner = sourceView?.window, owner === window, owner.isVisible, owner.attachedSheet == nil else {
+            reject("请关闭当前弹窗后重新导出")
+            return
+        }
+        let panel = makeArtifactSavePanel(name: name)
         activeSavePanel = panel
         activeArtifactSave = (operationID, name, token)
-        panel.beginSheetModal(for: window) { response in
-            guard self.activeSavePanel === panel else { return }
+        panel.beginSheetModal(for: owner) { [weak self, weak panel] response in
+            guard let self, let panel, self.activeSavePanel === panel else { return }
             self.activeSavePanel = nil
             self.activeArtifactSave = nil
             let stillOwned = !self.quitting && self.workspaceControlsReady && token == self.navigationState.generation
                 && self.webView.url.map { self.allowed($0) && $0.path == "/" } == true
             guard stillOwned else { return }
-            let result = self.artifactSaveResult(operationID: operationID, name: name, response: response, data: data, destination: panel.url)
-            self.artifactSaveFeedback(result, generation: token)
+            if response == .OK {
+                self.writeSelectedArtifact(operationID: operationID, name: name, data: data, destination: panel.url, generation: token)
+            } else {
+                let result = self.artifactSaveResult(operationID: operationID, name: name, response: response, data: data, destination: nil)
+                self.artifactSaveFeedback(result, generation: token)
+            }
         }
     }
     func canPrint(sourceView: WKWebView?, sourceURL: URL, mainFrame: Bool) -> Bool {
@@ -1438,10 +1452,34 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         try? lifetime?.close()
     }
 
+    func backendDidTerminate(_ terminated: Process) {
+        RunLoop.main.perform(inModes: [.default, .modalPanel]) { [weak self] in
+            guard let self, self.backend === terminated else { return }
+            if self.quitting {
+                self.finishDeferredQuit()
+                return
+            }
+            if let origin = self.runtimeURL {
+                self.backendDisconnected(terminated, origin: origin)
+            } else if self.backendRecoveryPort != nil && self.startupTimer == nil {
+                self.navigationRecoveryRetry?.isEnabled = true
+            }
+        }
+    }
+
+    private func quitTimer(after seconds: TimeInterval, perform action: @escaping () -> Void) -> Timer {
+        // AppKit changes run-loop mode while waiting for a terminateLater reply.
+        // A serial dispatch callback can be blocked by the original quit request.
+        let timer = Timer(timeInterval: seconds, repeats: false) { _ in action() }
+        RunLoop.main.add(timer, forMode: .default)
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        return timer
+    }
+
     private func finishDeferredQuit() {
         guard let deadline = backendQuitDeadline else { return }
         backendQuitDeadline = nil
-        deadline.cancel()
+        deadline.invalidate()
         stopBackend()
         NSApp.reply(toApplicationShouldTerminate: true)
     }
@@ -1449,6 +1487,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if quitting { return backendQuitDeadline == nil ? .terminateNow : .terminateLater }
         quitting = true
+        cancelFilePanels()
         cancelWorkspacePrint()
         guard backend?.isRunning == true else {
             stopBackend()
@@ -1456,16 +1495,13 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         // The backend owns any admitted write beyond this UI wait. Closing
         // the window does not revoke the backend's Store lease.
-        let deadline = DispatchWorkItem { [weak self] in self?.finishDeferredQuit() }
-        backendQuitDeadline = deadline
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: deadline)
+        backendQuitDeadline = quitTimer(after: 5) { [weak self] in self?.finishDeferredQuit() }
         if workspaceControlsReady, let view = webView, let url = view.url, allowed(url), url.path == "/" {
             // Keep the loopback service alive briefly to acknowledge the last keystrokes.
-            let draftDeadline = DispatchWorkItem { [weak self] in self?.stopBackend() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: draftDeadline)
+            let draftDeadline = quitTimer(after: 1.5) { [weak self] in self?.stopBackend() }
             view.callAsyncJavaScript("return await window.ResearchHelperNative?.flushWorkspaceDraft?.()",
                                      arguments: [:], in: nil, in: .page) { [weak self] _ in
-                draftDeadline.cancel()
+                draftDeadline.invalidate()
                 self?.stopBackend()
             }
         } else {
@@ -1475,7 +1511,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
     func applicationWillTerminate(_ notification: Notification) {
         quitting = true
-        backendQuitDeadline?.cancel()
+        backendQuitDeadline?.invalidate()
         backendQuitDeadline = nil
         cancelFilePanels()
         cancelWorkspacePrint()
