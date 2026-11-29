@@ -49,6 +49,35 @@ class DraftClientCopyTests(unittest.TestCase):
         self.assertEqual(filtered, '收入同比增长3.55%。若营业成本继续上升，毛利率将低于25%。')
         self.assertEqual(filtered[links[0]['start']:links[0]['end']], number)
 
+    def test_shared_ratio_needs_unique_same_issuer_inputs_and_keeps_assumptions(self):
+        from researchhelper.publication_content import shared_draft_evidence
+
+        reading = '经营现金流/净利润1.06倍，该项数据缺少可核对的依据。若后续达到1.06倍，继续观察。'
+        ratio = dict(id='A1', code='600519.SH', method='raw_multiple_v1', display='1.06',
+                     unit='倍', label='经营现金流与净利润比率', conditional_equal_scale=True,
+                     data_refs=['D1', 'D2'])
+        rows = [{'id': 'D1'}, {'id': 'D2'}]
+        projected, links = shared_draft_evidence(reading, [], {'A1': ratio}, rows)
+        self.assertEqual(projected, '按财务原值同尺度估算，经营现金流/净利润1.06倍。若后续达到1.06倍，继续观察。')
+        self.assertEqual(len(links), 1)
+        link = links[0]
+        self.assertEqual(projected[link['start']:link['end']], '1.06倍')
+        self.assertEqual(link['basis']['comparison_roles'], {'D1': '分子', 'D2': '分母'})
+        other = dict(ratio, id='A2', code='000001.SZ', data_refs=['D3', 'D4'])
+        both = dict(A1=ratio, A2=other)
+        self.assertEqual(shared_draft_evidence(reading, [], both, rows + [{'id': 'D3'}, {'id': 'D4'}]),
+                         (reading, []))
+        self.assertEqual(shared_draft_evidence(reading, [], both, rows[:1]), (reading, []))
+
+    def test_reconciled_policy_preserves_unresolved_pre_meeting_expectations(self):
+        from researchhelper.publication_content import reconcile_policy_prose
+
+        reading = ('2025-12-10 FOMC声明正文未成功提取，目标利率区间及其较前次变化无法核对；'
+                   '本版也未取得会议前市场隐含政策路径，无法判断降息在多大程度上已被定价。')
+        revised, links = reconcile_policy_prose(reading, [], easing=True)
+        self.assertEqual(revised, '会前隐含政策路径尚待核对，无法判断降息在多大程度上已被定价。')
+        self.assertEqual(links, [])
+
     def test_client_edition_projects_workflow_out_of_frozen_prose(self):
         original = ('2026-11-2411月24日收18元，区间收益为12.85%（A1为12.85%）。'
                     '成交额单位未明确。过去一年估值数据未取得；若估值收缩，相对表现可能回落。'
