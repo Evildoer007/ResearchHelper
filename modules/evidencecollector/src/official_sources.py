@@ -37,8 +37,10 @@ ENGLISH_MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July'
                   'August', 'September', 'October', 'November', 'December')
 FED_HEADER_DATE = re.compile(r'('+'|'.join(ENGLISH_MONTHS)+r') ([0-9]{1,2}), ([0-9]{4})', re.I)
 FED_RATE_NUMBER = r'(?:\d{1,3}[- ](?:1/4|1/2|3/4)|(?:1/4|1/2|3/4)|\d{1,3}(?:\.\d{1,4})?)'
+FED_MIXED_NUMBER_HYPHENS = str.maketrans({'‐': '-', '‑': '-'})
 FED_RATE_DECISION = re.compile(
-    r'\AThe Committee decided to (?:maintain|raise|lower) the target range for the federal funds rate '
+    r'\A(?:In support of its goals(?: and in light of the shift in the balance of risks)?,\s+)?'
+    r'The Committee decided to (?:maintain|raise|lower) the target range for the federal funds rate '
     r'(?:at |to |by (?:' + FED_RATE_NUMBER + r') percentage points? to )'
     r'(' + FED_RATE_NUMBER + r') (?:to|[–—]) (' + FED_RATE_NUMBER + r') percent(?=[,.; ]|$)', re.I)
 STATISTICAL_MONTH = re.compile(r'(?<!\d)(\d{4})年(0?[1-9]|1[0-2])月(?:份)?(?!\s*\d{1,2}日)')
@@ -287,6 +289,7 @@ def fomc_statement_requests(task, request):
         return any(row.get('source') == 'official' and row.get('operation') == operation
                    and row.get('task_id') == task['id'] and row.get('research_version') == task['version']
                    and row.get('request_hash') == expected and row.get('status') == '成功待核验'
+                   and (operation != 'release_original' or not row.get('retained_from_version'))
                    and fingerprint(row.get('snapshot')) == row.get('snapshot_hash', row.get('hash'))
                    for row in task.get('source_records', []))
 
@@ -355,7 +358,7 @@ def fomc_rate_statement(record, parts):
     decisions = []
     for index, part in enumerate(parts):
         text = part.get('text') if isinstance(part, dict) else None
-        match = FED_RATE_DECISION.match(text) if isinstance(text, str) else None
+        match = FED_RATE_DECISION.match(text.translate(FED_MIXED_NUMBER_HYPHENS)) if isinstance(text, str) else None
         if not match:
             continue
         rates = []
