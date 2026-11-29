@@ -28,10 +28,12 @@ class ReportRiskLabelTests(unittest.TestCase):
         path=self.session.export(self.task['id'],profile=profile,format='html')
         return html.document_fromstring(path.read_text())
 
-    def test_detailed_report_labels_its_risk_without_turning_it_into_a_condition(self):
+    def test_detailed_report_keeps_risk_at_the_end_without_relabeling_it(self):
         doc=self.document('detailed')
-        paragraphs=doc.xpath("//*[@id='logic-1']//p[contains(@class,'argument-boundary')]")
-        self.assertEqual([p.text_content() for p in paragraphs],['风险：'+self.risk])
+        risk=doc.get_element_by_id('risk')
+        self.assertEqual(risk.text_content().count(self.risk),1)
+        self.assertNotIn(self.risk,doc.get_element_by_id('logic-1').text_content())
+        self.assertEqual(risk.xpath('following-sibling::*[not(self::footer)]'),[])
         self.assertNotIn('验证条件：'+self.risk,doc.find('.//main').text_content())
         self.assertEqual(self.session.agent.archive.report(self.task['id'],1),self.saved)
 
@@ -47,8 +49,8 @@ class ReportRiskLabelTests(unittest.TestCase):
                 else:
                     self.assertEqual(tracking,[])
                     self.assertNotIn(self.followup,doc.text_content())
-                    self.assertNotIn(self.risk,logic.text_content())
-                    self.assertIn(self.risk,doc.get_element_by_id('risk').text_content())
+                self.assertNotIn(self.risk,logic.text_content())
+                self.assertIn(self.risk,doc.get_element_by_id('risk').text_content())
                 self.assertIn(self.risk,doc.find('.//main').text_content())
         self.assertEqual(self.session.agent.archive.report(self.task['id'],1),self.saved)
         used=self.session.status(self.task['id'])['ledger']['used']
