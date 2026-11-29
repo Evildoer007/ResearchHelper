@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 from urllib.request import Request
 from zoneinfo import ZoneInfo
 
-from .contracts import ContractError, unique_json_object
+from .contracts import ContractError, unique_json_object, fingerprint
 from .https_transport import open_verified_https
 
 
@@ -387,6 +387,52 @@ def retained_rows(task, record, scope):
         return parse_close_history(raw, **parameters)
     except (ContractError, KeyError, AttributeError, TypeError, ValueError):
         return []
+
+
+def frozen_hong_kong_returns(content, event_day, facts):
+    """Verify old report returns from same-task official closes and an exact event day."""
+    from collections import Counter
+    from .draft_analysis import execute
+
+    records = [row for row in content.get('source_records', [])
+               if row.get('source') == 'official' and row.get('operation') == OPERATION
+               and row.get('task_id') == content['task_id'] and row.get('research_version') == content['research_version']
+               and not row.get('retained_from_version')]
+    if len(records) != 1:
+        return {}
+    record, = records
+    parameters, snapshot = record['parameters'], record['snapshot']
+    try:
+        raw = snapshot['original_text'].encode('utf-8')
+        if (len(raw) > MAX_RESPONSE_BYTES or sha256(raw).hexdigest() != snapshot['original_sha256']
+                or snapshot['url'] != close_history_url(parameters['codes'])
+                or fingerprint(snapshot) != record.get('snapshot_hash', record.get('hash'))):
+            return {}
+        original = {(row['code'], row['date']): Decimal(row['close']) for row in parse_close_history(raw, **parameters)}
+        days = ((event_day - timedelta(days=1)).isoformat(), event_day.isoformat())
+        labels = {key: value[2] for key, value in INDEXES.items()}
+        items = [item for item in content['draft']['calculations'] if item.get('comparison_kind') == 'event_close_return'
+                 and item.get('code') in labels]
+        counts = Counter(item['code'] for item in items)
+        verified = {}
+        for item in items:
+            code = item['code']
+            if (counts[code] != 1 or item.get('financial_approval') is not False
+                    or (item.get('window_start'), item.get('window_end')) != days):
+                continue
+            rows = [facts.get(ref) for ref in item['data_refs']]
+            if len(rows) != 2 or any(not row or row.get('artifact_id') != record['id'] or row.get('code') != code
+                    or row.get('period') != day or row.get('field') != 'close' or (code, day) not in original
+                    or Decimal(str(row.get('raw_value'))) != original[code, day] for row, day in zip(rows, days)):
+                continue
+            inputs = dict(a=rows[0]['raw_value'], b=rows[1]['raw_value'])
+            replay = execute('raw_change_v1', inputs)
+            if (item['method'] == 'raw_change_v1' and item['inputs'] == inputs and item['unit'] == '%'
+                    and all(item.get(key) == replay[key] for key in ('display', 'value', 'exact'))):
+                verified[item['id']] = dict(item, rows=rows)
+        return verified
+    except (KeyError, TypeError, ValueError, ArithmeticError, ContractError):
+        return {}
 
 
 def _event_endpoints(scope, code, calendars):
