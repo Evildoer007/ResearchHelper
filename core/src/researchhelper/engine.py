@@ -4216,13 +4216,18 @@ class ResearchAgent:
                 if cached_original is not None:
                     reuse_record(cached_original, need, selected)
                     continue
+            refresh_fomc_original = False
             if source == 'official' and operation == 'release_original':
                 from .official_sources import validate_request, validate_original
                 selected_release=validate_request(task,operation,params)
                 pdf_original = selected_release.get('format') == 'pdf'
+                directory = next(row for row in records if row['id'] == params['catalog_id'])
+                refresh_fomc_original = (directory['parameters'].get('channel') == 'fed_fomc'
+                                         and task.get('research_mode') == 'current')
                 cached_official=next((x for x in records if x.get('source')=='official'
                     and x.get('operation')=='release_original' and x.get('task_id')==task['id']
                     and x.get('research_version')==task['version'] and x.get('status')=='成功待核验'
+                    and (not refresh_fomc_original or not x.get('retained_from_version'))
                     and x.get('snapshot',{}).get('official_origin',{}).get('url')==selected_release['url']
                     and fingerprint(x.get('snapshot'))==x.get('snapshot_hash')),None)
                 if cached_official is not None:
@@ -4239,6 +4244,7 @@ class ResearchAgent:
             query_proof = calendar_query_reference if calendar_query else current_query_reference
             cached = next((x for x in records if x.get("kind") in ("api", "filing") and x.get("request_hash") == expected and
                            (identity_ids is None or x.get('id') in identity_ids) and
+                           (not refresh_fomc_original or not x.get('retained_from_version')) and
                            x.get("task_id") == task["id"] and x.get("research_version") == task["version"] and
                            x.get("status") == "成功待核验" and fingerprint(x.get("snapshot")) == x.get("hash") and
                            (task.get("research_mode") != "current" or x.get("kind") != "api" or
