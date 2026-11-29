@@ -23,13 +23,6 @@ def draft_reading_enabled(value):
     return value.get('observed_argument_sections') is True or type(version) is int and version == DRAFT_READING_VERSION
 
 
-def draft_risks_at_end(content):
-    if draft_editorial_enabled(content):
-        return True
-    grouped = ('peer_growth_series', 'peer_revenue_series', 'bank_profit_series', 'peer_operating_series',
-               'event_session_summary')
-    return any(any(logic.get(key) for key in grouped) for logic in content.get('draft', {}).get('logics', ()))
-
 REPORT_CONDITION_BRIEF = ('数值阈值须注明来源、方法或用户设定；自行提出的条件只能作为待验证观察条件，不写成已经验证的转折或买卖规则。')
 PARAGRAPH_BRIEF = '同一条逻辑的判断、关键数据和解释连贯成段。围绕同一判断自然换行，只有转入另一层论述时才另起一段。'
 _STRATEGY_COUNT = r'(?P<count>\d{1,4}|[一二两三四五六七八九十百千]{1,4})\s*(?:条|个)'
