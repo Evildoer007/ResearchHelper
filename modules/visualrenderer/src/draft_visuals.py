@@ -1346,4 +1346,8 @@ def logic_figure_plan(content, *, report_profile='standard'):
                 and (not isinstance(data,dict) or data.get('unit','元')=='元')):
             spec['unit']='人民币元'
             if isinstance(data,dict):data['unit']='人民币元'
+    if report_profile == 'standard':
+        result = [spec for spec in result if not (
+            spec.get('field') in ('amount', 'volume') and spec.get('unit') in UNKNOWN_FINANCIAL_UNITS
+        )]
     return _share_identical_figures(result)
