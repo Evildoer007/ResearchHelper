@@ -49,6 +49,22 @@ class DraftClientCopyTests(unittest.TestCase):
         self.assertEqual(filtered, '收入同比增长3.55%。若营业成本继续上升，毛利率将低于25%。')
         self.assertEqual(filtered[links[0]['start']:links[0]['end']], number)
 
+    def test_client_edition_projects_workflow_out_of_frozen_prose(self):
+        original = ('2026-11-2411月24日收18元，区间收益为12.85%（A1为12.85%）。'
+                    '成交额单位未明确。过去一年估值数据未取得；若估值收缩，相对表现可能回落。'
+                    '公司披露的未经审计业绩快报显示利润承压。')
+        start = original.index('18元')
+        text, references = client_research_text(original, [dict(start=start, end=start+3)],
+                                                section='risk', calculation_ids={'A1'})
+        self.assertNotIn('11月24日收', text)
+        self.assertNotIn('A1为', text)
+        self.assertNotIn('未明确', text)
+        self.assertNotIn('未取得', text)
+        self.assertIn('若估值收缩，相对表现可能回落。', text)
+        self.assertIn('公司披露的未经审计业绩快报', text)
+        self.assertEqual(text[references[0]['start']:references[0]['end']], '18元')
+        self.assertEqual(client_research_text('盈利改善但估值缺项限制空间', section='heading')[0], '盈利改善')
+
     def test_macro_headline_and_named_subseries_have_separate_readings(self):
         task, _, _ = fixture()
         task.update(draft_client_copy_version=2, entry='宏观', objects=[],
@@ -682,7 +698,10 @@ class DraftClientCopyTests(unittest.TestCase):
                     projection = tree.get_element_by_id('logic-2')
                     self.assertEqual(projection.xpath('.//a[@class="quantity-link"]'),[])
                     self.assertIn(forecast,projection.text_content())
-                    self.assertIn('缺少可核对的读数',projection.text_content())
+                    if profile == 'detailed':
+                        self.assertIn('缺少可核对的读数',projection.text_content())
+                    else:
+                        self.assertNotIn('缺少可核对的读数',projection.text_content())
 
                 for change in ('text','location','owner','ref','duplicate','clipped_clause'):
                     with self.subTest(change=change):
