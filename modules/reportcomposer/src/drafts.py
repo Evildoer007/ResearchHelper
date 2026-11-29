@@ -1704,7 +1704,7 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
                                      for row in draft.get('calculations', [])))
     from .draft_sources import (CLIENT_COPY_MARKET_LEVEL_VERSION, CLIENT_COPY_POLICY, CLIENT_COPY_PROSE_VERSION,
                                 CLIENT_COPY_VERSIONS, CLIENT_COPY_VERSION)
-    from .publication_content import client_research_text
+    from .publication_content import client_research_text, reconcile_policy_prose
     project_paper = (not internal and content.get(CLIENT_COPY_POLICY) in (CLIENT_COPY_PROSE_VERSION, CLIENT_COPY_VERSION)
                      and draft.get('origin') in ('model', 'host'))
     protect_amounts = project_paper and content.get(CLIENT_COPY_POLICY) == CLIENT_COPY_VERSION
@@ -1996,13 +1996,45 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
                 return dict(title='披露涨跌幅', data_refs=refs)
         return None
 
+    policy_dates = {}
+    if content.get('fomc_treasury_scope'):
+        from .event_market import CHINA_TIME, frozen_hong_kong_returns
+        from .official_sources import fomc_rate_statement, fomc_statement_release_clock
+
+        binding = field_links(draft, 'conclusion') or {}
+        if binding.get('text_hash') == fingerprint(draft['conclusion']):
+            records = {row['id']: row for row in content['source_records']
+                       if row.get('source') == 'official' and row.get('operation') == 'release_original'}
+            for link in binding.get('links', ()):
+                if link.get('kind') != 'statement_readout' or not quantity_basis(link):
+                    continue
+                record = records.get(link['document']['source_ref'])
+                if not record:
+                    continue
+                statement = fomc_rate_statement(record, record['snapshot']['parts'])
+                if statement and all(statement[key] == link['document'][key] for key in ('part_index', 'start', 'end')):
+                    policy_dates[statement['date']] = (record, statement)
+        if len(policy_dates) >= 2:
+            policy_records = [policy_dates[day] for day in sorted(policy_dates)]
+            official, latest = policy_records[-1]
+            if clock := fomc_statement_release_clock(official, latest, official['snapshot']['parts']):
+                from datetime import datetime
+
+                timepoint = datetime.fromisoformat(clock['scheduled_at']).astimezone(CHINA_TIME)
+                if timepoint.hour < 9:
+                    dependencies.update(frozen_hong_kong_returns(content, timepoint.date(), facts_by_id))
+    policy_confirmed = len(policy_dates) >= 2
+    policy_easing = policy_confirmed and all(a < b for a,b in zip(
+        policy_dates[max(policy_dates)][1]['rates'],
+        policy_dates[sorted(policy_dates)[-2]][1]['rates'], strict=True))
+
     def prose_space(before, after):
         return ' ' if before[-1:].isascii() and after[:1].isascii() else ''
 
     def public_prose(value, rows, binding=None, *, charted_lines=(), section=None, separate_lines=False,
                      named_calculations=None, named_observations=None, argument=None):
         from .numeric_integrity import _DRAFT_QUANTITY
-        from .publication_content import draft_quantity_presentation
+        from .publication_content import draft_quantity_presentation, shared_draft_evidence
         value = str(value)
         retained = []
         if (isinstance(binding, dict) and binding.get('text_hash') == fingerprint(value)
@@ -2025,7 +2057,11 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
                     reading_without_risks(suffix)
                     value = prefix
                     retained = [link for link in retained if link['end'] <= len(value)]
+        if policy_confirmed:
+            value, retained = reconcile_policy_prose(value, retained, easing=policy_easing)
         value, retained = reading_without_risks(value, retained)
+        if draft.get('origin') in ('model', 'host'):
+            value, retained = shared_draft_evidence(value, retained, dependencies, rows)
         if not internal:
             value, retained = client_research_text(value, retained, hide_unverified_amounts=protect_amounts,
                 editorial=editorial, section=section or 'body', calculation_ids=calculation_ids)
@@ -2837,6 +2873,11 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
     basis_notes = [note for note in reader_notes(content, client=not internal,
         comparison_refs=published_calculations if editorial else None) if note != draft['conclusion']]
     public_risks = distinct_report_risks(declared_risks, moved_risks)
+    if policy_confirmed:
+        public_risks = distinct_report_risks(reconcile_policy_prose(value, [], easing=policy_easing)[0]
+                                            for value in public_risks)
+        basis_notes = [text for note in basis_notes
+                       if (text := reconcile_policy_prose(note, [], easing=policy_easing)[0].strip())]
     if not internal:
         def client_risk_text(value):
             return client_research_text(value, hide_unverified_amounts=protect_amounts, editorial=editorial,
@@ -2933,7 +2974,8 @@ def render(content, resources, visual_profile=None, report_profile='standard', *
     return '<!doctype html><html lang="zh-CN" data-reader-version="' + escape(READER_VERSION) + '"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' \
         + '<title>' + escape(draft['title']) + '</title><style>' + css \
         + '.draft-figures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.draft-figures figure{min-width:0;margin:8px 0}.argument-visual .draft-figures{grid-template-columns:minmax(0,1fr)}table{width:100%;border-collapse:collapse}th,td{text-align:right;padding:8px;border-bottom:1px solid #DFE5EC}th:first-child,td:first-child{text-align:left}@media(max-width:640px){.draft-figures{grid-template-columns:1fr}}' \
-        + '</style><main><header class="report-header"><h1>' + escape(draft['title']) \
+        + '</style><main' + (' data-policy-original="'+('easing' if policy_easing else 'verified')+'"' if policy_confirmed else '') \
+        + '><header class="report-header"><h1>' + escape(draft['title']) \
         + '</h1><p class="report-meta"><time>' + escape(research_date_label(content['cutoff'], compact=True)) \
         + '</time></p></header>' + ''.join(sections) + source_line + '</main>' \
         + (inspection_surface(inspection_records) + '<script>' + INSPECTION_SCRIPT + '</script>' if inspection_records else '') \
