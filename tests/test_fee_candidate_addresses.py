@@ -1,18 +1,12 @@
-"""Finite fee addresses over retained originals, with all normal gates intact.
-
-Selections below are explicit test inputs, never injected into a live study.
-The retained partial task and its ledger/report remain byte-for-byte unchanged.
-"""
+"""Finite fee addresses over two synthetic PDFs with independent literal rates."""
 import copy
-import hashlib
 import json
-from pathlib import Path
 import socket
 import tempfile
 import unittest
 from unittest.mock import patch
 
-ROOT=Path(__file__).resolve().parents[1]
+from tests.fee_disclosure_fixture import fee_task, read_fee_task
 from researchhelper import output_schema as formats
 from researchhelper.contracts import ContractError,calculate,validate_calculation_context,context,canonical
 from researchhelper.evidence import candidate_evidence,validate_calculation_context_basis
@@ -20,15 +14,11 @@ from researchhelper.fee_sources import annual_fee_mentions,original_fee_choices
 from researchhelper.reasoning import evidence_contract,model_object
 from researchhelper.source_reader import read,binding,reader_version_for,validate_read_specs
 
-RETAINED=ROOT/'result/acceptance/one-sentence-research-iohya1u7/task.json'
-
-
 def prepared():
-    task=json.loads(RETAINED.read_text());task['fee_candidate_encoding']=1
-    old=task['reasoning_state']['reading']['bundle']
-    bundle=read(task,old['selection'],binding(task),old['artifact_ids'])
-    task['reasoning_state']['reading']['bundle']=bundle
-    return task,bundle
+    task = fee_task(legacy_wire_version=2)
+    bundle = read_fee_task(task, covers_only=True)
+    task['reasoning_state'] = dict(reading=dict(bundle=bundle))
+    return task, bundle
 
 
 def probe():
@@ -49,14 +39,11 @@ def probe():
 class FeeCandidateAddressTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.before=hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.retained=json.loads(RETAINED.read_text())
-        with patch.object(socket.socket,'connect',side_effect=AssertionError('No external calls')):
-            cls.prepared_task,cls.bundle=prepared()
-
-    @classmethod
-    def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest()==cls.before
+        cls.prepared_task, cls.bundle = prepared()
+        cls.cover_task = copy.deepcopy(cls.prepared_task)
+        # The prior reader only saw the cover pages, which omit rates and fund codes.
+        cls.cover_task['reasoning_state']['reading']['bundle'] = read(cls.cover_task,
+            cls.bundle['selection'], binding(cls.cover_task), cls.bundle['artifact_ids'], reader_version=2)
 
     def setUp(self):
         self.task=copy.deepcopy(self.prepared_task)
@@ -119,7 +106,11 @@ class FeeCandidateAddressTests(unittest.TestCase):
         for item in self.decode()['evidence_specs']:
             self.assertEqual(item['calculation_context']['fund_id'],item['object'].split('.')[0])
             self.assertIn('基金主代码',item['calculation_context_basis']['fund_id']['quote'])
-            if '交易代码' not in item['calculation_context_basis']['share_class']['quote']:
+            if item['object'] == '510300.SH':
+                self.assertIn('交易代码', item['calculation_context_basis']['share_class']['quote'])
+            else:
+                self.assertEqual(item['object'], '510500.SH')
+                self.assertNotIn('交易代码', item['calculation_context_basis']['share_class']['quote'])
                 self.assertIn('基金简称',item['calculation_context_basis']['share_class']['quote'])
                 self.assertTrue(any('不证明A/C' in condition for condition in item['review']['conditions']))
             self.assertNotEqual(item['calculation_context_basis']['fund_id'],item['calculation_context_basis']['share_class'])
@@ -138,7 +129,8 @@ class FeeCandidateAddressTests(unittest.TestCase):
         validate_calculation_context('management_custody_fee_summary_v1',bindings,dict(unit='%/年',period=period))
         out=calculate('management_custody_fee_comparison_v1',
             {name:item['value'] for name,item in bindings.items()},dict(unit='%/年',period=period))
-        self.assertEqual(out['value'],0)
+        self.assertEqual([item['value'] for item in specs], [0.15, 0.05, 0.15, 0.10])
+        self.assertAlmostEqual(out['value'], -0.05)
         self.assertFalse(self.task['calculations']);self.assertFalse(self.task['evidence'])
 
     def test_unknown_cross_family_and_cross_source_refs_are_rejected(self):
@@ -175,12 +167,15 @@ class FeeCandidateAddressTests(unittest.TestCase):
         self.task.pop('fee_candidate_encoding')
         self.assertEqual(self.schema()['properties']['version']['enum'],[1])
         task=copy.deepcopy(self.prepared_task)
-        views=copy.deepcopy(self.retained['reasoning_state']['reading']['bundle']['views'])
-        task['reasoning_state']['reading']['bundle']=copy.deepcopy(self.retained['reasoning_state']['reading']['bundle'])
+        views=copy.deepcopy(self.cover_task['reasoning_state']['reading']['bundle']['views'])
+        task['reasoning_state']['reading']['bundle']=copy.deepcopy(self.cover_task['reasoning_state']['reading']['bundle'])
+        for view in views:
+            self.assertEqual({part['locator'] for part in view['parts']}, {'第1页'})
+            self.assertFalse(any('年费率' in part['text'] for part in view['parts']))
         self.assertEqual(formats.fee_original_output_schema(task,views)['properties']['version']['enum'],[1])
 
     def test_explicit_legacy_reader_is_byte_identical(self):
-        task=copy.deepcopy(self.retained);old=task['reasoning_state']['reading']['bundle']
+        task=copy.deepcopy(self.cover_task);old=task['reasoning_state']['reading']['bundle']
         again=read(task,old['selection'],binding(task),old['artifact_ids'],reader_version=old['reader_version'])
         self.assertEqual(canonical(again),canonical(old))
 
@@ -188,7 +183,7 @@ class FeeCandidateAddressTests(unittest.TestCase):
         task=copy.deepcopy(self.task);task['calculation_specs']=[]
         for q in task['questions']:q['method_needs']=[]
         self.assertEqual(reader_version_for(task),2)
-        old=self.retained['reasoning_state']['reading']['bundle']
+        old=self.cover_task['reasoning_state']['reading']['bundle']
         with self.assertRaises(ContractError):
             read(task,old['selection'],binding(task),old['artifact_ids'],reader_version=4)
 
@@ -229,7 +224,7 @@ class FeeCandidateAddressTests(unittest.TestCase):
 
     def test_actual_model_transport_keeps_v2_schema_and_original_budget(self):
         from researchhelper.model import ModelSettings,ModelService
-        with tempfile.TemporaryDirectory(prefix='fee-candidates-model-',dir=ROOT/'result/acceptance') as temporary:
+        with tempfile.TemporaryDirectory(prefix='fee-candidates-model-') as temporary:
             settings=ModelSettings(temporary)
             settings.save(dict(endpoint='https://api.deepseek.com/responses',model='deepseek-flash',
                 api_key='SYNTHETIC_FEE_CANDIDATES_ONLY',extraction_mode='direct',reasoning_effort='low'))

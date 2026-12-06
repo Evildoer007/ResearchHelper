@@ -727,6 +727,20 @@ def input_fingerprint(task):
         adopted['draft_quote_scope_version'] = task['draft_quote_scope_version']
     if 'draft_quote_interval_endpoints_version' in task:
         adopted['draft_quote_interval_endpoints_version'] = task['draft_quote_interval_endpoints_version']
+    from .hkex_schedule import POLICY as HKEX_SCHEDULE_POLICY
+    from .mainland_schedule import POLICY as MAINLAND_SCHEDULE_POLICY
+
+    if HKEX_SCHEDULE_POLICY in task:
+        adopted[HKEX_SCHEDULE_POLICY] = task[HKEX_SCHEDULE_POLICY]
+    if MAINLAND_SCHEDULE_POLICY in task:
+        adopted[MAINLAND_SCHEDULE_POLICY] = task[MAINLAND_SCHEDULE_POLICY]
+    from .mainland_quotes import ETF_LATEST_POLICY as ETF_LATEST_CLOSE_POLICY, STOCK_LATEST_POLICY
+
+    for policy in (ETF_LATEST_CLOSE_POLICY, STOCK_LATEST_POLICY):
+        if policy in task:
+            adopted[policy] = task[policy]
+    if 'direct_close_answer_version' in task:
+        adopted['direct_close_answer_version'] = task['direct_close_answer_version']
     if 'draft_nav_interval_version' in task:
         adopted['draft_nav_interval_version'] = task['draft_nav_interval_version']
     if 'draft_disclosure_scope_version' in task:
@@ -735,6 +749,8 @@ def input_fingerprint(task):
         adopted['draft_excerpt_location_version'] = task['draft_excerpt_location_version']
     if 'draft_financial_period_gap_version' in task:
         adopted['draft_financial_period_gap_version'] = task['draft_financial_period_gap_version']
+    if 'direct_financial_answer_version' in task:
+        adopted['direct_financial_answer_version'] = task['direct_financial_answer_version']
     if 'draft_stated_financial_version' in task:
         adopted['draft_stated_financial_version'] = task['draft_stated_financial_version']
     if 'draft_historical_original_version' in task:
@@ -744,7 +760,10 @@ def input_fingerprint(task):
     if 'draft_source_reader_version' in task:
         adopted['draft_source_reader_version'] = task['draft_source_reader_version']
     from .economic_sources import CATALOGUE_READOUT_POLICY
-    from .event_market import MAINLAND_POLICY
+    from .event_market import MAINLAND_POLICY, MARKET_EXCLUSION_VERSION, READING_POLICY as EVENT_READING_POLICY
+    event_version = task.get(EVENT_READING_POLICY)
+    if type(event_version) is int and event_version >= MARKET_EXCLUSION_VERSION:
+        adopted[EVENT_READING_POLICY] = event_version
     from .intraday_quotes import POLICY as INTRADAY_POLICY
     from .knowledge import DRAFT_DEFINITION_POLICY
     from .market_calendar import LATEST_SESSION_CALCULATION_POLICY, LIQUIDITY_POLICY, NAMED_INDEX_MARKET_POLICY
@@ -784,7 +803,7 @@ def input_fingerprint(task):
         adopted["conversation_context"] = task["conversation_context"]
     # Address rejection is an extraction-only policy, already included in
     # the extraction digest. It must not invalidate research/source identity.
-    for policy in ('official_source_expansion_version', 'request_schema_sharing_version', 'review_revision_readiness_version', 'registered_source_reading_version',
+    for policy in ('official_source_expansion_version', 'official_directory_fallback_version', 'request_schema_sharing_version', 'review_revision_readiness_version', 'registered_source_reading_version',
                    'api_need_compatibility_version', 'discovery_planned_scope_version', 'financial_batch_query_version', 'semantic_query_encoding', 'financial_batch_followup_version',
                    'progressive_financial_acquisition_version', 'declared_reading_capacity_version', 'official_catalogue_pagination_version', 'independent_original_selections_version',
                    'index_weight_evidence_version', 'analysis_input_presentation_version', 'draft_industry_sample_version',

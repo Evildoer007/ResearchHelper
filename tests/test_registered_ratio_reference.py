@@ -1,7 +1,7 @@
 """Formula reference quantities are typed, scoped and never observed values."""
 import copy
 import json
-from pathlib import Path
+from tests.financial_presentation_fixture import load_review_task
 import unittest
 from unittest.mock import patch
 
@@ -12,14 +12,13 @@ from researchhelper.numeric_integrity import bind_numeric_statement, validate_nu
 from researchhelper.output_schema import analysis_output_schema
 from researchhelper.reasoning import analysis_contract
 
-ROOT = Path(__file__).resolve().parents[1]
-RETAINED = ROOT/'result/acceptance/one-sentence-research-xj6t95ng/task.json'
-
-
 class RegisteredRatioReferenceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.archived = load_review_task()
+
     def setUp(self):
-        self.original = RETAINED.read_bytes()
-        self.task = json.loads(self.original)
+        self.task = copy.deepcopy(self.archived)
         self.calculation = next(item for item in self.task['calculations']
             if item['method']=='operating_cash_profit_ratio_v1')
         self.question = self.calculation['question_ids'][0]
@@ -30,9 +29,6 @@ class RegisteredRatioReferenceTests(unittest.TestCase):
         self.proposal = dict(question_ids=[self.question], numeric_segments=dict(answer=[
             dict(text='现金流与净利润相等时，对应的公式比例为'), self.quantity,
             dict(text='，该数学基准不是盈利质量合格线。')]))
-
-    def tearDown(self):
-        self.assertEqual(RETAINED.read_bytes(), self.original)
 
     def bind(self, proposal=None, refs=None, calc_refs=None):
         return bind_numeric_statement(self.task, proposal or self.proposal, ['answer'],
@@ -105,26 +101,26 @@ class RegisteredRatioReferenceTests(unittest.TestCase):
                             for item in references))
         self.assertIn('reference:parity', json.dumps(analysis_output_schema(self.task)))
 
-    def test_actual_failed_proposal_only_changes_representation_in_controlled_replay(self):
-        proposal = copy.deepcopy(self.task['host_result'])
-        with self.assertRaises(ContractError): review_request(self.task, proposal)
-        # Forensic control only. Production never rewrites rejected model text.
-        for item in [*proposal['answers'].values(), *proposal['theses']]:
-            for field, parts in item['numeric_segments'].items():
-                converted = []
-                for part in parts:
-                    if set(part)!={'text'} or '100%' not in part['text']:
-                        converted.append(part)
-                        continue
-                    pieces = part['text'].split('100%')
-                    for index, text in enumerate(pieces):
-                        if index: converted.append(copy.deepcopy(self.quantity))
-                        if text: converted.append(dict(text=text))
-                item['numeric_segments'][field] = converted
-        request = review_request(self.task, proposal)
+    def test_literal_parity_in_retained_proposal_fails_until_typed_reference_is_restored(self):
+        approved = self.task['argument_support_reviews'][-1]['proposal']
+        proposal = copy.deepcopy(approved)
+        request = review_request(self.task, approved)
         targets = [item for item in request['targets'] if 'method_references' in item]
         self.assertTrue(targets)
         for target in targets:
             self.assertIn('100%', target['text'])
-            self.assertTrue(all(item['definition']['value']==100 for item in target['method_references']))
-        self.assertFalse(self.task.get('argument_support_reviews'))
+            self.assertTrue(all(item['definition']['value'] == 100 for item in target['method_references']))
+        changed = []
+        for item in [*proposal['answers'].values(), *proposal['theses']]:
+            for parts in item['numeric_segments'].values():
+                for index, part in enumerate(parts):
+                    if part.get('path') == 'reference:parity':
+                        changed.append((parts, index, part))
+                        parts[index] = dict(text='100%')
+        self.assertTrue(changed)
+        with self.assertRaises(ContractError):
+            review_request(self.task, proposal)
+        for parts, index, saved in changed:
+            parts[index] = saved
+        self.assertEqual(review_request(self.task, proposal), request)
+        self.assertEqual(self.task['argument_support_reviews'], self.archived['argument_support_reviews'])

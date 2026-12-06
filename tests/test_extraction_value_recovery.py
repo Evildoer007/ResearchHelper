@@ -1,24 +1,23 @@
 """Classify rejected JSON without keeping values; never repair or approve it."""
 import copy
 import json
-from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from tests import ROOT, schema_diagnostic_fixture, test_completed_extraction_format_recovery
+from tests.legacy_replay_fixtures import etf_task
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import DOCUMENT_CONTENT_INTENT
 from researchhelper.engine import ResearchAgent
 from researchhelper.model import ModelService, ModelSettings, ModelCompletionError
 from researchhelper.output_schema import original_span_output_schema, original_span_prompt
 from researchhelper.planning import input_fingerprint
-from researchhelper.reasoning import evidence_contract
+from researchhelper.reasoning import evidence_contract, extractable_source_views
 from researchhelper.reports import compose
 
 
 POLICY = 'extraction_value_recovery_version'
-STUDY = ROOT / 'result/acceptance/one-sentence-research-hpioqat1/task.json'
 
 
 class SubmissionValueDiagnosticTests(unittest.TestCase):
@@ -103,22 +102,30 @@ class ExtractionValueRecoveryTests(unittest.TestCase):
 
 class ValueRecoveryTransportTests(unittest.TestCase):
     def test_actual_responses_decoder_charges_rejection_and_fresh_submission(self):
-        original = STUDY.read_bytes()
-        task = json.loads(original)
-        task[POLICY] = 1  # Explicit unit projection, not an upgrade of the closed study.
-        views = task['reasoning_state']['reading']['bundle']['views']
-        schema = original_span_output_schema(task, views)
-        prompt = original_span_prompt(dict(untrusted_sources=views,
-            evidence_contract=evidence_contract(task, views)), task)
-        wire = dict(version=schema['properties']['version']['enum'][0],
-                    binding_ref=prompt['span_binding_ref'], selections=[])
-        malformed = json.dumps(wire)[:-1] + ',"selections":[]}'
+        task = etf_task()
+        self.assertEqual(task[POLICY], 1)
+        sources = copy.deepcopy(task['source_records'])
+
         def response(text):
             return json.dumps(dict(object='response', status='completed', error=None,
                 incomplete_details=None, output=[dict(type='message', role='assistant',
                 status='completed', content=[dict(type='output_text', text=text)])], usage={})).encode()
+
         before = copy.deepcopy(task['ledger'])
         with tempfile.TemporaryDirectory(prefix='value-recovery-transport-') as folder:
+            agent = ResearchAgent(ResearchArchive(folder), ROOT, offline=True)
+            try:
+                agent._adopt_method_knowledge(task)
+            finally:
+                agent.close_runtime()
+            task['input_hash'] = input_fingerprint(task)
+            views = [view for view in extractable_source_views(task) if view['kind'] == 'filing']
+            schema = original_span_output_schema(task, views)
+            prompt = original_span_prompt(dict(untrusted_sources=views,
+                evidence_contract=evidence_contract(task, views)), task)
+            wire = dict(version=schema['properties']['version']['enum'][0],
+                        binding_ref=prompt['span_binding_ref'], selections=[])
+            malformed = json.dumps(wire)[:-1] + ',"selections":[]}'
             settings = ModelSettings(folder)
             settings.save(dict(endpoint='https://api.deepseek.com/responses',
                                model='deepseek-flash', api_key='FAKE_VALUE_RECOVERY_KEY'))
@@ -141,8 +148,10 @@ class ValueRecoveryTransportTests(unittest.TestCase):
         self.assertEqual(task['ledger']['limits'], before['limits'])
         self.assertEqual(task['evidence'], [])
         self.assertEqual(task['calculations'], [])
+        task['status'] = '部分完成'
+        ResearchAgent._gap(task, '合成回归未提交任何可核验原值。', ['q1'], category='question_coverage')
         self.assertEqual(compose(task)[POLICY], 1)
-        self.assertEqual(STUDY.read_bytes(), original)
+        self.assertEqual(task['source_records'], sources)
 
     def test_new_task_policy_is_input_bound_and_does_not_upgrade_fixtures(self):
         with tempfile.TemporaryDirectory(prefix='value-recovery-policy-') as folder:

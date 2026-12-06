@@ -1,5 +1,12 @@
-"""Whole two-original source inputs fit without dropping research data."""
+"""Exercise both complete ETF reading views from the closed 5m6zeru2 export.
+
+The fixture retains the selected reading bundle, filing snapshots and task
+inputs. The acquisition ledger preserves source and object bindings. The test
+applies an earlier selector profile in memory to measure both encodings.
+"""
 import copy
+import gzip
+import hashlib
 import json
 import re
 import socket
@@ -8,17 +15,19 @@ import unittest
 from unittest.mock import patch
 
 from tests import ROOT
-from tests.probe_etf_extraction_context import RETAINED,payload_for
+from tests.probe_etf_extraction_context import payload_for
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import canonical,ContractError,fingerprint
 from researchhelper.engine import ResearchAgent
-from researchhelper.financial_sources import original_line_index
 from researchhelper.model import ModelService,ModelSettings
 from researchhelper.output_schema import (original_span_prompt,original_span_output_schema,decode_original_spans,
     _original_span_choices,_project_method_span_prompt,StructuredOutputError)
 from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import MAX_CONTEXT_CHARACTERS,model_object
 
+FIXTURE = ROOT/'tests/fixtures/etf-fee-span-projection.json.gz'
+FIXTURE_SHA256 = '1cd1d06eb21f0e1a7c704eb88dff69b120287ee8d036a2649c89016d21636865'
+EXPORT_SHA256 = '033527b4a31679d2169a0483a5b2890f5fc6c32b8e61da433b912d6a73359be5'
 MARK=re.compile(r'(?<!⟦)⟦(n[0-9]+_[0-9]+)⟧')
 
 
@@ -29,7 +38,16 @@ def restore(text):
 class MethodSpanProjectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.raw=RETAINED.read_bytes();cls.old=json.loads(cls.raw)
+        raw = FIXTURE.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != FIXTURE_SHA256:
+            raise AssertionError('Retained ETF projection fixture changed')
+        fixture = json.loads(gzip.decompress(raw))
+        if fixture['export_sha256'] != EXPORT_SHA256:
+            raise AssertionError('Unexpected source export')
+        cls.retained = fixture['inputs']
+        cls.old = copy.deepcopy(cls.retained)
+        cls.old['questions'][0]['method_needs'] = ['fee_difference_v2']
+        cls.old['input_hash'] = input_fingerprint(cls.old)
         cls.task=copy.deepcopy(cls.old)
         cls.task['original_prompt_projection_version']=1
         cls.task['input_hash']=input_fingerprint(cls.task)
@@ -37,10 +55,6 @@ class MethodSpanProjectionTests(unittest.TestCase):
         cls.prompt=original_span_prompt(cls.payload,cls.task)
         cls.schema=original_span_output_schema(cls.task,cls.views)
         cls.choices=_original_span_choices(cls.task,cls.views)
-
-    @classmethod
-    def tearDownClass(cls):
-        if RETAINED.read_bytes()!=cls.raw:raise AssertionError('Closed task changed')
 
     def setUp(self):
         guard=patch.object(socket.socket,'connect',side_effect=AssertionError('Offline projection check'))
@@ -141,7 +155,7 @@ class MethodSpanProjectionTests(unittest.TestCase):
         reply=dict(object='response',status='completed',error=None,incomplete_details=None,output=[dict(
             type='message',role='assistant',status='completed',content=[dict(type='output_text',text=json.dumps(self.wire()))])],usage={})
         task=copy.deepcopy(self.task)
-        with tempfile.TemporaryDirectory(prefix='span-projection-',dir=ROOT/'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory(prefix='span-projection-') as folder:
             settings=ModelSettings(folder);settings.save(dict(endpoint='https://api.deepseek.com/responses',
                 model='deepseek-flash',api_key='SYNTHETIC_PROJECTION_KEY',extraction_mode='direct'))
             with patch.object(ModelService,'_request_bytes',return_value=json.dumps(reply).encode()) as transport:
@@ -154,7 +168,8 @@ class MethodSpanProjectionTests(unittest.TestCase):
         old=original_span_prompt(payload_for(self.old),self.old)
         self.assertNotIn('original_prompt_encoding',old)
         self.assertEqual(self.old['status'],'已取消')
-        self.assertEqual(RETAINED.read_bytes(),self.raw)
+        self.assertEqual(self.retained['reasoning_state']['reading']['bundle']['views'], self.views)
+        self.assertEqual(self.retained['questions'][0]['method_needs'], [])
 
     def test_projection_policy_is_input_bound_and_not_a_synthetic_case_upgrade(self):
         with tempfile.TemporaryDirectory() as folder:

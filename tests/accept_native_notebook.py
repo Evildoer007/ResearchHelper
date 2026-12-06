@@ -67,7 +67,7 @@ def run():
             values=[str(setter),'set',str(pid),labels.get(args[0],args[0]),args[1]]
         elif action=='press':
             target=args[0]
-            if target.startswith('view-'):target=['研究概览','数据来源','研究底稿','研究报告','跟踪复核'][int(target[-1])]
+            if target.startswith('view-'):target=['研究概览','数据来源','研究底稿','研究报告'][int(target[-1])]
             values=[str(setter),'press',str(pid),target]
         elif action=='click':values=[str(clicker),action,str(pid),*args]
         elif action in ('focus','local-key'):values=[str(setter),'key' if action=='local-key' else 'focus',str(pid),*args]
@@ -138,7 +138,7 @@ def run():
         check('only iFinD API records used, no PDF retrieval',all(record.get('source')=='ifind' and record.get('kind')=='api' for record in task['source_records']) and not task.get('materials'))
         record.update(fact_count=len(paper.get('facts',[])),logic_count=len(paper.get('logics',[])),model_calls=task['ledger']['used']['model_calls'],data_requests=task['ledger']['used']['data_requests'])
         wait('ResDesk');press('ResDesk');wait('view-0')
-        for stage,name in [(0,'overview'),(1,'sources'),(2,'workingpaper'),(3,'report'),(4,'tracking')]:
+        for stage,name in [(0,'overview'),(1,'sources'),(2,'workingpaper'),(3,'report')]:
             press('view-'+str(stage));time.sleep(.6)
             text='\n'.join(n.get('title','') for n in snapshot())
             check(name+' native view has content',bool(text.strip()))

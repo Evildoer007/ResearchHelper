@@ -4,23 +4,26 @@ No new model/provider request, approval, production-store write or amendment of
 the saved failed study. Prompt size alone is not financial-quality acceptance.
 """
 import copy
+import gzip
 import hashlib
 import json
 from pathlib import Path
 import unittest
 
 from researchhelper.contracts import canonical,fingerprint
-from researchhelper.planning import question_specs
+from researchhelper.model_presentation import restore
+from researchhelper.planning import input_fingerprint,question_specs
 from researchhelper.reasoning import evidence_contract,model_object
 import researchhelper.reasoning as reasoning
 
 ROOT=Path(__file__).resolve().parents[1]
-RETAINED=ROOT/'result/acceptance/default-app-investment-zmljdjci/task.json'
+RETAINED=ROOT/'tests/fixtures/financial-original.json.gz'
 
 
 def retained_payload():
-    task=json.loads(RETAINED.read_text())
-    bundle=task['reasoning_state']['reading']['bundle'];views=bundle['views']
+    fixture=json.loads(gzip.decompress(RETAINED.read_bytes()))
+    task,bundle=fixture['task'],fixture['reading']
+    views=bundle['views']
     contract=evidence_contract(task,views)
     payload=dict(question=task['question'],intent=task['intent'],objects=task['objects'],cutoff=task['cutoff'],
         questions=question_specs(task),calculations=task['calculation_specs'],evidence_contract=contract,
@@ -117,7 +120,10 @@ class MaterialPromptProjectionTests(unittest.TestCase):
     def test_normal_phase_uses_material_guidance_and_retains_both_input_hashes(self):
         model=RecordingModel();task_before=copy.deepcopy(self.task)
         result,receipt=model_object(model,self.task,'extract',self.payload,{'evidence_specs'})
-        presented=json.loads(model.messages[1]['content'])
+        wire=json.loads(model.messages[1]['content'])
+        presented=restore(wire)
+        self.assertEqual(receipt['input_presentation']['body_hash'],fingerprint(wire))
+        self.assertEqual(receipt['input_presentation']['logical_context_hash'],fingerprint(presented))
         self.assertEqual(result,{'evidence_specs':[]})
         self.assertTrue(reasoning.MATERIAL_EXTRACTION_RULE in model.messages[0]['content'])
         self.assertEqual(receipt['material_prompt_version'],1)
@@ -129,11 +135,12 @@ class MaterialPromptProjectionTests(unittest.TestCase):
     def test_strict_provider_keeps_existing_schema_phase_path(self):
         model=RecordingModel();model.supports_structured_analysis=lambda:True
         _,receipt=model_object(model,self.task,'extract',self.payload,{'evidence_specs'})
-        self.assertEqual(fingerprint(json.loads(model.messages[1]['content'])),fingerprint(self.payload))
+        self.assertEqual(fingerprint(restore(json.loads(model.messages[1]['content']))),fingerprint(self.payload))
         self.assertNotIn('material_prompt_version',receipt)
 
     def test_historical_research_does_not_gain_current_version_availability(self):
         task=copy.deepcopy(self.task);task['research_mode']='historical'
+        task['input_hash']=input_fingerprint(task)
         payload=copy.deepcopy(self.payload)
         payload['evidence_contract']=evidence_contract(task,payload['untrusted_sources'])
         projected,applied=reasoning.material_prompt_projection(payload)
@@ -145,12 +152,13 @@ class MaterialPromptProjectionTests(unittest.TestCase):
 
     def test_prompt_size_reduction_keeps_all_negative_and_exception_spans(self):
         model=RecordingModel();model_object(model,self.task,'extract',self.payload,{'evidence_specs'})
-        presented=json.loads(model.messages[1]['content'])
+        wire=json.loads(model.messages[1]['content'])
+        presented=restore(wire)
         original_size=len(canonical(self.payload))
-        self.assertLess(len(canonical(presented)),original_size*.95)
+        self.assertLess(len(canonical(wire)),original_size*.95)
         self.assertEqual(presented['source_reading'],self.payload['source_reading'])
         self.assertEqual(presented['untrusted_sources'],self.payload['untrusted_sources'])
-        self.assertEqual(len(presented['untrusted_sources'][0]['parts']),47)
+        self.assertEqual(len(presented['untrusted_sources'][0]['parts']),80)
 
 
 if __name__=='__main__':print(json.dumps(prompt_statistics(),ensure_ascii=False,indent=2))

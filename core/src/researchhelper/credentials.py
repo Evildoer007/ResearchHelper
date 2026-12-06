@@ -215,12 +215,11 @@ class LocalSecretStore:
 def replace_references(path, store, public, values, old_references, expected):
     """Commit a secret-free config; rollback only new unadopted records on failure.
 
-values maps purpose to a credential; the returned refs are also passed to the
-caller-provided serializer. A blank value means explicit removal. Superseded
-records are removed only after commit; cleanup failures never revoke a working
-new credential or remove an arbitrary/unreferenced file.
-"""
-    created, adopted = {}, {}
+    A blank value explicitly removes a credential. Omitted purposes keep their
+    references without reading the corresponding secret. Superseded records
+    are removed only after their replacements have been committed.
+    """
+    created, adopted = {}, dict(old_references)
     committed = False
     try:
         for purpose, value in values.items():

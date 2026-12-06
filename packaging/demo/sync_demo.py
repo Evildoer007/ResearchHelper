@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -20,18 +21,28 @@ from build_current import build_lock, verify_current_build, write_record
 from release_retention import permanent_cleanup_enabled
 
 DESTINATION = Path('/Users/haoranxu/Desktop/demo/ResearchHelper demo')
+# The desktop site's introduction, workflow and case library have their own links.
+# They are outside the generated workbench and remain owned by that site.
+DESKTOP_PUBLIC_PAGES = {'introduction.html', 'workflow.html', 'verified-cases.js'}
 PRIVATE_FILES = {'config.local.json', 'model-settings.json', 'source-settings.json',
                  'execution-policy.json', 'local-account.json', 'local-sessions.json', 'passwords.json', '.env'}
 PRIVATE_PARTS = {'__pycache__', '.local', 'credentials', 'installation-backups', 'demo-backups', 'live-connectivity', '.git', 'data', 'result'}
 TOP_LEVEL = {'README.md', 'index.html', 'main.py', 'manifest.json', 'app', 'assets', 'licenses', 'public', 'researchhelper'}
+NUMBERED_PUBLIC_COPY = re.compile(r'(?P<stem>.+) (?:[2-9]|[1-9][0-9]+)(?P<suffix>\.[^.]+)')
+
+
+def digest_stream(stream):
+    value = hashlib.sha256()
+    size = 0
+    for block in iter(lambda: stream.read(1024 * 1024), b''):
+        value.update(block)
+        size += len(block)
+    return value.hexdigest(), size
 
 
 def digest(path):
-    value = hashlib.sha256()
     with Path(path).open('rb') as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b''):
-            value.update(block)
-    return value.hexdigest()
+        return digest_stream(stream)[0]
 
 
 def ordinary(path):
@@ -118,15 +129,54 @@ def release_files(candidate, version):
     return source, files
 
 
+def file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def file_state(path):
-    ordinary(path)
-    if not path.exists():
-        return None
-    if not path.is_file():
-        raise ValueError('同步目标存在文件与目录冲突：' + str(path))
-    info = path.stat()
-    return {'sha256': digest(path), 'inode': info.st_ino, 'size': info.st_size,
-            'mtime_ns': info.st_mtime_ns, 'mode': info.st_mode & 0o777}
+    # A File Provider placeholder can be replaced while reading triggers hydration.
+    # Only retry an incomplete read or a descriptor explicitly marked dataless.
+    mode = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    for attempt in range(3):
+        ordinary(path)
+        try:
+            listed = path.lstat()
+        except FileNotFoundError:
+            if attempt == 0:
+                return None
+            raise
+        if not stat.S_ISREG(listed.st_mode):
+            raise ValueError('同步目标存在文件与目录冲突：' + str(path))
+        fd = os.open(path, mode)
+        with os.fdopen(fd, 'rb') as stream:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError('同步目标不是普通文件：' + str(path))
+            sha256, size = digest_stream(stream)
+            after = os.fstat(fd)
+            current = ordinary(path).lstat()
+            # Darwin's SF_DATALESS is absent from some Python stat modules.
+            dataless = getattr(stat, 'SF_DATALESS', 0x40000000)
+            if any(getattr(info, 'st_flags', 0) & dataless for info in (listed, before, after, current)):
+                continue
+            if before.st_size == after.st_size and size < after.st_size:
+                if os.path.samestat(after, current) and file_identity(before) != file_identity(after):
+                    raise ValueError('同步目标在读取期间变化：' + str(path))
+                continue
+            if size != after.st_size or not all(file_identity(info) == file_identity(after)
+                                                for info in (listed, before, current)):
+                raise ValueError('同步目标在读取期间变化：' + str(path))
+            return {'sha256': sha256, 'device': after.st_dev, 'inode': after.st_ino, 'size': size,
+                    'mtime_ns': after.st_mtime_ns, 'mode': after.st_mode & 0o777}
+    raise ValueError('同步目标未能完整读取：' + str(path))
+
+
+def matches_destination(path, expected):
+    current = file_state(path)
+    if current is None or expected is None:
+        return current is expected
+    # A file provider may round timestamps while preserving this file and its bytes.
+    return all(current[key] == expected[key] for key in ('sha256', 'device', 'inode', 'size', 'mode'))
 
 
 def untouched_state(target, files):
@@ -155,6 +205,37 @@ def untouched_state(target, files):
     return result
 
 
+def public_inventory(target, files, *, preserved=()):
+    """Inventory everything served from public, including hidden files and symlinks."""
+    public = ordinary(target / 'public')
+    expected = {name.removeprefix('public/') for name in files if name.startswith('public/')}
+    if not expected:
+        raise ValueError('候选缺少public发布文件')
+    extras = []
+    present = set()
+    preserved_files = {}
+
+    def visit(directory):
+        for path in sorted(directory.iterdir()):
+            info = path.lstat()
+            mode = info.st_mode
+            if stat.S_ISDIR(mode):
+                visit(path)
+                continue
+            name = path.relative_to(public).as_posix()
+            present.add(name)
+            if name in preserved and name not in expected and stat.S_ISREG(mode):
+                preserved_files[name] = file_state(path)['sha256']
+            elif name not in expected or not stat.S_ISREG(mode):
+                kind = 'symlink' if stat.S_ISLNK(mode) else 'file' if stat.S_ISREG(mode) else 'special'
+                extras.append({'path': name, 'kind': kind, 'bytes': info.st_size})
+
+    if public.exists():
+        visit(public)
+    return {'root': str(public), 'expected_files': len(expected), 'present_files': len(present),
+            'missing': sorted(expected - present), 'unexpected': extras, 'preserved': preserved_files}
+
+
 def destination_plan(target, files):
     target = ordinary(target)
     if not target.is_dir():
@@ -170,6 +251,57 @@ def destination_plan(target, files):
         states[name] = file_state(path)
     return {'target': target, 'states': states, 'untouched': untouched_state(target, files)}
 
+
+
+def generated_public_copies(root, plans, files, inventories, candidate_path):
+    """Match each numbered copy against the same file in accepted deliveries."""
+    candidates, required = [], set()
+    for index, (plan, inventory) in enumerate(zip(plans, inventories, strict=True)):
+        for extra in inventory['unexpected']:
+            relative = Path(extra['path'])
+            match = NUMBERED_PUBLIC_COPY.fullmatch(relative.name)
+            if extra['kind'] != 'file' or not match:
+                return []
+            original = 'public/' + relative.with_name(match['stem'] + match['suffix']).as_posix()
+            if original not in files:
+                return []
+            states = plan['states']
+            canonical = states[original]
+            manifest, alias = (states[name] for name in ('manifest.json', 'researchhelper-release.json'))
+            if not canonical or not manifest or not alias or manifest['sha256'] != alias['sha256']:
+                return []
+            name = 'public/' + extra['path']
+            state = file_state(plan['target'] / name)
+            if state is None or name not in plan['untouched']:
+                return []
+            candidates.append((index, name, original, state))
+            required.update(((index, original, state['sha256']), (index, original, canonical['sha256'])))
+    if not required:
+        return []
+    evidence = {(index, name, sha): str(candidate_path) for index, name, sha in required if sha == files[name]}
+    destinations = [str(plan['target']) for plan in plans]
+    history = root / 'result/maintenance/demo-sync'
+    for path in sorted(history.glob('*/receipt.json'), reverse=True):
+        if required <= evidence.keys():
+            break
+        try:
+            record, _ = read_receipt(path, root)
+        except (ValueError, OSError):
+            continue
+        if (not isinstance(record, dict) or record.get('schema') != 'researchhelper.demo-sync.v2'
+                or record.get('status') != 'synced_offline_candidate' or record.get('destinations') != destinations
+                or record.get('untouched_files_unchanged') is not True or not isinstance(record.get('changes'), list)):
+            continue
+        for row in record['changes']:
+            if not isinstance(row, dict):
+                continue
+            index, name, after = row.get('destination'), row.get('file'), row.get('after')
+            if type(index) is int and isinstance(name, str) and isinstance(after, str) and (index, name, after) in required:
+                evidence.setdefault((index, name, after), str(path))
+    if not required <= evidence.keys():
+        return []
+    return [(index, name, original, state, evidence[index, original, state['sha256']])
+            for index, name, original, state in candidates]
 
 
 def sync_recovery_directory(root, recovery):
@@ -200,9 +332,10 @@ def sync_current(candidate_path, package_path, browser_path, *, root=ROOT, recov
         from reconcile_delivery import reconcile_downloads
         reconcile_downloads(root,root/'dist')
         candidate, evidence = acceptance(candidate_path, package_path, browser_path, root)
-        version = (root / 'VERSION').read_text(encoding='utf-8').strip()
+        version = json.loads((Path(candidate['payload']) / 'release-manifest.json').read_text())['version']
         source, files = release_files(candidate, version)
         targets = (root / 'demo', DESTINATION)
+        public_pages = ((), DESKTOP_PUBLIC_PAGES)
         if targets[0] == targets[1] or any(target.is_relative_to(source) for target in targets):
             raise ValueError('同步目标重叠')
         plans = [destination_plan(target, files) for target in targets]
@@ -223,23 +356,38 @@ def sync_current(candidate_path, package_path, browser_path, *, root=ROOT, recov
                   'production_store_touched': False, 'model_calls': 0, 'real_data_requests': 0}
         record['planned_changes'] = [{'destination': index, 'file': name,
                                      'before': state, 'after': files[name]} for index, name, state in changes]
-        committed, created_dirs = [], []
+        committed, created_dirs, moved_copies = [], [], []
+        backup_created = False
         try:
+            record['public_preflight'] = [public_inventory(target, files, preserved=pages)
+                                          for target, pages in zip(targets, public_pages)]
+            copies = generated_public_copies(root, plans, files, record['public_preflight'], candidate_path)
+            extra_count = sum(len(tree['unexpected']) for tree in record['public_preflight'])
+            if extra_count:
+                if len(copies) != extra_count:
+                    record['recovery_directory'] = None
+                    raise ValueError('public发布目录存在候选清单外文件，详见同步回执：' + str(receipt_path))
+                backup = recovery / ('ResearchHelper-demo-sync-' + identity)
+                record['recovery_directory'] = str(backup)
+                record['generated_copies'] = []
+                record['planned_generated_copies'] = [{'destination': index, 'file': name, 'sha256': state['sha256'],
+                    'provenance': provenance} for index, name, _, state, provenance in copies]
             write_record(receipt_path, record)
             if backup:
                 backup.mkdir(mode=0o700, exist_ok=False)
+                backup_created = True
             with tempfile.TemporaryDirectory(prefix='demo-sync-', dir=root / 'result') as directory:
                 stage = Path(directory)
                 for index, name, state in changes:
                     original = targets[index] / name
-                    if file_state(original) != state:
+                    if not matches_destination(original, state):
                         raise RuntimeError('目标在盘点后变化，未覆盖：' + str(original))
                     if state:
                         saved = backup / str(index) / name
                         saved.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(original, saved)
                         saved.chmod(0o600)
-                        if digest(saved) != state['sha256'] or file_state(original) != state:
+                        if digest(saved) != state['sha256'] or not matches_destination(original, state):
                             raise RuntimeError('恢复副本与原文件不一致')
                     staged = stage / str(index) / name
                     staged.parent.mkdir(parents=True, exist_ok=True)
@@ -250,10 +398,28 @@ def sync_current(candidate_path, package_path, browser_path, *, root=ROOT, recov
                     raise RuntimeError('候选或验收回执在复制前变化')
                 record['status'] = 'copying'
                 write_record(receipt_path, record)
+                for index, name, original, state, provenance in copies:
+                    target = targets[index] / name
+                    if (not matches_destination(target, state)
+                            or not matches_destination(targets[index] / original, plans[index]['states'][original])):
+                        raise RuntimeError('Demo旧副本在核对后变化：' + str(target))
+                    saved = backup / 'generated-copies' / str(index) / name
+                    saved.parent.mkdir(parents=True, exist_ok=True)
+                    saved.touch(exist_ok=False)  # A directory raced into the source cannot replace this file.
+                    os.replace(target, saved)
+                    observed = saved.lstat()
+                    moved_copies.append((target, saved, file_identity(observed)))
+                    if not stat.S_ISREG(observed.st_mode) or not matches_destination(saved, state):
+                        record['unverified_moved_copy'] = {'source': str(target), 'recovery': str(saved)}
+                        raise RuntimeError('Demo旧副本在移动期间变化：' + str(target))
+                    plans[index]['untouched'].pop(name)
+                    record['generated_copies'].append({'destination': index, 'file': name,
+                        'sha256': state['sha256'], 'provenance': provenance, 'recovery': str(saved)})
+                    write_record(receipt_path, record)
                 changes.sort(key=lambda row: (row[1] in {'index.html', 'manifest.json', 'researchhelper-release.json'}, row[0], row[1]))
                 for index, name, state in changes:
                     target = targets[index] / name
-                    if file_state(target) != state:
+                    if not matches_destination(target, state):
                         raise RuntimeError('目标在复制前变化，未覆盖：' + str(target))
                     missing, parent = [], target.parent
                     while not parent.exists():
@@ -267,6 +433,13 @@ def sync_current(candidate_path, package_path, browser_path, *, root=ROOT, recov
                     record['changes'].append({'destination': index, 'file': name,
                                               'before': state['sha256'] if state else None, 'after': files[name]})
                     write_record(receipt_path, record)
+                record['public_after_copy'] = [public_inventory(target, files, preserved=pages)
+                                               for target, pages in zip(targets, public_pages)]
+                if any(tree['unexpected'] or tree['missing'] for tree in record['public_after_copy']):
+                    raise RuntimeError('复制后public发布目录与候选清单不一致')
+                if any(after['preserved'] != before['preserved'] for before, after in
+                       zip(record['public_preflight'], record['public_after_copy'])):
+                    raise RuntimeError('桌面独立页面在同步期间变化')
                 for plan in plans:
                     if any(digest(plan['target'] / name) != expected for name, expected in files.items()):
                         raise RuntimeError('同步后的发布文件校验失败')
@@ -300,10 +473,22 @@ def sync_current(candidate_path, package_path, browser_path, *, root=ROOT, recov
                     parent.rmdir()
                 except OSError:
                     pass
+            restored = []
+            for target, saved, identity_at_move in reversed(moved_copies):
+                try:
+                    if file_identity(saved.lstat()) != identity_at_move:
+                        raise ValueError('Demo副本已在恢复区发生变化')
+                    os.link(saved, target, follow_symlinks=False)
+                    saved.unlink()
+                    restored.append(str(target))
+                except (OSError, ValueError):
+                    conflicts.append(str(target))
+            if moved_copies:
+                record['restored_generated_copies'] = restored
             record.update(status='failed', error=str(error), rollback_conflicts=conflicts)
             raise
         finally:
             write_record(receipt_path, record)
-            if backup:
+            if backup_created:
                 write_record(backup / 'ResearchHelper-recovery.json', record)
         return {**record, 'receipt': str(receipt_path)}

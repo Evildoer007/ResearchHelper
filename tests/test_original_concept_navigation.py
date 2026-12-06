@@ -1,13 +1,12 @@
 """Locked conceptual search terms point to real read text, never approve facts."""
 import copy
-import json
 import re
 import unittest
 from unittest.mock import patch
 
-from tests import ROOT
+from tests.original_reading_fixture import original_task
 from tests.probe_etf_extraction_context import payload_for
-from researchhelper.contracts import ContractError,canonical
+from researchhelper.contracts import ContractError,canonical,fingerprint
 from researchhelper.knowledge import literal_navigation_rule
 from researchhelper.output_schema import (_original_span_choices,_expand_local_span,_present_concept_navigation,
     original_span_prompt,original_span_output_schema,provider_request_schema,ORIGINAL_SPAN_PROTOCOL)
@@ -21,26 +20,33 @@ POLICY='original_concept_navigation_version'
 class OriginalConceptNavigationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.path=ROOT/'result/acceptance/one-sentence-research-onlmhtfa/task.json'
-        cls.raw=cls.path.read_bytes();cls.task=json.loads(cls.raw)
-        cls.task[POLICY]=1;cls.task['input_hash']=input_fingerprint(cls.task)
+        cls.task=original_task()
+        cls.raw=fingerprint(cls.task['source_records'])
         cls.views=cls.task['reasoning_state']['reading']['bundle']['views']
 
     @classmethod
-    def tearDownClass(cls):assert cls.path.read_bytes()==cls.raw
+    def tearDownClass(cls):assert fingerprint(cls.task['source_records'])==cls.raw
 
     def test_keyword_addresses_reconstruct_actual_same_window_text_for_both_funds(self):
-        payload=payload_for(self.task);before=canonical(payload)
-        shown=original_span_prompt(payload,self.task);rule=shown['concept_navigation']
-        self.assertFalse(rule['financial_approval'])
-        choices={c['source_ref']:c for c in _original_span_choices(self.task,self.views)}
-        for view in shown['untrusted_sources']:
-            self.assertTrue(view['concept_hits'])
-            for term,part,start,end in view['concept_hits']:
-                span=_expand_local_span(choices[view['source_ref']],dict(part=part,start=start,end=end))
-                quote=selected_original_span(choices[view['source_ref']]['lines'],span)['quote']
-                self.assertIn(rule['terms'][term],re.sub(r'\s+','',quote))
-        self.assertEqual(canonical(payload),before)
+        for task, local in ((self.task, False), (original_task(dense=True), True)):
+            with self.subTest(page_local=local):
+                payload=payload_for(task);before=canonical(payload)
+                shown=original_span_prompt(payload,task);rule=shown['concept_navigation']
+                self.assertFalse(rule['financial_approval'])
+                choices={c['source_ref']:c for c in _original_span_choices(task,payload['untrusted_sources'])}
+                for view in shown['untrusted_sources']:
+                    self.assertTrue(view['concept_hits'])
+                    choice=choices[view['source_ref']]
+                    for term,*address in view['concept_hits']:
+                        if local:
+                            part,start,end=address
+                            span=_expand_local_span(choice,dict(part=part,start=start,end=end))
+                        else:
+                            start,end=address
+                            span=dict(start=start,end=end)
+                        quote=selected_original_span(choice['lines'],span)['quote']
+                        self.assertIn(rule['terms'][term],re.sub(r'\s+','',quote))
+                self.assertEqual(canonical(payload),before)
 
     def test_untrusted_text_negation_is_preserved_and_nothing_is_inferred_from_absence(self):
         rule=dict(version=1,terms=['本基金跟踪'],financial_approval=False,selection='first_hit_per_term')
@@ -80,15 +86,13 @@ class OriginalConceptNavigationTests(unittest.TestCase):
         bad=dict(self.task,input_hash='stale')
         with self.assertRaises(ContractError):literal_navigation_rule(bad)
 
-    def test_four_actual_originals_fit_without_removing_source_characters_or_methods(self):
-        path=ROOT/'result/acceptance/autonomous-data-phase-yr9yq5lu/task.json';raw=path.read_bytes()
-        task=json.loads(raw);task.update({POLICY:1,'original_local_span_version':1,
-            'original_whole_part_selection_version':1,'method_excerpt_selection_version':1,
-            'method_literal_address_version':1,'structured_schema_sharing_version':1})
-        task['input_hash']=input_fingerprint(task);payload=payload_for(task)
+    def test_four_originals_fit_without_removing_source_characters_or_methods(self):
+        task=original_task(dense=True)
+        before=fingerprint(task)
+        payload=payload_for(task)
         shown=original_span_prompt(payload,task);schema=original_span_output_schema(task,payload['untrusted_sources'])
         self.assertEqual(len(shown['untrusted_sources']),4)
         self.assertEqual(shown['questions'],payload['questions'])
         self.assertLessEqual(len(canonical(shown))+len(canonical(provider_request_schema(task,schema,ORIGINAL_SPAN_PROTOCOL))),MAX_CONTEXT_CHARACTERS)
         self.assertEqual(task['ledger']['limits'],dict(data_requests=100,model_calls=8,seconds=600))
-        self.assertEqual(path.read_bytes(),raw)
+        self.assertEqual(fingerprint(task),before)

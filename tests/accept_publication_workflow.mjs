@@ -9,7 +9,7 @@ try{
  const page=await ctx.newPage();page.on('pageerror',e=>record.errors.push(e.message));await page.goto(base.href);
  await page.locator('#login-account').fill('admin');await page.locator('#login-password').fill('66666666');await page.locator('#login-submit').click();await page.waitForFunction(()=>typeof workspaceReady!=='undefined'&&workspaceReady);
  await page.evaluate(async()=>{const task=await api('/api/cases',{id:'etf'});tasks.unshift(task);setTask(task)});
- await page.locator('#chat .rh-process [data-action=start]').click();await page.waitForFunction(()=>selected?.delivery,null,{timeout:30000});
+ await page.locator('#chat-form .send-control[data-task-operation=start]').click();await page.waitForFunction(()=>selected?.delivery,null,{timeout:30000});
  const frozen=await page.evaluate(()=>JSON.stringify(selected));const task=await page.evaluate(()=>structuredClone(selected));
  const boot=await (await ctx.request.get(new URL('/api/bootstrap',base).href)).json();
  await page.evaluate(()=>{switchMode('desk');view(3)});const report=page.frameLocator('#report-frame');await report.locator('main').waitFor();
@@ -18,7 +18,8 @@ try{
  assert.equal(await report.locator('meta[name=rh-report-profile]').getAttribute('content'),'detailed');
  assert.equal(await page.evaluate(()=>JSON.stringify(selected)),frozen);record.checks.push('standard/detailed use the same frozen task');
  for(const format of ['html','pdf','docx','xlsx','csv']){
-  await page.locator('#report-format').selectOption(format,{force:true});const event=page.waitForEvent('download');await page.locator('[data-action=export]').first().click();
+  await page.locator('#content .report-export-toggle').click();
+  const event=page.waitForEvent('download');await page.locator('#content [data-export-format="'+format+'"]').click();
   const download=await event;assert.equal(await download.failure(),null);assert(download.suggestedFilename().endsWith('.'+format));const file=path.join(output,'app-report.'+format);await download.saveAs(file);const bytes=await readFile(file);
   if(format==='pdf')assert(bytes.subarray(0,5).toString()==='%PDF-');if(['docx','xlsx'].includes(format))assert(bytes.subarray(0,2).toString()==='PK');if(format==='html')assert(bytes.toString().includes('数据依据'));
   record.checks.push(format+' exported through the real App route');

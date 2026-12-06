@@ -170,6 +170,10 @@ def _source_worker(connection, deadline):
             from .etf_trading import download
             send({'kind': 'stage', 'stage': '获取ETF交易资料', 'network_request_started': True})
             payload = download(spec['operation'], spec['code'], remaining)
+        elif operation_kind == 'official_stock_trading':
+            from .mainland_quotes import download_stock
+            send({'kind': 'stage', 'stage': '获取个股日行情', 'network_request_started': True})
+            payload = download_stock(spec['code'], remaining)
         elif operation_kind == 'official_hsi_history':
             from .event_market import download_snapshot
             send({'kind': 'stage', 'stage': '获取港股指数历史', 'network_request_started': True})
@@ -178,6 +182,11 @@ def _source_worker(connection, deadline):
             from .event_market import download_mainland_snapshot
             send({'kind': 'stage', 'stage': '获取境内指数历史', 'network_request_started': True})
             payload = download_mainland_snapshot(spec['parameters'], remaining)
+        elif operation_kind == 'official_hkex_day_close':
+            from .hkex_quotes import download
+
+            send({'kind': 'stage', 'stage': '获取香港交易所主板日报', 'network_request_started': True})
+            payload = download(spec['parameters'], remaining)
         elif operation_kind == 'official_h15_treasury_yields':
             from .treasury_rates import download_snapshot
             send({'kind': 'stage', 'stage': '获取美债固定期限收益率', 'network_request_started': True})
@@ -317,6 +326,15 @@ def official_etf_trading(task, operation, code, started, timeout, event, *, acti
         allowed_stages={'获取ETF交易资料'}, on_stage=on_stage)
 
 
+def official_stock_trading(task, operation, code, started, timeout, event, *, active=None, on_stage=None):
+    from .mainland_quotes import STOCK_DAILY
+
+    if operation != STOCK_DAILY:
+        raise ContractError('未登记个股日行情操作')
+    return run_isolated(task, dict(kind='official_stock_trading', code=code), started, timeout, event,
+        _source_worker, active=active, label='个股日行情', allowed_stages={'获取个股日行情'}, on_stage=on_stage)
+
+
 def official_hsi_history(task, codes, started, timeout, event, *, active=None, on_stage=None):
     return run_isolated(task, dict(kind='official_hsi_history', codes=codes), started, timeout, event,
         _source_worker, active=active, label='港股指数历史', allowed_stages={'获取港股指数历史'}, on_stage=on_stage)
@@ -325,6 +343,12 @@ def official_hsi_history(task, codes, started, timeout, event, *, active=None, o
 def official_mainland_index_history(task, parameters, started, timeout, event, *, active=None, on_stage=None):
     return run_isolated(task, dict(kind='official_mainland_index_history', parameters=parameters), started, timeout,
         event, _source_worker, active=active, label='境内指数历史', allowed_stages={'获取境内指数历史'}, on_stage=on_stage)
+
+
+def official_hkex_day_close(task, parameters, started, timeout, event, *, active=None, on_stage=None):
+    return run_isolated(task, dict(kind='official_hkex_day_close', parameters=parameters), started, timeout,
+        event, _source_worker, active=active, label='香港交易所主板日报',
+        allowed_stages={'获取香港交易所主板日报'}, on_stage=on_stage)
 
 
 def official_h15_treasury_yields(task, parameters, started, timeout, event, *, active=None, on_stage=None):

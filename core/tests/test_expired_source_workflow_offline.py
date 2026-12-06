@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from researchhelper.archive import ResearchArchive
-from researchhelper.contracts import ContractError
+from researchhelper.contracts import ContractError, fingerprint
 from researchhelper.engine import ResearchAgent
 from researchhelper.reasoning import supplement_request_blocked, validate_supplement
 
@@ -56,11 +56,22 @@ class ExpiredSourceWorkflowTests(unittest.TestCase):
         return need
 
     def test_collector_expiry_blocks_same_source_and_same_question_switch(self):
-        self.expire()
+        need = self.expire()
         self.assertTrue(supplement_request_blocked(self.task, "tinyshare", ["q1"]))
         self.assertTrue(supplement_request_blocked(self.task, "ifind", ["q1"]))
         self.assertTrue(supplement_request_blocked(self.task, "tinyshare", ["q2"]))
         self.assertFalse(supplement_request_blocked(self.task, "ifind", ["q2"]))
+        reopened = ResearchArchive(self.agent.archive.root).get(self.task['id'])
+        event = reopened['ledger']['dispatches'][-1]
+        self.assertEqual(event['fingerprint'], fingerprint({key: need[key] for key in ('source', 'operation', 'parameters')}))
+        attempt = reopened['source_attempts'][event['fingerprint']]
+        self.assertEqual((attempt['source'], attempt['operation']), ('tinyshare', 'daily'))
+        self.assertEqual(attempt['batch'], event['batch'])
+        self.assertEqual(attempt['permission_scope'], dict(task_id=reopened['id'], research_version=reopened['version'],
+            input_hash=reopened['input_hash'], question_ids=['q1']))
+        self.assertFalse(supplement_request_blocked(reopened, 'ifind', ['q2']))
+        event['operation'] = 'wrong_operation'
+        self.assertTrue(supplement_request_blocked(reopened, 'ifind', ['q2']))
 
     def test_new_window_does_not_circumvent_expiry_or_spend(self):
         self.expire()
@@ -112,6 +123,31 @@ class ExpiredSourceWorkflowTests(unittest.TestCase):
     def test_unbound_expiry_cannot_authorize_independent_dispatch(self):
         self.task["ledger"]["dispatches"].append({"failure_code": "credential_expired", "status": "授权已过期"})
         self.assertTrue(supplement_request_blocked(self.task, "ifind", ["q2"]))
+
+    def test_ifind_http_authentication_is_distinct_from_data_permission(self):
+        need = self.need(source='ifind')
+        self.task['host_result'] = {'data_requests': [need]}
+        request = {key: need[key] for key in ('source', 'operation', 'parameters')}
+        common = dict(source='ifind', operation=need['operation'], kind='data_requests',
+                      fingerprint=fingerprint(request), status='HTTP请求未通过')
+        for status, category in ((401, 'authentication_failed'), (403, 'permission_denied')):
+            with self.subTest(status=status):
+                self.task['ledger']['dispatches'] = [dict(common, http_status=status, supplier_rejection_category=category)]
+                self.assertTrue(supplement_request_blocked(self.task, 'ifind', ['q1']))
+                self.assertTrue(supplement_request_blocked(self.task, 'tinyshare', ['q1']))
+                self.assertEqual(supplement_request_blocked(self.task, 'official', ['q1']), status == 403)
+
+    def test_ifind_only_instruction_still_blocks_public_request_after_401(self):
+        from researchhelper.draft_sources import validate_stated_source
+
+        self.agent.draft_first = True
+        task = self.agent.create('查询600000.SH的收盘价。只用iFinD。', objects=['600000.SH'])
+        with self.assertRaises(ContractError):
+            validate_stated_source(task, 'official')
+        task['ledger']['dispatches'].append(dict(source='ifind', operation='get_access_token',
+            purpose='鉴权', kind='data_requests', status='鉴权HTTP未通过', http_status=401,
+            supplier_rejection_category='authentication_failed'))
+        self.assertTrue(supplement_request_blocked(task, 'official', ['q1']))
 
     def test_expiry_does_not_delete_existing_evidence_or_refund_budget(self):
         self.expire()

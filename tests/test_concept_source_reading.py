@@ -1,12 +1,11 @@
 """Read locked concept locations without facts, network or old-task mutation."""
 import copy
-import json
 import re
 import unittest
 from unittest.mock import patch
 
-from tests import ROOT
-from researchhelper.contracts import ContractError,canonical
+from tests.original_reading_fixture import original_task
+from researchhelper.contracts import ContractError,canonical,fingerprint
 from researchhelper.planning import input_fingerprint
 from researchhelper.source_reader import (binding,concept_reader_queries,concept_reader_rule,
     read,reader_version_for,validate_reading,CONTEXT_LIMIT,MAX_QUERY_CANDIDATES)
@@ -22,15 +21,14 @@ class ConceptSourceReadingTests(unittest.TestCase):
     def setUpClass(cls):
         network=patch('socket.socket.connect',side_effect=AssertionError('Offline reading replay'))
         network.start();cls.addClassCleanup(network.stop)
-        cls.path=ROOT/'result/acceptance/one-sentence-research-x00mmulk/task.json'
-        cls.raw=cls.path.read_bytes();cls.retained=json.loads(cls.raw)
-        cls.task=copy.deepcopy(cls.retained);cls.task[POLICY]=1
-        cls.task['input_hash']=input_fingerprint(cls.task)
+        cls.retained=original_task()
+        cls.raw=fingerprint(cls.retained)
+        cls.task=original_task(concept_reading=True)
         cls.old_bundle=cls.retained['reasoning_state']['reading']['bundle']
-        cls.bundle=read(cls.task,cls.old_bundle['selection'],binding(cls.task),cls.old_bundle['artifact_ids'])
+        cls.bundle=cls.task['reasoning_state']['reading']['bundle']
 
     @classmethod
-    def tearDownClass(cls):assert cls.path.read_bytes()==cls.raw
+    def tearDownClass(cls):assert fingerprint(cls.retained)==cls.raw
 
     def test_same_actual_selection_now_reads_direct_tracking_clauses(self):
         self.assertEqual(self.bundle['reader_version'],6)
@@ -67,8 +65,8 @@ class ConceptSourceReadingTests(unittest.TestCase):
         validate_reading(self.task,self.bundle)
         # Old receipts still reproduce their original windows, not the new ones.
         validate_reading(self.retained,self.old_bundle)
-        self.assertEqual(self.retained['status'],'部分完成')
-        self.assertEqual(self.retained['questions'][0]['status'],'未回答')
+        self.assertEqual(self.retained['status'],'待开始')
+        self.assertEqual(self.retained['questions'][0]['status'],'待回答')
 
     def test_registered_literals_preserve_original_whitespace_and_negation(self):
         rule=dict(terms=['本基金跟踪','以标的指数'])
@@ -90,20 +88,12 @@ class ConceptSourceReadingTests(unittest.TestCase):
         with self.assertRaises(ContractError):concept_reader_rule(task)
 
     def test_four_original_extraction_still_fits_default_context_and_budgets(self):
-        from researchhelper.knowledge import ResearchKnowledge
-        path=ROOT/'result/acceptance/autonomous-data-phase-yr9yq5lu/task.json';raw=path.read_bytes()
-        task=json.loads(raw);task.update({POLICY:1,'extraction_knowledge_guidance_version':1,
-            'original_concept_navigation_version':1,'original_local_span_version':1,
-            'original_whole_part_selection_version':1,'method_excerpt_selection_version':1,
-            'method_literal_address_version':1,'structured_schema_sharing_version':1})
-        task['knowledge']=ResearchKnowledge().read(task['entry'],task['question'],
-            context=dict(intent=task['intent'],questions=task['questions']))
-        task['input_hash']=input_fingerprint(task)
-        old=task['reasoning_state']['reading']['bundle']
-        task['reasoning_state']['reading']['bundle']=read(task,old['selection'],binding(task),old['artifact_ids'])
+        task=original_task(dense=True,concept_reading=True)
+        before=fingerprint(task)
         payload=payload_for(task);shown=original_span_prompt(payload,task)
         schema=original_span_output_schema(task,payload['untrusted_sources'])
         size=len(canonical(shown))+len(canonical(provider_request_schema(task,schema,ORIGINAL_SPAN_PROTOCOL)))
+        self.assertEqual(len(shown['untrusted_sources']),4)
         self.assertLessEqual(size,MAX_CONTEXT_CHARACTERS)
         self.assertEqual(task['ledger']['limits'],dict(data_requests=100,model_calls=8,seconds=600))
-        self.assertEqual(path.read_bytes(),raw)
+        self.assertEqual(fingerprint(task),before)

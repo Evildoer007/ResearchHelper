@@ -4,7 +4,8 @@ import copy
 import unittest
 
 from researchhelper.contracts import ContractError
-from researchhelper.numeric_integrity import bind_numeric_statement, validate_numeric_statement
+from researchhelper.numeric_integrity import (CALCULATION_RESULT_UNIT_POLICY, bind_numeric_statement,
+                                             unitless_calculation_results, validate_numeric_statement)
 
 
 class NumericStatementBindingTests(unittest.TestCase):
@@ -57,6 +58,39 @@ class NumericStatementBindingTests(unittest.TestCase):
             self.bind('管理费15%。')
         with self.assertRaises(ContractError):
             self.bind('管理费0.15个百分点。')
+
+    def test_bare_calculation_must_match_the_declared_measure_and_value(self):
+        text = '复算结果为-0.4。'
+        # Checkpoints made before this policy retain the old receipt.
+        self.assertEqual(self.bind(text)['record']['fields']['answer']['bindings'], [])
+        self.task[CALCULATION_RESULT_UNIT_POLICY] = 1
+        binding, = self.bind(text)['record']['fields']['answer']['bindings']
+        self.assertEqual((binding['ref'], binding['canonical_value'], binding['unit']), ('c', '-0.4', '百分点/年'))
+        with self.assertRaises(ContractError):
+            self.bind('复算结果为0.4。')
+        with self.assertRaises(ContractError):
+            self.bind(numeric_segments={'answer': [{'text': text}]})
+        second = copy.deepcopy(self.task['calculations'][0])
+        second.update(id='d', label='另一期费用差')
+        self.task['calculations'].append(second)
+
+        def bind_two(answer):
+            return bind_numeric_statement(self.task, {'question_ids': ['q1'], 'answer': answer},
+                                          ['answer'], ['a', 'b'], ['c', 'd'])
+
+        with self.assertRaises(ContractError):
+            bind_two(text)
+        named, = bind_two('另一期费用差为-0.4。')['record']['fields']['answer']['bindings']
+        self.assertEqual(named['ref'], 'd')
+
+    def test_bare_result_search_preserves_literal_scales_quotes_and_conditions(self):
+        excluded = ('测算结果为40,005%。', '假设测算结果为40.0。', '原文写到“测算结果为40.0。”',
+                    '计算结果为40元。', '计算结果为40至50。')
+        for text in excluded:
+            with self.subTest(text=text):
+                self.assertEqual(list(unitless_calculation_results(text)), [])
+        grouped, = unitless_calculation_results('测算结果为40,005。')
+        self.assertEqual(grouped['value'], 40005)
 
     def test_segments_derive_signed_value_unit_and_comparison(self):
         part = {'source': 'calculation', 'ref': 'c', 'path': 'value', 'format': 'comparison', 'digits': 2}

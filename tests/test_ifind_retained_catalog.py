@@ -1,14 +1,9 @@
-"""Read-only replay of an actual iFinD response, not a generated provider sample.
-
-The original capability task is closed. Tests do not reopen it, request data,
-approve investment evidence, or write to its SQLite store.
-"""
+"""Replay the retained iFinD business response with a new task binding."""
 import copy
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
-import sqlite3
 import sys
 import unittest
 from urllib.parse import parse_qsl, urlsplit
@@ -19,41 +14,43 @@ if importlib.util.find_spec('researchhelper') is None:
     from core.bootstrap import configure_imports
     configure_imports()
 from researchhelper.contracts import ContractError, fingerprint
-from researchhelper.evidence import (IFIND_REPORT_FIELDS, _filing_catalog,
+from researchhelper.evidence import (IFIND_REPORT_FIELDS, _filing_catalog, snapshot_record,
     validate_filing_catalog_binding, validate_filing_original_request)
 
-OBSERVATION = ROOT / 'result/acceptance/ifind-filing-filters-oeesa1k9'
+CATALOGUE = ROOT / 'tests/fixtures/ifind-etf-filing-catalogue.json'
+CATALOGUE_SHA256 = 'a60616f86da5f1a7ca1893dda2d1efd7037ccf962f0af35455cb35585247fdf8'
 
 
 class RetainedFilingCatalogTests(unittest.TestCase):
     def setUp(self):
-        self.files = [OBSERVATION / 'receipt.json', OBSERVATION / 'unfiltered-source.json',
-                      OBSERVATION / 'store/researchhelper.sqlite3']
-        self.digests = [hashlib.sha256(file.read_bytes()).hexdigest() for file in self.files]
-        receipt = json.loads(self.files[0].read_text())
-        self.assertEqual(receipt['case'], 'single-etf-filings-unfiltered-retention-20261014-v3')
-        self.assertTrue(receipt['task_closed'])
-        self.assertEqual(receipt['wire_calls'], ['get_access_token', 'report_query'])
-        self.source = json.loads(self.files[1].read_text())
-        self.assertEqual(receipt['calls'][0]['response_sha256'], self.digests[1])
-        with sqlite3.connect(self.files[2].as_uri() + '?mode=ro', uri=True) as connection:
-            body = connection.execute('select body from tasks where id=?', (receipt['task_id'],)).fetchone()[0]
-        self.task = json.loads(body)
-        self.assertEqual(self.task['status'], '已取消')
-        # Only a memory projection adopts the retained response for replay.
-        self.task['source_records'] = [copy.deepcopy(self.source)]
-        self.entry = copy.deepcopy(self.source['catalog_entries'][0])
+        frozen = CATALOGUE.read_bytes()
+        self.assertEqual(hashlib.sha256(frozen).hexdigest(), CATALOGUE_SHA256)
+        fixture = json.loads(frozen)
+        self.assertEqual(fixture['version'], 1)
+        self.provenance = fixture['provenance']
+        self.task = dict(id='rh_ifind_catalogue_replay', version=1, cutoff=fixture['cutoff'],
+                         question='核对510300.SH公告目录', entry='ETF', intent='综合研究',
+                         objects=['510300.SH'], source_records=[], evidence=[], filing_filter_profile_version=1)
+        self.source = snapshot_record(self.task, 'ifind', 'report_query', fixture['request'], fixture['response'])
+        self.assertEqual(self.source['hash'], self.provenance['business_snapshot_sha256'])
+        self.assertEqual(self.source['request_hash'], self.provenance['request_sha256'])
+        self.assertNotEqual(self.source['id'], self.provenance['artifact_id'])
+        self.source['obtained_at'] = fixture['obtained_at']
+        self.task['source_records'].append(self.source)
+        self.entry = copy.deepcopy(next(entry for entry in self.source['catalog_entries']
+                                        if entry['source_id'] == '5347748122'))
 
     def tearDown(self):
-        self.assertEqual([hashlib.sha256(file.read_bytes()).hexdigest() for file in self.files], self.digests)
+        self.assertEqual(hashlib.sha256(CATALOGUE.read_bytes()).hexdigest(), CATALOGUE_SHA256)
 
-    def test_actual_two_rows_and_request_are_retained(self):
+    def test_complete_retained_catalogue_and_request_are_replayed(self):
         self.assertEqual(self.source['parameters']['codes'], '510300.SH')
         self.assertEqual(self.source['parameters']['functionpara'], {})
-        self.assertEqual(len(self.source['catalog_entries']), 2)
-        self.assertEqual(self.source['catalog_coverage']['returned_rows'], 2)
+        self.assertEqual(len(self.source['catalog_entries']), 36)
+        self.assertEqual(self.source['catalog_coverage']['returned_rows'], 36)
         self.assertEqual(self.source['hash'], fingerprint(self.source['snapshot']))
-        self.assertEqual({row['source_id'] for row in self.source['catalog_entries']}, {'5347748122', '5346091044'})
+        original_ids = self.source['snapshot']['tables'][0]['table']['seq']
+        self.assertEqual([row['source_id'] for row in self.source['catalog_entries']], list(map(str, original_ids)))
 
     def test_catalog_is_rederived_from_actual_fields(self):
         rebuilt = _filing_catalog(self.task, self.source)
@@ -80,6 +77,7 @@ class RetainedFilingCatalogTests(unittest.TestCase):
             'catalog_id': self.source['id'], 'source_id': self.entry['source_id']})
         self.assertEqual(selected, self.entry)
         self.assertTrue(selected['downloadable'])
+        self.assertEqual(selected['original_fetch'], 'ifind_temporary_resource')
         self.assertIsNone(selected['published_at'])
 
     def test_modified_candidate_fields_are_rejected(self):
@@ -125,9 +123,10 @@ class RetainedFilingCatalogTests(unittest.TestCase):
                     validate_filing_original_request(self.task, params)
 
     def test_public_resource_locator_contains_no_ephemeral_authentication(self):
-        self.assertTrue(self.source['snapshot_privacy']['redacted'])
-        self.assertEqual(self.source['snapshot_privacy']['business_snapshot_hash'], self.source['hash'])
+        self.assertTrue(self.provenance['url_credentials_removed'])
+        redacted = self.source['snapshot']['_researchhelper_privacy']['redacted_url_paths']
         for entry in self.source['catalog_entries']:
+            self.assertIn(entry['catalog_ref']['field_mapping']['pdfURL'], redacted)
             for url in (entry['original_url'], entry['catalog_ref']['original_fields']['pdfURL']):
                 parsed = urlsplit(url)
                 self.assertIsNone(parsed.username)

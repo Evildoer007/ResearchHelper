@@ -5,12 +5,14 @@ checks certify the stated samples, not general research or installed-App use.
 """
 import base64
 import copy
+import gzip
 import hashlib
 import json
 from pathlib import Path
 import unittest
 import zipfile
 
+from tests.historical_data_archive_fixture import historical_folder
 from tests import ROOT
 from researchhelper.contracts import ContractError, fingerprint, validate_evidence
 from researchhelper.evidence import identity_candidates
@@ -28,6 +30,13 @@ def load_retained_task(folder):
     folder = Path(folder)
     if (folder / 'task.json').exists():
         task = json.loads((folder / 'task.json').read_text())
+    elif (folder / 'task.json.gz').is_file():
+        raw = gzip.decompress((folder / 'task.json.gz').read_bytes())
+        manifest = json.loads((folder / 'export-compaction.json').read_text())
+        expected = manifest['original_files_sha256']['task.json']
+        if hashlib.sha256(raw).hexdigest() != expected:
+            raise AssertionError('Compressed task does not match its original exported bytes')
+        task = json.loads(raw)
     else:
         with zipfile.ZipFile(folder / 'raw-qa.zip') as archive:
             task = json.loads(archive.read('task.json'))
@@ -35,7 +44,7 @@ def load_retained_task(folder):
 
 
 def load_case(name):
-    folder = ROOT / 'result/acceptance' / ('autonomous-data-phase-' + CASES[name])
+    folder = historical_folder('autonomous-data-phase-' + CASES[name])
     return load_retained_task(folder), json.loads((folder / 'receipt.json').read_text())
 
 
@@ -73,7 +82,7 @@ class AssetDataAcceptanceReviewTests(unittest.TestCase):
                     validate_evidence(item, task)
 
     def test_named_hk_prices_match_every_original_cell_but_not_issuer_identity(self):
-        task, _ = load_case('named_hk_price')
+        task = load_retained_task(ROOT/'result/acceptance/autonomous-data-phase-9f4ynnmz')
         candidates = identity_candidates(task)
         self.assertTrue(candidates)
         self.assertFalse(any(row['identity_approved'] for row in candidates))

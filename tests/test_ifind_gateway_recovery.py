@@ -2,6 +2,7 @@
 
 No actual supplier request, credential, model or financial approval.
 """
+import base64
 import copy
 import json
 import tempfile
@@ -101,6 +102,40 @@ class IFindGatewayRecoveryTests(unittest.TestCase):
         with self.assertRaises(ContractError):self.query([503], credentials=dict(refresh_token='LOCAL_PRIVATE_REFRESH'))
         self.assertEqual(len(self.calls),1)
         self.assertTrue(self.calls[0]['url'].endswith('/get_access_token'))
+
+    def test_expired_refresh_with_saved_access_uses_one_direct_request(self):
+        claims = b'{"user":{"refreshTokenExpiredTime":"2000-01-01 00:00:00"}}'
+        expired = 'fixture.' + base64.b64encode(claims).decode() + '.signed'
+        credentials = dict(access_token='LOCAL_PRIVATE_ACCESS', refresh_token=expired)
+        self.assertEqual(self.collector.ifind_authentication_cost(credentials), 0)
+        with patch.object(self.collector, '_http_json', return_value=dict(errorcode=0, tables=[])) as transport:
+            self.collector.external(self.task, 'ifind', 'report_query', self.params, credentials)
+        request = transport.call_args.args[1]
+        self.assertTrue(request.full_url.endswith('/report_query'))
+        self.assertEqual(request.get_header('Access_token'), credentials['access_token'])
+        self.assertEqual(transport.call_count, 1)
+        self.assertEqual(self.task['ledger']['used']['data_requests'], 1)
+        self.assertNotIn(expired, json.dumps(self.task))
+
+    def test_expiry_does_not_cause_an_automatic_authentication_retry(self):
+        claims = b'{"user":{"refreshTokenExpiredTime":"2000-01-01 00:00:00"}}'
+        expired = 'fixture.' + base64.b64encode(claims).decode() + '.signed'
+        credentials = dict(access_token='LOCAL_PRIVATE_ACCESS', refresh_token=expired)
+        with self.assertRaises(ContractError):
+            self.query([401], credentials=credentials)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.task['ledger']['dispatches'][-1]['supplier_rejection_category'], 'authentication_failed')
+
+    def test_only_known_expired_refresh_consumes_no_query_or_authentication_budget(self):
+        claims = b'{"user":{"refreshTokenExpiredTime":"2000-01-01 00:00:00"}}'
+        expired = 'fixture.' + base64.b64encode(claims).decode() + '.signed'
+        credentials = dict(refresh_token=expired)
+        self.assertEqual(self.collector.ifind_authentication_cost(credentials), 0)
+        with self.assertRaisesRegex(ContractError, 'Refresh Token.*过期'):
+            self.query([], credentials=credentials)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.task['ledger']['used']['data_requests'], 0)
+        self.assertEqual(self.task['ledger']['dispatches'], [])
 
     def test_explicit_gateway_retry_does_not_reauthenticate(self):
         self.query([dict(errorcode=0,data=dict(access_token='LOCAL_ACCESS_TOKEN')),502,

@@ -1,4 +1,4 @@
-"""Authored offline ETF delivery control, never autonomous model acceptance.
+"""Offline ETF report checks with retained official NAV and dated close data.
 
 Uses the retained official NAV and the existing synthetic close fixture. Both
 inputs must pass their real codecs and validators before calculation/report.
@@ -10,6 +10,9 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from lxml import html
 
 try:
     from . import test_sse_etf_price_context as fixtures
@@ -17,14 +20,17 @@ except ImportError:
     import test_sse_etf_price_context as fixtures
 
 from researchhelper.archive import ResearchArchive
+from researchhelper.draft_sources import stated_window_requests
 from researchhelper.engine import ResearchAgent
 from researchhelper.contracts import METHOD_REGISTRY
 from researchhelper.output_schema import (original_span_output_schema,structured_json_completion,
     ORIGINAL_SPAN_PROTOCOL)
 from researchhelper.reasoning import extractable_source_views
 from researchhelper.source_reader import read,binding,validate_read_specs
-from researchhelper.evidence import extract_material,material_record
+from researchhelper.evidence import EvidenceCollector, extract_material, material_record
+from researchhelper.report_designer import render_html
 from researchhelper import argument_support
+from tests.market_observation_fixtures import ETF_CLOSES, append_simulated_ifind_response, read_captures
 
 ROOT=Path(__file__).resolve().parents[1]
 METHOD='etf_daily_nav_premium_v1'
@@ -125,9 +131,10 @@ class SSENavDeliveryChainTests(unittest.TestCase):
         tree=dom.document_fromstring(report['html'])
         document=json.loads(tree.get_element_by_id('rh-publication-document').text)
         figures=[row['spec'] for row in document['blocks'] if row['kind']=='chart']
-        self.assertEqual(len(figures),1)
-        self.assertEqual(figures[0]['unit_type'],'fund_unit_price')
-        self.assertTrue(tree.xpath('//main//figure//*[contains(concat(" ",normalize-space(@class)," ")," chart ")]'))
+        self.assertEqual(figures,[])
+        reading, = tree.xpath('//main//figure[@data-presentation="inline"]//p[@class="measured-reading"]')
+        self.assertEqual(len(reading.xpath('.//span[@data-observation-id]')),2)
+        self.assertEqual(set(reading.xpath('.//span/@data-observation-id')),set(report['content']['calculations'][0]['input_refs']))
         self.assertNotIn('元元',tree.find('.//main').text_content())
         self.assertEqual(done['ledger']['used']['model_calls'],0)
         reopened=ResearchAgent(self.archive,self.resources,offline=True,require_argument_support=True)
@@ -137,6 +144,75 @@ class SSENavDeliveryChainTests(unittest.TestCase):
         if destination:
             Path(destination).write_text(report['html'],encoding='utf-8')
             Path(destination).with_suffix('.json').write_text(json.dumps(report['content'],ensure_ascii=False),encoding='utf-8')
+
+
+class NamedETFDayReadoutTests(unittest.TestCase):
+    def setUp(self):
+        guard = patch('socket.socket.connect', side_effect=AssertionError('No provider calls'))
+        guard.start()
+        self.addCleanup(guard.stop)
+        folder = tempfile.TemporaryDirectory(prefix='rh-named-etf-day-')
+        self.addCleanup(folder.cleanup)
+        self.agent = ResearchAgent(ResearchArchive(folder.name), ROOT, offline=True, draft_first=True,
+                                   require_argument_support=True)
+        self.addCleanup(self.agent.close_runtime)
+
+    def run_retained(self, question):
+        task = self.agent.create('本轮不联网。' + question, entry='ETF', research_mode='current')
+        capture = read_captures(ETF_CLOSES.read_bytes(), grouped=False)
+        price = append_simulated_ifind_response(task, 'cmd_history_quotation', capture['parameters'], capture['snapshot'])
+        price.update(question_ids=['q1'], data_need_ids=['retained_close'])
+        collector = EvidenceCollector(offline=False)
+        collector.original_keeper = self.agent.archive.retain_original
+
+        def retained_nav(task, code, started, timeout, event, **kwargs):
+            self.assertEqual(code, '510300.SH')
+            event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
+            return (ROOT / 'tests/fixtures/sse-510300-pcf-20261021.json').read_bytes()
+
+        with patch('researchhelper.source_transport.official_etf', side_effect=retained_nav):
+            nav = collector.external(task, 'official', 'etf_pcf', {'ts_code': '510300.SH'}, {})
+        task['source_records'].append(dict(nav, question_ids=['q1'], data_need_ids=['retained_nav']))
+        saved = self.agent.archive.save(task)
+        result = self.agent.start(task['id'])
+        self.assertTrue(result.get('delivery'), result.get('error'))
+        self.assertEqual(result['source_records'], saved['source_records'])
+        self.assertEqual(result['ledger']['used']['model_calls'], 0)
+        self.assertEqual(result['ledger']['used']['data_requests'], 2)
+        return result, self.agent.archive.report(task['id'], 1)['content']
+
+    def test_named_sources_keep_the_single_requested_date(self):
+        question = '核对2026年10月21日510300.SH的iFinD收盘价和上交所申赎清单的官方单位净值。'
+        task = self.agent.create(question, entry='ETF', research_mode='current')
+        self.assertEqual([(row['source'], row['operation'], row['parameters'].get('startdate'))
+                          for row in stated_window_requests(task)],
+                         [('ifind', 'cmd_history_quotation', '2026-10-21'), ('official', 'etf_pcf', None)])
+        result, _ = self.run_retained(question)
+        report = result['draft_report']
+        self.assertEqual([(row['period'], row['raw_value']) for row in report['facts']],
+                         [('2026-10-21', 4.185), ('2026-10-21', '4.1856')])
+        self.assertFalse(report['calculations'])
+        self.assertNotIn('9-22', report['conclusion'])
+
+    def test_same_day_rate_links_both_originals_and_does_not_fill_another_day(self):
+        question = ('分别核对2026年10月21日和2026年10月22日510300.SH的收盘价、'
+                    '上交所申赎清单单位净值及各自的收盘折溢价率。')
+        result, content = self.run_retained(question)
+        report = result['draft_report']
+        calculation, = report['calculations']
+        self.assertEqual((calculation['method'], calculation['period'], calculation['display']),
+                         (METHOD, '2026-10-21', '-0.0143'))
+        self.assertAlmostEqual(calculation['value'], float((Decimal('4.185') / Decimal('4.1856') - 1) * 100))
+        self.assertTrue(any('2026-10-22' in note and '折溢价率暂缺' in note for note in report['reader_notes']))
+        for profile in ('standard', 'detailed'):
+            with self.subTest(profile=profile):
+                page = html.document_fromstring(render_html(content, ROOT, profile=profile))
+                link, = [link for link in page.get_element_by_id('summary').xpath('.//a[@class="quantity-link"]')
+                          if '-0.0143' in link.text_content()]
+                target = page.get_element_by_id(link.get('href')[1:])
+                text = target.text_content()
+                self.assertTrue(all(value in text for value in ('4.185', '4.1856', '2026-10-21')))
+                self.assertEqual(len(target.xpath('.//tr[@data-observation-id]')), 2)
 
 
 if __name__=='__main__':

@@ -41,12 +41,12 @@ try{
   }
  }
  await page.setViewportSize({width:1440,height:900});
- await page.locator('[data-work-menu-toggle]').click();await page.getByRole('menuitem',{name:'报告更正',exact:true}).click();
+ await page.locator('.report-version-trigger').click();await page.getByRole('button',{name:'报告更正',exact:true}).click();
  await page.locator('#report-correction-reason').fill('预期变化仍需对应证据。<svg onload="window.correctionExecuted=true">');
  await page.getByRole('button',{name:'记录更正',exact:true}).click();
  await page.locator('#dialog').waitFor({state:'hidden'});
  check('saving displays the third annotation',await page.locator('.report-correction-state').innerText()==='查看3条报告更正');
- check('saving restores the report control focus',await page.locator('[aria-label="更多报告操作"]').evaluate(el=>el===document.activeElement));
+ check('saving restores the report version control focus',await page.locator('.report-version-trigger').evaluate(el=>el===document.activeElement));
  check('frozen report prose is unchanged',await page.frameLocator('#report-frame').locator('main').innerText()===original);
  await page.reload();await page.locator('[data-workspace-shell][data-initializing="false"]').waitFor({state:'attached'});
  await page.locator('button[data-mode="desk"]').click();await page.locator('#view-3').click();

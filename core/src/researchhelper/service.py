@@ -37,12 +37,13 @@ from .source_catalogue import source_catalogue
 from .financial_sources import FINANCIAL_REQUEST_REGISTRY
 from .model import ModelService, IsolatedModelService, ModelSettings
 from .runtime import ExecutionPolicy, StoreLease
-from .settings import DataSettings
+from .settings import DataSettings, ifind_refresh_expired
 from .layout import default_resource_root, research_library_guides, resource_directory
 
 
 POST_BODY_LIMIT = 36 * 1024 * 1024
 POST_BODY_TIMEOUT = 15
+DESKTOP_STARTUP_EXIT_GRACE_SECONDS = 3
 # The same JSON file must fit the native save bridge and the import request.
 TASK_BACKUP_LIMIT = 20_000_000
 TASK_BACKUP_SIZE_ERROR = "任务备份超过20MB。请分别导出报告及留存原件。"
@@ -78,7 +79,8 @@ def workspace_task_view(task):
     view = {key: value for key, value in task.items()
             if key not in ('pending_content', 'pending_html', 'pending_html_binding', 'previous_delivery',
                            'draft_composition_binding', 'recovery_block', 'can_finish_from_data',
-                           'chat_submission_hash', 'legacy_backup', 'legacy_backup_text')}
+                           'chat_submission_hash', 'legacy_backup', 'legacy_backup_text', 'verified_workbook_cells',
+                           'verified_stock_quote_hashes', 'verified_hkex_quote_hashes')}
     pending = bool(task.get('pending_content'))
     retained = False
     if not pending and task.get('status') in ('失败','已取消'):
@@ -107,6 +109,10 @@ def workspace_task_view(task):
         if ident in originals:
             duplicates.add(ident)
         originals[ident] = record
+    from .workspace_views import verified_exchange_quote_hashes, verified_workbook_cells
+    if workbooks := verified_workbook_cells(task, originals, duplicates):
+        view['verified_workbook_cells'] = workbooks
+    view.update(verified_exchange_quote_hashes(task, originals, duplicates))
     evidence = []
     for item in task.get('evidence', []):
         projected = dict(item)
@@ -123,7 +129,7 @@ def workspace_task_view(task):
     view['evidence'] = evidence
     # The workbench reads extracts and digests. Complete bytes stay in the
     # archive and travel only through explicit backup and file downloads.
-    return browser_json_values(view, omit=("original_base64",))
+    return browser_json_values(view, omit=("original_base64", "original_gzip"))
 
 
 
@@ -283,25 +289,19 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
         _startup_control(model_settings.migrate_legacy, "model_configuration_unavailable")
         _startup_control(model_settings.read, "model_configuration_unavailable")
         _startup_control(source_settings.migrate_legacy, "source_configuration_unavailable")
-    source_configuration_unavailable = False
+    unreadable_source_fields = {}
+    ifind_credential_revisions = {}
     if source_credentials is None:
-        _startup_control(source_settings.read, "source_configuration_unavailable")
-        try:
-            source_credentials = source_settings.read(private=True)
-        except ContractError:
-            # A missing/unreadable referenced secret must not prevent the RH
-            # settings surface from opening. Do not persist blanks, change a
-            # provider, enable execution or borrow another product's secrets.
-            source_credentials = {source: {name: "" for name in names}
-                                  for source, names in source_settings.fields.items()}
-            source_configuration_unavailable = True
+        source_credentials, ifind_credential_revisions, unreadable_source_fields = _startup_control(
+            source_settings.available_credentials, "source_configuration_unavailable")
     account = LocalAccount(store) if authentication else None
     if preset_accounts:
         _startup_control(account.ensure_default_accounts, "account_unavailable")
     archive = _startup_control(lambda: ResearchArchive(store), "store_unavailable")
     agent = ResearchAgent(archive, resources, offline=offline, source_credentials=source_credentials,
-        isolate_sources=runtime_configurable, isolate_materials=runtime_configurable, require_argument_support=True, draft_first=True)
-    agent.source_configuration_unavailable = source_configuration_unavailable
+        isolate_sources=runtime_configurable, isolate_materials=runtime_configurable, require_argument_support=True,
+        draft_first=True, ifind_credential_revisions=ifind_credential_revisions)
+    agent.unreadable_source_fields = unreadable_source_fields
     token = secrets.token_urlsafe(32)
     if runtime_configurable:
         agent.model = IsolatedModelService(model_settings, offline=offline, journal=agent._journal,
@@ -319,7 +319,17 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
     def research_readiness():
         """Configuration completeness only; no connectivity or permission claim."""
         return {"model_configured": agent.model.configured(),
-                "data_credentials_available": not agent.source_configuration_unavailable}
+                "data_credentials_available": not agent.unreadable_source_fields}
+
+    def source_status(saved=None):
+        with agent.lock:
+            flags = source_settings.read() if saved is None else saved
+            for source, fields in agent.unreadable_source_fields.items():
+                flags[source]['unreadable_fields'] = fields
+            refresh = agent.source_credentials.get('ifind', {}).get('refresh_token', '')
+            if flags['ifind']['has_refresh_token'] and ifind_refresh_expired(refresh):
+                flags['ifind']['refresh_token_expired'] = True
+            return flags
 
     def unreadable_summary(task):
         with agent.lock:
@@ -450,7 +460,9 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
             if account and profile == 'detailed':
                 account.require_admin(self.session())
 
-        def saved_report_history(self, task):
+        def saved_report_history(self, task, *, include_reviews=False):
+            if include_reviews and not task.get('archive_unreadable'):
+                return agent.archive.delivery_history(task['id'], include_reviews=True)
             history = agent.archive.delivery_history(task['id'])
             if not task.get('archive_unreadable'):
                 return history
@@ -599,6 +611,7 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
                     self.send({"version": __version__, "offline": agent.offline, "token": token, "entries": ENTRIES, "intents": INTENTS,
                                "cases": catalog(), "tasks": visible_tasks, "task_presentations": agent.archive.presentations(visible_tasks), "history": historical["sources"], "capabilities": active_source_capabilities(), "source_catalogue": source_catalogue(),
                                "saved_report_versions": saved_versions,
+                               "report_showcase": historical.get("showcase", []),
                                "legacy_unassigned_count": sum(not t.get("owner_account") for t in summaries) if manager else 0,
                                "archive_issue_count": archive_issue_count,
                                "field_registry": FIELD_REGISTRY, "filing_operations": FILING_REQUEST_REGISTRY,
@@ -606,7 +619,7 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
                                "knowledge": agent.knowledge.catalog(), "research_methods": research_method_catalogue(),
                                "research_guides": library_guides,
                                "model_settings": model_settings.read() if manager else {},
-                               "source_settings": source_settings.read() if manager else {}, "execution": execution_state(),
+                               "source_settings": source_status() if manager else {}, "execution": execution_state(),
                                # Sales needs readiness, not the endpoint, provider or credential fields.
                                "research_readiness": research_readiness(),
                                "authentication": authentication, "account": identity["account"] if identity else None,
@@ -721,7 +734,42 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
                         self.send(text,mime="text/html; charset=utf-8",
                                   report_identity=f"{ident}:{version}:{report['digest']}")
                     elif action == "report-history" and len(parts) == 4:
-                        self.send(dict(task_id=ident, reports=self.saved_report_history(task)))
+                        include_reviews = parse_qs(urlparse(self.path).query).get('reviews') == ['1']
+                        if account and include_reviews:
+                            account.require_admin(self.session())
+                        self.send(dict(task_id=ident, reports=self.saved_report_history(task, include_reviews=include_reviews)))
+                    elif action == "report-review" and len(parts) == 5:
+                        if account:
+                            account.require_admin(self.session())
+                        if not re.fullmatch(r"[1-9][0-9]{0,15}", parts[4]):
+                            raise ContractError("复核版本无效")
+                        version = int(parts[4])
+                        entries = agent.archive.delivery_history(ident, version=version, include_reviews=True)
+                        if not entries or 'review_from' not in entries[0]:
+                            raise ContractError("本版未保存复核结果")
+                        edition = entries[0]
+                        frozen = agent.archive.get(ident, version)
+                        delivery, prior = frozen.get('delivery') or {}, frozen.get('update_from') or {}
+                        if (frozen.get('owner_account') != task.get('owner_account') or delivery.get('digest') != edition['digest']
+                                or prior.get('version') != edition['review_from']):
+                            raise ContractError("复核与报告版本不一致")
+                        fields = ('id', 'version', 'cutoff', 'update_from', 'changes', 'judgment_review_contract',
+                                  'judgment_reviews', 'judgment_review_pending', 'evidence', 'calculations')
+                        review = {key: frozen[key] for key in fields if key in frozen}
+                        draft = frozen.get('draft_report')
+                        if isinstance(draft, dict):
+                            # Keep the strategy's actual evidence without sending the full
+                            # draft, raw observations or analysis through the version dialog.
+                            logics = draft.get('logics', [])
+                            review['draft_logic_evidence'] = [
+                                {'position': index, 'title': logic['title'], 'evidence': logic['argument']['evidence']}
+                                for index, logic in enumerate(logics if isinstance(logics, list) else [], 1)
+                                if isinstance(logic, dict) and isinstance(logic.get('title'), str)
+                                and isinstance(logic.get('argument'), dict)
+                                and isinstance(logic['argument'].get('evidence'), str)
+                                and logic['argument']['evidence'].strip()
+                            ]
+                        self.send(dict(review, delivery=edition, draft_report=bool(draft)))
                     elif action == "versions":
                         versions = ([item['version'] for item in reversed(self.saved_report_history(task))]
                                     if task.get('archive_unreadable') else agent.archive.delivery_versions(ident))
@@ -907,9 +955,10 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
                 elif route == "/api/settings/data":
                     with agent.lock:
                         require_idle()
-                        value = source_settings.save(payload)
-                        agent.source_credentials = source_settings.read(private=True)
-                        agent.source_configuration_unavailable = False
+                        saved = source_settings.save(payload)
+                        (agent.source_credentials, agent.ifind_credential_revisions,
+                         agent.unreadable_source_fields) = source_settings.available_credentials()
+                        value = source_status(saved)
                 elif route == "/api/settings/execution":
                     with agent.lock:
                         require_idle()
@@ -1137,25 +1186,18 @@ def app_store():
 
 def serve(resources=None, open_browser=False):
     desktop = os.environ.get("RESEARCHHELPER_DESKTOP_LIFETIME") == "stdin"
-    try:
-        preferred_port = os.environ.get("RESEARCHHELPER_DESKTOP_PORT") if desktop else None
-        port = 0
-        if preferred_port is not None:
-            if not re.fullmatch(r"[0-9]{1,5}", preferred_port) or not 1 <= int(preferred_port) <= 65535:
-                raise LocalStateError("local_listener_unavailable", "工作台本地端口无效")
-            port = int(preferred_port)
-        server = make_server(app_store(), resources, port=port, authentication=True,
-                             runtime_configurable=True, preset_accounts=True)
-    except LocalStateError as error:
-        print(json.dumps({"ready": False, "failure_code": error.code}), flush=True)
-        raise SystemExit(1) from None
-    url = f"http://127.0.0.1:{server.server_port}/"
+    server = None
     previous_handler = None
+    stop_requested = False
+    startup_finished = threading.Event()
 
     def request_stop(_signum, _frame):
         # The signal can arrive while the main thread is registering a
         # connection. Leave locks and I/O to the regular shutdown path.
-        server.stop_requested = True
+        nonlocal stop_requested
+        stop_requested = True
+        if server is not None:
+            server.stop_requested = True
 
     def watch_desktop_lifetime():
         # Only the native launcher owns the pipe's writer. EOF covers a
@@ -1168,14 +1210,47 @@ def serve(resources=None, open_browser=False):
         except OSError:
             pass
         request_stop(None, None)
+        # The native window waits five seconds. Before readiness, startup can
+        # be stuck inside a filesystem or SQLite call and cannot admit work.
+        # Exiting after the grace period releases the kernel lease and lets
+        # SQLite roll back an interrupted startup transaction on the next open.
+        if not startup_finished.wait(DESKTOP_STARTUP_EXIT_GRACE_SECONDS):
+            os._exit(0)
 
     try:
-        if threading.current_thread() is threading.main_thread():
-            previous_handler = signal.signal(signal.SIGTERM, request_stop)
         if desktop:
             threading.Thread(target=watch_desktop_lifetime, name="ResearchHelper-desktop-lifetime",
                              daemon=True).start()
-        print(json.dumps({"ready": True, "url": url, "pid": os.getpid(), "version": __version__}), flush=True)
+        if stop_requested:
+            return
+        try:
+            preferred_port = os.environ.get("RESEARCHHELPER_DESKTOP_PORT") if desktop else None
+            port = 0
+            if preferred_port is not None:
+                if not re.fullmatch(r"[0-9]{1,5}", preferred_port) or not 1 <= int(preferred_port) <= 65535:
+                    raise LocalStateError("local_listener_unavailable", "工作台本地端口无效")
+                port = int(preferred_port)
+            server = make_server(app_store(), resources, port=port, authentication=True,
+                                 runtime_configurable=True, preset_accounts=True)
+        except LocalStateError as error:
+            if stop_requested:
+                return
+            print(json.dumps({"ready": False, "failure_code": error.code}), flush=True)
+            raise SystemExit(1) from None
+        # From here on, the ordinary shutdown path owns the server and its
+        # lease, including any future requests and research workers.
+        startup_finished.set()
+        if stop_requested:
+            return
+        if threading.current_thread() is threading.main_thread():
+            previous_handler = signal.signal(signal.SIGTERM, request_stop)
+        url = f"http://127.0.0.1:{server.server_port}/"
+        try:
+            print(json.dumps({"ready": True, "url": url, "pid": os.getpid(), "version": __version__}), flush=True)
+        except BrokenPipeError:
+            if desktop:
+                return
+            raise
         if open_browser:
             import webbrowser
             threading.Timer(.2, lambda: webbrowser.open(url)).start()
@@ -1183,7 +1258,9 @@ def serve(resources=None, open_browser=False):
         while not server.stop_requested:
             server.handle_request()
     finally:
-        server.server_close()
-        server.runtime_settled.wait()
+        startup_finished.set()
+        if server is not None:
+            server.server_close()
+            server.runtime_settled.wait()
         if previous_handler is not None:
             signal.signal(signal.SIGTERM, previous_handler)

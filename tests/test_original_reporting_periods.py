@@ -1,6 +1,5 @@
 """Complete literal periods replace free-form intervals, not source gates."""
 import copy
-import hashlib
 import json
 import socket
 import tempfile
@@ -8,8 +7,9 @@ import unittest
 from unittest.mock import patch
 
 from tests import ROOT
+from tests.fee_disclosure_fixture import fee_task
 from researchhelper.archive import ResearchArchive
-from researchhelper.contracts import ContractError, canonical
+from researchhelper.contracts import ContractError, canonical, fingerprint
 from researchhelper.engine import ResearchAgent
 from researchhelper.evidence import validate_current_snapshot, validate_reporting_period_basis
 from researchhelper.financial_sources import original_date_anchors, original_period_anchors
@@ -21,7 +21,6 @@ from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import evidence_contract, model_object, MAX_CONTEXT_CHARACTERS
 from researchhelper.source_reader import read, binding, catalog
 
-RETAINED=ROOT/'result/acceptance/autonomous-data-phase-jv_z7eip/task.json'
 
 
 class LiteralReportingPeriodTests(unittest.TestCase):
@@ -46,17 +45,25 @@ class LiteralReportingPeriodTests(unittest.TestCase):
 class OriginalReportingPeriodTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original=RETAINED.read_bytes()
-        cls.old=json.loads(cls.original)
-        cls.task=copy.deepcopy(cls.old)
+        # This synthetic failed checkpoint predates typed durations and compact span references.
+        original = fee_task()
+        policies = {'original_number_reference_version', 'original_span_selection_version',
+                    'original_context_selection_version', 'original_quantity_qualifier_version'}
+        cls.old = {key:value for key,value in original.items() if not key.endswith('_version') or key in policies}
+        cls.old['questions'][0]['method_needs'] = ['fee_difference_v2']
+        cls.old['status'] = '失败'
+        cls.old['input_hash'] = input_fingerprint(cls.old)
+        cls.original = fingerprint(cls.old)
+        cls.task = copy.deepcopy(cls.old)
         cls.task['original_period_selection_version']=1
         cls.task['input_hash']=input_fingerprint(cls.task)
-        cls.record=next(item for item in cls.task['source_records'] if item['operation']=='filing_original')
+        cls.record=next(item for item in cls.task['source_records'] if item['operation']=='filing_original'
+                        and item['directory']['issuer']=='510500.SH')
         parts={part['locator']:part for part in cls.record['snapshot']['material']['parts']}
-        requested=['第2页','第5页','第30页','第65页']
+        requested=['第1页','第2页','第3页']
         selection=[dict(artifact_id=cls.record['id'],snapshot_hash=cls.record['hash'],queries=[],
             parts=[dict(part=part,start=0,end=len(parts[part]['text'])) for part in requested],
-            reason='内存只读夹具核对报告期、基金概况、费用原文及无关交易日期，不采用研究产物。',question_ids=['q1'])]
+            reason='内存只读夹具核对报告期、基金概况、费用原文及无关上市日期，不采用研究产物。',question_ids=['q1'])]
         cls.bundle=read(cls.task,selection,binding(cls.task),[cls.record['id']])
         cls.views=cls.bundle['views']
         cls.schema=original_span_output_schema(cls.task,cls.views)
@@ -68,7 +75,7 @@ class OriginalReportingPeriodTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        if RETAINED.read_bytes()!=cls.original:raise AssertionError('Closed research changed')
+        if fingerprint(cls.old)!=cls.original:raise AssertionError('Synthetic checkpoint changed')
 
     def setUp(self):
         guard=patch.object(socket.socket,'connect',side_effect=AssertionError('Offline period test'))
@@ -78,7 +85,7 @@ class OriginalReportingPeriodTests(unittest.TestCase):
         variant=next(v for v in self.schema['properties']['selections']['items']['anyOf']
                      if v['properties']['kind']['enum']==['text'])
         p=variant['properties'];link=p['review']['properties']['need_links']['items']['anyOf'][0]['properties']
-        lines=[line['index'] for line in original_line_index(self.views[0]) if line['part']=='第30页']
+        lines=[line['index'] for line in original_line_index(self.views[0]) if line['part']=='第3页']
         item=dict(id='ev_rule',
             source_ref=p['source_ref']['enum'][0],kind='text',object=p['object']['enum'][0],
             nature='合同政策条款',text_span=dict(start=lines[0],end=lines[-1]),temporal_reference=dict(
@@ -95,11 +102,12 @@ class OriginalReportingPeriodTests(unittest.TestCase):
         spec=self.decode()['evidence_specs'][0]
         self.assertEqual(spec['period'],'2026年1月1日起至2026年6月30日')
         self.assertEqual(spec['observation_date'],'2026-06-30')
-        self.assertEqual(spec['reporting_period_basis']['part'],'第2页')
+        self.assertEqual(spec['reporting_period_basis']['part'],'第1页')
         validate_reporting_period_basis(spec,self.record)
         self.assertTrue(validate_current_snapshot(spec,self.task))
         self.assertNotIn('source_check',spec);self.assertNotIn('applicability_check',spec)
-        self.assertEqual(spec['text'],next(part['text'] for part in self.views[0]['parts'] if part['locator']=='第30页'))
+        fee_page = next(part['text'] for part in self.views[0]['parts'] if part['locator']=='第3页')
+        self.assertEqual(spec['text'] + '\n', fee_page)
 
     def test_cannot_mix_freely_typed_period_or_unrelated_date_with_period_reference(self):
         for extra in (dict(period='2026-01-01至2026-06-30'),dict(observation_anchor=0)):
@@ -115,16 +123,16 @@ class OriginalReportingPeriodTests(unittest.TestCase):
 
     def test_date_only_retains_a_date_and_never_mints_a_report_period(self):
         dates=original_date_anchors(self.views[0])
-        index=next(index for index,date in enumerate(dates) if date['date']=='2026-06-26')
+        index=next(index for index,date in enumerate(dates) if date['date']=='2024-01-02')
         wire=self.wire();wire['selections'][0]['temporal_reference']=dict(observation_anchor=index)
         spec=self.decode(wire)['evidence_specs'][0]
-        self.assertEqual(spec['period'],'2026-06-26')
+        self.assertEqual(spec['period'],'2024-01-02')
         self.assertNotIn('reporting_period_basis',spec)
 
     def test_real_fee_number_keeps_exact_raw_unit_and_has_no_invented_annual_context(self):
         choice=_original_span_choices(self.task,self.views)[0]
         token=next(token for token in choice['number_tokens'] if token['token']=='0.15'
-                   and choice['lines'][token['line']]['part']=='第30页')
+                   and choice['lines'][token['line']]['part']=='第3页')
         wire=self.wire();item=wire['selections'][0]
         item.update(kind='number',number_ref=token['ref'],unit='%',contexts=[],
                     text_span=dict(start=token['line'],end=token['line']),
@@ -145,9 +153,9 @@ class OriginalReportingPeriodTests(unittest.TestCase):
     def test_catalogue_locations_are_not_substituted_for_actual_reading(self):
         source=catalog(self.task,[self.record['id']])['items'][0]
         locations=source['literal_period_locations']
-        self.assertTrue(any('第2页' in row['parts'] and '2026年6月30日' in row['period'] for row in locations))
+        self.assertTrue(any('第1页' in row['parts'] and '2026年6月30日' in row['period'] for row in locations))
         shortened=copy.deepcopy(self.views)
-        shortened[0]['parts']=[p for p in shortened[0]['parts'] if p['locator']=='第65页']
+        shortened[0]['parts']=[p for p in shortened[0]['parts'] if p['locator']=='第2页']
         with self.assertRaises(StructuredOutputError):
             decode_original_spans(self.wire(),self.schema,(self.task,shortened))
 
@@ -157,7 +165,7 @@ class OriginalReportingPeriodTests(unittest.TestCase):
         self.assertEqual(previous['properties']['version']['enum'],[4])
         self.assertIn('period',previous['properties']['selections']['items']['anyOf'][0]['properties'])
         self.assertEqual(self.old['status'],'失败')
-        self.assertEqual(RETAINED.read_bytes(),self.original)
+        self.assertEqual(fingerprint(self.old),self.original)
 
     def test_full_payload_is_preserved_and_fits_the_existing_cap(self):
         self.assertLessEqual(len(canonical(self.prompt))+len(canonical(self.schema)),MAX_CONTEXT_CHARACTERS)
@@ -170,7 +178,7 @@ class OriginalReportingPeriodTests(unittest.TestCase):
         reply=dict(object='response',status='completed',error=None,incomplete_details=None,output=[dict(type='message',role='assistant',
             status='completed',content=[dict(type='output_text',text=json.dumps(self.wire()))])],usage={})
         task=copy.deepcopy(self.task);before=task['ledger']['used']['model_calls']
-        with tempfile.TemporaryDirectory(prefix='period-selector-',dir=ROOT/'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory(prefix='period-selector-') as folder:
             settings=ModelSettings(folder)
             settings.save(dict(endpoint='https://api.deepseek.com/responses',model='deepseek-flash',
                                api_key='SYNTHETIC_PERIOD_KEY',extraction_mode='direct'))

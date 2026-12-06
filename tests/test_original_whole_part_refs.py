@@ -1,12 +1,11 @@
 """Explicit complete-window aliases equal existing valid precise ranges."""
 import copy
-import json
 import unittest
 
-from tests import ROOT
 from tests import test_method_excerpt_selection as previous
+from tests.original_reading_fixture import original_task
 from tests.probe_etf_extraction_context import payload_for
-from researchhelper.contracts import ContractError,canonical
+from researchhelper.contracts import ContractError,canonical,fingerprint
 from researchhelper.evidence import candidate_evidence,validate_calculation_context_basis
 from researchhelper.output_schema import (_original_span_choices,_original_span_schema,_span_fragments,
     _local_span_address,_expand_local_span,original_span_output_schema,original_span_prompt,
@@ -91,17 +90,14 @@ class OriginalWholePartReferenceTests(unittest.TestCase):
             old=dict(task,**{POLICY:value});old['input_hash']=input_fingerprint(old)
             self.assertEqual(expected,original_span_output_schema(old,self.views)['properties']['selections'])
 
-    def test_originals_obligations_and_default_budget_survive_actual_large_inputs(self):
-        for name in ('autonomous-data-phase-yr9yq5lu','one-sentence-research-a0io_uh2',
-                     'one-sentence-research-fnr64tej'):
-            path=ROOT/'result/acceptance'/name/'task.json';raw=path.read_bytes();task=json.loads(raw)
-            task.update(original_local_span_version=1,structured_schema_sharing_version=1,
-                method_excerpt_selection_version=1,method_literal_address_version=1,**{POLICY:1})
-            task['input_hash']=input_fingerprint(task);payload=payload_for(task)
+    def test_originals_obligations_and_default_budget_survive_large_inputs(self):
+        for task in (original_task(dense=True),original_task(),copy.deepcopy(self.task)):
+            original=fingerprint(task)
+            payload=payload_for(task)
             shown=original_span_prompt(payload,task);schema=original_span_output_schema(task,payload['untrusted_sources'])
             self.assertEqual(shown['questions'],payload['questions'])
             self.assertEqual(len(shown['untrusted_sources']),len(payload['untrusted_sources']))
             self.assertLessEqual(len(canonical(shown))+len(canonical(provider_request_schema(
                 task,schema,ORIGINAL_SPAN_PROTOCOL))),MAX_CONTEXT_CHARACTERS)
             self.assertEqual(task['ledger']['limits'],dict(data_requests=100,model_calls=8,seconds=600))
-            self.assertEqual(path.read_bytes(),raw)
+            self.assertEqual(fingerprint(task),original)

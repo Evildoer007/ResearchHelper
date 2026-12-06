@@ -1,5 +1,6 @@
 """Visible build stages with complete logs and bounded process-tree cleanup."""
 from contextlib import contextmanager
+import math
 import os
 import queue
 import re
@@ -62,7 +63,17 @@ def stop_process_tree(process):
                 pass
 
 
-def run_logged(command, *, cwd, stdout, stderr=None, check=True, on_progress=None):
+def run_logged(command, *, cwd, stdout, stderr=None, check=True, on_progress=None, timeout=None):
+    if timeout is not None and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError('构建时限必须是有限正数')
+    started = time.monotonic()
+    def remaining():
+        if timeout is None:
+            return None
+        seconds = timeout - (time.monotonic() - started)
+        if seconds <= 0:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return seconds
     options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
     process = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, encoding='utf-8', errors='replace', **options)
@@ -76,11 +87,11 @@ def run_logged(command, *, cwd, stdout, stderr=None, check=True, on_progress=Non
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
     activity = time.monotonic()
-    started = activity
     try:
         while True:
             try:
-                line = pending.get(timeout=1)
+                wait = remaining()
+                line = pending.get(timeout=min(1, wait) if wait is not None else 1)
             except queue.Empty:
                 if time.monotonic() - activity >= 30:
                     message = '构建仍在运行，已用时' + str(round(time.monotonic() - started)) + '秒；完整输出持续写入日志。'
@@ -96,7 +107,10 @@ def run_logged(command, *, cwd, stdout, stderr=None, check=True, on_progress=Non
                 activity = time.monotonic()
                 if on_progress:
                     on_progress(line.rstrip())
-        code = process.wait()
+        try:
+            code = process.wait(timeout=remaining())
+        except subprocess.TimeoutExpired as error:
+            raise subprocess.TimeoutExpired(command, timeout) from error
         if check and code:
             raise subprocess.CalledProcessError(code, command)
         return subprocess.CompletedProcess(command, code)
@@ -110,3 +124,9 @@ def run_logged(command, *, cwd, stdout, stderr=None, check=True, on_progress=Non
         reader.join(timeout=3)
         if not reader.is_alive():
             process.stdout.close()
+            # A killed compiler may flush a final diagnostic without a newline.
+            while not pending.empty():
+                line = pending.get_nowait()
+                if line is not None:
+                    stdout.write(line)
+            stdout.flush()

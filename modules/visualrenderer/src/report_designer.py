@@ -141,9 +141,12 @@ def _block_html(blocks):
                     inputs=' '.join(item['data_refs'])
                     reference+=' data-calculation-ref="'+esc(item['id'])+'" data-calculation-inputs="'+esc(inputs)+'"'
                     if target:
-                        cells[-1]=inspection_link(target,row[-1],'查看'+row[0]+row[1]+'的两期原值',observation_ref=inputs)
+                        label=item.get('inspection_label') or '查看'+row[0]+row[1]+'的两期原值'
+                        cells[-1]=inspection_link(target,row[-1],label,observation_ref=inputs)
                 rendered.append('<tr'+reference+'>'+''.join('<'+tag+'>'+cell+'</'+tag+'>' for cell in cells)+'</tr>')
             table_class=' class="calculation-results-table"' if calculation_rows else ''
+            if calculation_rows or (refs and len(refs)==len(rows)-1):
+                rendered=['<thead>', rendered[0], '</thead><tbody>', *rendered[1:], '</tbody>']
             result.append('<div class="publication-table-scroll"><table'+table_class+'>'+''.join(rendered)+'</table></div>')
     if active_calculation is not None:result.append('</div>')
     return ''.join(result)
@@ -257,6 +260,30 @@ def report_template(resources,profile='standard'):
     if definition!=expected:raise ContractError('报告模板定义与所选类型不一致')
     return definition
 
+# WebKit ignores break-after between the flex heading and a separate list.
+# Reserve two lines inside the indivisible heading. The negative margin lets
+# the opening lines occupy that space without keeping the whole risk together.
+RISK_PRINT_STYLE = """
+@media print {
+  body.rh-publication main > #risk > h2 {
+    --risk-opening: 2lh;
+    padding-bottom: var(--risk-opening);
+    margin-bottom: calc(5px - var(--risk-opening));
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  body.rh-publication main > #risk > h2::before {
+    bottom: calc(.22em + var(--risk-opening));
+  }
+  body.rh-publication main > #risk :is(li,p) {
+    break-inside: auto;
+    page-break-inside: auto;
+    orphans: 2;
+    widows: 2;
+  }
+}
+"""
+
 STYLE='''
 .rh-print-table-parts{display:none}
 body.rh-publication{background:#f4f4f4}
@@ -360,7 +387,7 @@ body.rh-publication .report-toc nav{min-width:0}body.rh-publication .report-toc 
   body.rh-publication .report-header dl dt,body.rh-publication .report-header dl dd{display:inline;margin:0}
   body.rh-publication .report-header dl dd{margin-left:7px}
 }
-@media print{body.rh-publication .rh-print-table-new-page{break-before:page;page-break-before:always}body.rh-publication .rh-print-table-original{display:none!important}body.rh-publication .rh-print-table-parts{display:block}body.rh-publication .rh-print-table-copy{break-inside:avoid;page-break-inside:avoid;width:100%}body.rh-publication .rh-print-series-caption{font-size:11px;line-height:1.4;font-weight:500;text-align:left!important;padding:4px 0!important;border:0}body.rh-publication :is(.report-data-scroll,.publication-table-scroll,.table-wrap,.evidence-ledger){overflow:visible;max-height:none}body.rh-publication thead{display:table-header-group}body.rh-publication tbody{display:table-row-group}body.rh-publication table{break-inside:auto}body.rh-publication table.publication-table--short{break-inside:avoid;page-break-inside:avoid}body.rh-publication .publication-detail-unit{break-inside:avoid;page-break-inside:avoid}body.rh-publication[data-report-variant="detailed"] h3{break-after:avoid;page-break-after:avoid}body.rh-publication #risk li{break-inside:avoid;page-break-inside:avoid}body.rh-publication tr{break-inside:avoid}
+@media print{body.rh-publication .rh-print-table-new-page{break-before:page;page-break-before:always}body.rh-publication .rh-print-table-original{display:none!important}body.rh-publication .rh-print-table-parts{display:block}body.rh-publication .rh-print-table-copy{break-inside:avoid;page-break-inside:avoid;width:100%}body.rh-publication .rh-print-series-caption{font-size:11px;line-height:1.4;font-weight:500;text-align:left!important;padding:4px 0!important;border:0}body.rh-publication :is(.report-data-scroll,.publication-table-scroll,.table-wrap,.evidence-ledger){overflow:visible;max-height:none}body.rh-publication thead{display:table-header-group}body.rh-publication tbody{display:table-row-group}body.rh-publication table{break-inside:auto}body.rh-publication table.publication-table--short{break-inside:avoid;page-break-inside:avoid}body.rh-publication .publication-detail-unit{break-inside:avoid;page-break-inside:avoid}body.rh-publication[data-report-variant="detailed"] h3{break-after:avoid;page-break-after:avoid}body.rh-publication tr{break-inside:avoid}
 /* WebKit can split a grid row through an SVG's axes. Table layout keeps a
    paired paragraph and figure together, and permits oversized text to flow. */
 body.rh-publication main>.report-header{padding:8px 0 7px;break-inside:avoid}
@@ -390,6 +417,7 @@ body.rh-publication[data-report-variant="detailed"] .paper-figure-group>figure:n
 body.rh-publication[data-report-variant="detailed"] .paper-figure-group>.shared-figure-context{display:table-caption;caption-side:top}
 body.rh-publication[data-report-variant="detailed"] .evidence-ledger table{table-layout:auto}
 body.rh-publication[data-report-variant="detailed"] .evidence-ledger :is(td,thead th){white-space:nowrap;word-break:normal;overflow-wrap:normal}
+body.rh-publication[data-report-variant="detailed"] .argument-observations :is(th,td){padding-block:3px}
 body.rh-publication[data-report-variant="detailed"] h2{break-after:avoid;page-break-after:avoid}
 body.rh-publication[data-report-variant="detailed"] .calculation-reading>p{margin-block:2px}
 }
@@ -449,7 +477,32 @@ def _figure_reading_width(spec):
     if scheme in ('grouped_bar', 'multi_line', 'indexed_line', 'stacked_bar'):
         names = data.get('periods') or [row['name'] for row in data.get('series', [])]
         minimum = max(minimum, 20 + sum(28 + label_width(name) for name in names[:3]))
+    if scheme == 'evidence':
+        names = [node['name'] for node in data.get('nodes', ())]
+        if names:
+            columns = min(3, len(names))
+            longest = max(label_width(name) for name in names)
+            dates = [day for name in names for day in re.findall(r'\d{4}-\d{2}-\d{2}', name)]
+            literal = max((label_width(day) for day in dates), default=0)
+            node_width = max(52, literal, min(155, (longest + 3) // 4)) + 16
+            minimum = max(minimum, columns * node_width + 20 * (columns - 1) + 16)
     return minimum
+
+
+def _short_mechanism(spec):
+    """A two-step, unlabelled relationship fits in a compact print panel."""
+    if spec.get('type') != 'graph' or spec.get('coverage_kind') != 'mechanism':
+        return False
+    data = spec.get('auto_visual', {}).get('data', {})
+    nodes, links = data.get('nodes', ()), data.get('links', ())
+    if data.get('qualitative') is not True or len(nodes) != 2 or len(links) != 1:
+        return False
+    start, end = nodes
+    link, = links
+    return (start.get('level') == 0 and end.get('level') == 1
+            and all(0 < len(str(node.get('name', ''))) <= 24 for node in nodes)
+            and link.get('source') == start.get('id') and link.get('target') == end.get('id')
+            and not link.get('name') and not link.get('label'))
 
 
 def _group_figures(section,specs,group_index,profile='standard'):
@@ -548,6 +601,8 @@ def _group_figures(section,specs,group_index,profile='standard'):
             if spec.get('kind')=='market_observed_range':height=150
         # Preserve screen geometry; reserve a compact print rhythm for paired panels.
         print_height=height-24 if profile=='standard' and columns==2 else height
+        if columns == 1 and _short_mechanism(spec):
+            print_height = min(print_height, 130)
         if profile == 'standard' and columns == 1 and spec.get('kind') in ('peer_growth', 'peer_operating_bridge'):
             print_height = min(print_height, 170)
         required_height=minimum_height(items)
@@ -586,7 +641,9 @@ def _group_figures(section,specs,group_index,profile='standard'):
         for group in section.xpath('./div[contains(@class,"paper-figure-group")]'):
             compact=(single.get('kind') in ('indexed_comparison','paired','changes')
                      and len(single.get('dates',[]))<=4)
-            print_height=131 if compact else 155
+            print_height = 131 if compact else 155
+            if _short_mechanism(single):
+                print_height = min(print_height, 130)
             required_height=minimum_height(group.xpath('./figure'))
             group.set('style','--paper-chart-height:'+str(max(155,required_height))+'px;--paper-print-height:'+str(max(print_height,required_height))+'px'+(';--paper-mobile-height:'+str(max(220,required_height))+'px' if required_height else ''));layout.append(group)
         # Evidence matrices need the paper width, below the paired prose/chart.
@@ -651,9 +708,14 @@ def _table_sections(main, *, keep_detail_units=False):
 
 def _report_data_day(dataset, cutoff, calculations=()):
     """Use the common date of the observations used in the report."""
+    from .event_market import TREND_RETURN
+
     latest = {}
-    event_endpoints = {row['code']: row['window_end'] for row in calculations
-                       if row.get('comparison_kind') == 'event_close_return'}
+    event_endpoints = {}
+    for row in calculations:
+        if row.get('comparison_kind') in ('event_close_return', TREND_RETURN):
+            code, end = row['code'], row['window_end']
+            event_endpoints[code] = max(end, event_endpoints.get(code, end))
     try:
         boundary = datetime.fromisoformat(cutoff)
         if boundary.utcoffset() is not None:
@@ -670,7 +732,7 @@ def _report_data_day(dataset, cutoff, calculations=()):
                     return None
             else:
                 day = date.fromisoformat(literal)
-            if label == '收盘点位' and code in event_endpoints and day.isoformat() > event_endpoints[code]:
+            if label in ('收盘点位', '未复权收盘价') and code in event_endpoints and day.isoformat() > event_endpoints[code]:
                 continue  # Nearby readings used to align sessions are not later report observations.
             if day > boundary.date():
                 return None
@@ -778,7 +840,8 @@ def _compose_paper_conclusion(slot, specs, profile, *, research_judgment):
 
 
 def compose_strategy_document(source,resources,*,figures=None,profile='standard',details=None,
-                              cutoff=None,data_day=None,data_months=(),masthead='ResearchHelper',research_judgment=True):
+                              cutoff=None,data_day=None,data_months=(),masthead='ResearchHelper',
+                              research_judgment=True, observations=()):
     """Compose any semantic research document with the actual broker-paper template."""
     tree=dom.document_fromstring(source) if isinstance(source,str) else source
     main=tree.find('.//main')
@@ -849,7 +912,7 @@ def compose_strategy_document(source,resources,*,figures=None,profile='standard'
     for child in list(old_head) if old_head is not None else []:
         if child.tag=='title' or child.tag=='meta' and (child.get('charset') or child.get('name') in ('viewport','rh-report-template')):continue
         new_head.append(child)
-    style=etree.SubElement(new_head,'style');style.text=(resource_directory(resources,'frontend')/'publication.css').read_text()+STYLE
+    style=etree.SubElement(new_head,'style');style.text=(resource_directory(resources,'frontend')/'publication.css').read_text()+STYLE+RISK_PRINT_STYLE
     if profile=='detailed':style.text+='\n@media print{body.rh-publication .strategy{break-inside:auto;page-break-inside:auto}}'+DETAILED_PRINT_STYLE
     new_body=template.find('body');new_body.set('class',((body.get('class') or '')+' report-profile-a4 rh-publication').strip())
     for child in list(body):
@@ -908,6 +971,8 @@ def compose_strategy_document(source,resources,*,figures=None,profile='standard'
         report_body.set('tabindex','-1')
         for link in template.xpath('//a[@class="skip-link"]'):
             link.set('href','#'+anchor(report_body,'report-body'))
+    if profile == 'detailed':
+        _compact_series_tables(report_body, observations, inline=True)
     _table_sections(report_body,keep_detail_units=profile=='detailed')
     pagination=etree.SubElement(new_body,'script');pagination.text=(design_dir/'table-pagination.js').read_text()
     meta=etree.SubElement(new_head,'meta',name='rh-report-profile',content=profile)
@@ -1042,7 +1107,10 @@ def style_document(document,profile=None, *, preserve_archived_choices=False):
 
 
 
-def _compact_series_tables(main,facts):
+_COMPLETE_OBSERVATION_REGION = 'div[@aria-label="完整原始数据，可横向滚动" or @aria-label="观测数据，可横向滚动"]'
+
+
+def _compact_series_tables(main,facts,*,inline=False):
     """Reflow repeated series metadata without discarding a source cell.
 
     Each band holds a literal period/value pair. Its caption retains identity,
@@ -1050,21 +1118,29 @@ def _compact_series_tables(main,facts):
     """
     by_id={row['id']:row for row in facts}
     if len(by_id)!=len(facts):return
-    for region in main.xpath('./section[@id="data"]/div[@aria-label="完整原始数据，可横向滚动"]'):
+    regions = (main.xpath('.//div[@data-logic-detail]/div[@class="publication-table-scroll"]') if inline else
+               main.xpath('./section[@id="data"]/' + _COMPLETE_OBSERVATION_REGION))
+    for region in regions:
         table=region.find('table')
         if table is None or table.get('id') or table.find('caption') is not None or table.find('tfoot') is not None:continue
         header=table.find('thead/tr');body=table.find('tbody')
         if header is None or body is None:continue
         names=[_text(cell) for cell in header]
-        if names not in (['标的','指标','期间','原值','单位'],['标的','名称','指标','期间','原值','单位']):continue
-        period_column=names.index('期间');value_column=names.index('原值')
+        if inline:
+            if names[:-2] not in (['对象与指标','观测期间'],['对象与指标','报告期']):continue
+        elif names[:-2] not in (['标的','指标','期间'],['标的','名称','指标','期间']):continue
+        value_heading, unit_heading = names[-2:]
+        if value_heading not in ('原值', '读数') or unit_heading != '单位':continue
+        period_column=len(names)-3;value_column=len(names)-2
         rows=list(body);ids=[row.get('data-observation-id') for row in rows]
-        if ids!=[row['id'] for row in facts] or any(len(row)!=len(names) for row in rows):continue
+        if (len(ids)!=len(set(ids)) or any(ident not in by_id for ident in ids)
+                or (not inline and ids!=[row['id'] for row in facts]) or any(len(row)!=len(names) for row in rows)):
+            continue
         groups=[]
         for row,ident in zip(rows,ids):
             fact=by_id[ident]
             key=(fact.get('code'),fact.get('field'),fact.get('unit'),fact.get('series_basis'),
-                 fact.get('artifact_id'),fact.get('axis_role'),
+                 fact.get('artifact_id'),fact.get('axis_role'),fact.get('period_basis'),fact.get('currency'),
                  tuple(_text(cell) for index,cell in enumerate(row) if index not in (period_column,value_column)))
             if groups and groups[-1][0]==key:groups[-1][1].append(row)
             else:groups.append((key,[row]))
@@ -1095,14 +1171,14 @@ def _compact_series_tables(main,facts):
                 'data-series-bands':str(bands),'style':'--series-table-min-width:'+str(bands*pair_width)+'px'})
             caption=etree.SubElement(packed,'caption')
             caption.text='，'.join(_text(series[0][index]) if name!='单位' else '单位：'+_text(series[0][index])
-                for index,name in enumerate(names) if index not in (period_column,value_column))
+                for index,name in enumerate(names) if index not in (period_column,value_column) and _text(series[0][index]))
             columns=etree.SubElement(packed,'colgroup')
             for _ in range(bands):
                 for size in (period_width,value_width):
                     etree.SubElement(columns,'col',style='width:'+format(100*size/(bands*pair_width),'.4f')+'%')
             headings=etree.SubElement(etree.SubElement(packed,'thead'),'tr')
             for _ in range(bands):
-                for name in ('期间','原值'):etree.SubElement(headings,'th',scope='col').text=name
+                for name in (names[period_column],value_heading):etree.SubElement(headings,'th',scope='col').text=name
             target=etree.SubElement(packed,'tbody')
             for offset in range(0,len(series),bands):
                 source_rows=series[offset:offset+bands]
@@ -1141,7 +1217,7 @@ def _compact_internal_data(main,content,bindings,projection):
         _compact_series_tables(main, facts)
         return
     for section in main.xpath('./section[@id="data"]'):
-        for table in section.xpath('./div[@aria-label="完整原始数据，可横向滚动"]'):
+        for table in section.xpath('./' + _COMPLETE_OBSERVATION_REGION):
             section.remove(table)
         has_visual=section.xpath('.//figure|.//*[contains(concat(" ",normalize-space(@class)," ")," chart ")]')
         if not has_visual and not any(_text(child) for child in section if child.tag!='h2'):
@@ -1167,11 +1243,13 @@ def design(content,resources,*,profile='standard',theme=None,visual_profile=None
     if not isinstance(profile,str) or profile not in PROFILES:raise ContractError('请选择标准报告或详细报告')
     if theme is None:theme=default_report_theme(content)
     if visual_theme(theme) is None:raise ContractError('配色未登记')
+    draft_note_reader = None
     if content.get('report_kind') == 'research_draft':
-        from .drafts import render as render_draft
+        from .drafts import render_with_note_reader
         from .draft_visuals import logic_figure_plan
         figure_plan = logic_figure_plan(content, report_profile=profile)
-        source = render_draft(content, resources, visual_profile=dict(theme=theme), report_profile=profile, figure_plan=figure_plan)
+        source, draft_note_reader = render_with_note_reader(
+            content, resources, visual_profile=dict(theme=theme), report_profile=profile, figure_plan=figure_plan)
     else:
         from .visual import render_research
         source, figure_plan = render_research(content, resources, visual_profile=dict(theme=theme), report_profile=profile)
@@ -1246,7 +1324,7 @@ def design(content,resources,*,profile='standard',theme=None,visual_profile=None
         coverage[key] = result
     presented = main.xpath('.//table[contains(concat(" ",normalize-space(@class)," ")," adopted-data-table ")]//tr/@data-observation-id')
     projection=project_content(content,profile,bindings,presented_data_refs=presented,
-                               policy_statement=main.get('data-policy-original'))
+                               draft_note_reader=draft_note_reader)
     if profile=='detailed':
         _compact_internal_data(main,content,bindings,projection)
         _remove_repeated_peer_ledgers(sections, specs, projection)
@@ -1260,7 +1338,7 @@ def design(content,resources,*,profile='standard',theme=None,visual_profile=None
     research_judgment = content.get('draft', {}).get('organization') not in ('fact', 'comparison')
     tree=compose_strategy_document(tree,resources,figures=specs,profile=profile,details=projection['logic_blocks'],
         cutoff=cutoff, data_day=data_day, data_months=data_months, masthead=RESEARCH_MASTHEAD,
-        research_judgment=research_judgment);main=tree.find('.//main')
+        research_judgment=research_judgment, observations=(content.get('draft') or {}).get('facts', ()));main=tree.find('.//main')
     blocks=_blocks(main,specs,detailed=profile=='detailed')
     selected_visual=visual_profile_for(visual_profile,specs,theme)
     profile_nodes=tree.xpath('//script[@id="rh-visual-profile"]')

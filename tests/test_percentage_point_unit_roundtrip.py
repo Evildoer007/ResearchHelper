@@ -24,6 +24,13 @@ class PercentagePointRoundtripTests(unittest.TestCase):
         for source,display in [('%','百分点'),('bp','百分点'),('基点','百分点'),('点','百分点'),('百分点','%')]:
             with self.subTest(source=source,display=display):self.assertFalse(_same_unit(source,display))
 
+    def test_basis_point_classifier_canonicalizes_without_changing_magnitude(self):
+        quantities = _quantities('变动3个基点、五基点、1.5个基点/年。')
+        self.assertEqual([(str(item['value']), item['unit']) for item in quantities],
+                         [('3', '基点'), ('5', '基点'), ('1.5', '基点/年')])
+        self.assertTrue(_same_unit('个基点', '基点'))
+        self.assertFalse(_same_unit('个基点/年', '百分点'))
+
     def test_exact_retained_proposals_bind_without_rewriting_any_segment_or_source(self):
         raw=STUDY.read_bytes();before=hashlib.sha256(raw).hexdigest()
         task=json.loads(raw);original=fingerprint(task)

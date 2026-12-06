@@ -153,7 +153,7 @@ func runController() {
     }
     // Recheck immediately before every action. A screen lock between the
     // preflight and submission must not become an unseen input or a paid run.
-    if ["activate", "press", "press-report", "close-report", "show-menu", "select-menu", "set", "focus", "click", "open-folder", "key", "save-key", "save-text", "native-folder", "native-folder-confirm"].contains(command),
+    if ["activate", "press", "press-report", "close-report", "quit", "show-menu", "select-menu", "set", "focus", "click", "open-folder", "key", "save-key", "save-text", "native-folder", "native-folder-confirm"].contains(command),
        interactiveDesktop()["interactive_console"] as? Bool != true {
         emit(["error": "interactive desktop unavailable; no input posted", "desktop_unavailable": true])
         exit(1)
@@ -182,6 +182,19 @@ func runController() {
     }
     let application = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(application, 2)
+    if command == "quit" {
+        guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "io.researchhelper.app",
+              let menuBar = attribute(application, kAXMenuBarAttribute),
+              let item = nodes(menuBar as! AXUIElement, limit: 200).first(where: {
+                  string($0, kAXRoleAttribute) == "AXMenuItem" && string($0, kAXTitleAttribute) == "退出ResearchHelper"
+              }) else {
+            emit(["error": "owned App quit menu unavailable"]); exit(1)
+        }
+        let result = AXUIElementPerformAction(item, kAXPressAction as CFString)
+        // App termination can close the AX connection before the reply arrives.
+        let requested = result == .success || result == .cannotComplete
+        emit(["ok": requested, "code": result.rawValue]); exit(requested ? 0 : 1)
+    }
     AXUIElementSetAttributeValue(application, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
     RunLoop.current.run(until: Date().addingTimeInterval(0.1))
     if command == "native-folder" || command == "native-folder-confirm" {

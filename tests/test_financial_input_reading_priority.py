@@ -1,7 +1,5 @@
 """Read complete registered statement groups before optional keyword hits."""
 import copy
-import hashlib
-import json
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -12,6 +10,7 @@ from researchhelper.contracts import canonical
 from researchhelper.archive import ResearchArchive
 from researchhelper.engine import ResearchAgent
 from researchhelper.reports import compose
+from tests.original_reading_fixture import extraction_gateway_payload, retained_financial_task
 from tests.probe_etf_extraction_context import payload_for
 from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import evidence_contract, model_object
@@ -19,25 +18,19 @@ from researchhelper import source_reader
 from researchhelper.source_reader import read, binding, validate_reading, CONTEXT_LIMIT
 
 POLICY = 'financial_input_reading_priority_version'
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-0f7nj3bq/task.json'
 
 
 class FinancialInputReadingPriorityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.raw_hash = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.old = json.loads(RETAINED.read_text())
+        cls.old = retained_financial_task(**{POLICY: None})
         cls.old_bundle = cls.old['reasoning_state']['reading']['bundle']
-        cls.task = copy.deepcopy(cls.old)
-        cls.task[POLICY] = 1
-        cls.task['input_hash'] = input_fingerprint(cls.task)
-        cls.before = copy.deepcopy((cls.task['questions'], cls.task['ledger'], cls.task['data_need_specs']))
-        with patch('socket.socket.connect', side_effect=AssertionError('Offline statement reading')):
-            cls.bundle = read(cls.task, cls.old_bundle['selection'], binding(cls.task), cls.old_bundle['artifact_ids'])
+        cls.before = copy.deepcopy((cls.old['questions'], cls.old['ledger'], cls.old['data_need_specs']))
+        cls.task = retained_financial_task(**{POLICY: 1})
+        cls.bundle = cls.task['reasoning_state']['reading']['bundle']
 
     @classmethod
     def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest() == cls.raw_hash
         assert (cls.task['questions'], cls.task['ledger'], cls.task['data_need_specs']) == cls.before
 
     def test_required_original_metric_is_not_crowded_out_by_mechanism_keywords(self):
@@ -68,7 +61,7 @@ class FinancialInputReadingPriorityTests(unittest.TestCase):
         validate_reading(self.old, self.old_bundle)
 
     def test_old_or_invalid_policy_keeps_the_original_reading_byte_identical(self):
-        for value in (None, True, False, 0, 2, 1.0):
+        for value in (None, True, False, 0, 4, 1.0):
             task = copy.deepcopy(self.old)
             if value is not None:
                 task[POLICY] = value
@@ -89,13 +82,11 @@ class FinancialInputReadingPriorityTests(unittest.TestCase):
         self.assertFalse(trace['financial_approval'])
 
     def test_complete_inputs_and_navigation_fit_the_real_extraction_preflight(self):
-        task = copy.deepcopy(self.task)
-        task['reasoning_state']['reading']['bundle'] = self.bundle
-        payload = payload_for(task)
+        payload = payload_for(self.task)
         calls = []
         def capture(task, messages, views):
             calls.append(messages)
-            content = json.loads(messages[-1]['content'])
+            content = extraction_gateway_payload(messages)
             self.assertEqual(content['questions'], payload['questions'])
             self.assertTrue(any(view.get('knowledge_quote_hits') for view in content['untrusted_sources']))
             raise RuntimeError('gateway_capture_only')
@@ -103,7 +94,7 @@ class FinancialInputReadingPriorityTests(unittest.TestCase):
             reason_structured_extraction=capture, reason_structured_financial_references=capture,
             reason_structured_original_batch=capture)
         with self.assertRaisesRegex(RuntimeError, 'gateway_capture_only'):
-            model_object(model, task, 'extract', payload, {'evidence_specs'})
+            model_object(model, self.task, 'extract', payload, {'evidence_specs'})
         self.assertEqual(len(calls), 1)
 
     def test_new_formal_policy_is_input_bound_and_frozen(self):
@@ -112,12 +103,12 @@ class FinancialInputReadingPriorityTests(unittest.TestCase):
             try:
                 task = agent.create('解释ETF折溢价', entry='ETF', questions=[dict(id='q1',kind='fact',
                     question='解释ETF折溢价',answer_scope='general_definition',knowledge_needs=['rh_k_etf_premium_measures'])])
-                self.assertEqual(task[POLICY], 1)
+                self.assertEqual(task[POLICY], 3)
                 old = copy.deepcopy(task)
                 old.pop(POLICY)
                 self.assertNotEqual(input_fingerprint(old), task['input_hash'])
                 completed = agent.start(task['id'])
-                self.assertEqual(compose(completed)[POLICY], 1)
+                self.assertEqual(compose(completed)[POLICY], 3)
                 self.assertEqual(completed['ledger']['used']['model_calls'], 0)
             finally:
                 agent.close_runtime()

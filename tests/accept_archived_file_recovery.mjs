@@ -7,7 +7,8 @@ import {pathToFileURL} from 'node:url';
 
 const require = createRequire(import.meta.url);
 const {chromium} = require(path.join(process.env.HOME, '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'));
-const {RH_ARCHIVE_BASE, RH_ARCHIVE_DEMO, RH_ARCHIVE_RECEIPT, RH_ARCHIVE_COMPAT, RH_ARCHIVE_RETRY} = process.env;
+const {RH_ARCHIVE_BASE, RH_ARCHIVE_DEMO, RH_ARCHIVE_RECEIPT, RH_ARCHIVE_COMPAT, RH_ARCHIVE_RETRY,
+  RH_ARCHIVE_SCREENSHOTS, RH_ARCHIVE_REVIEW_ID} = process.env;
 const compatibility = RH_ARCHIVE_COMPAT ? JSON.parse(await readFile(RH_ARCHIVE_COMPAT, 'utf8')) : null;
 const record = {status: 'failed', checks: [], screens: [], layouts: [], errors: [], externalRequests: [], browser_closed: false};
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -60,6 +61,15 @@ async function download(page, button) {
   return {filename: result.suggestedFilename(), bytes: await readFile(await result.path())};
 }
 
+async function verifyCorrection(row, panel, reason) {
+  const description = await row.getAttribute('aria-describedby');
+  assert.ok(description);
+  const note = panel.locator('#' + description);
+  assert.equal(await note.locator('li').count(), 1);
+  assert.equal(await note.locator('li').innerText(), reason);
+  assert.equal(await note.locator('li *:not(p)').count(), 0);
+}
+
 async function verifyFiles(page, backup, surface) {
   const entry = page.locator('[data-action="archive-files"]:visible');
   await entry.click();
@@ -69,12 +79,23 @@ async function verifyFiles(page, backup, surface) {
   assert.equal(await rows.count(), 3);
   assert.equal(await panel.locator('iframe, script, object, embed').count(), 0);
   assert.ok(await rows.nth(0).getAttribute('aria-label'));
+  for (const [index, report] of backup.reports.entries()) {
+    const reason = report.corrections?.[0]?.[0];
+    if (reason) await verifyCorrection(rows.nth(index), panel, reason);
+    else assert.equal(await rows.nth(index).getAttribute('aria-describedby'), null);
+  }
+  assert.equal(await rows.nth(2).getAttribute('aria-describedby'), null);
   for (const [width, height] of [[1440, 900], [1024, 768], [390, 844]]) {
     await page.setViewportSize({width, height});
     assert.equal(await rows.nth(2).isVisible(), true);
     const overflow = await page.locator('#dialog').evaluate(dialog => dialog.scrollWidth > dialog.clientWidth + 1);
     assert.equal(overflow, false);
     record.layouts.push({surface, width, height});
+    if (RH_ARCHIVE_SCREENSHOTS && (surface === 'app' && width === 1440 || surface === 'demo' && width === 390)) {
+      const screen = path.join(path.dirname(RH_ARCHIVE_RECEIPT), `${surface}-archive-${width}.png`);
+      await page.locator('#dialog').screenshot({path: screen});
+      record.screens.push(screen);
+    }
   }
   for (const [index, report] of backup.reports.entries()) {
     const saved = await download(page, rows.nth(index));
@@ -82,6 +103,8 @@ async function verifyFiles(page, backup, surface) {
     assert.equal(sha256(saved.bytes), report.html_sha256);
   }
   record.checks.push(surface + ' two frozen editions download with their exact hashes');
+  if (backup.reports[0].corrections?.length)
+    record.checks.push(surface + ' correction is visible on its original edition only');
   const original = await download(page, rows.nth(2));
   assert.equal(original.filename, backup.originals[0].name);
   assert.equal(sha256(original.bytes), backup.originals[0].sha256);
@@ -153,12 +176,30 @@ try {
         record.checks.push('archive index retries in place and returns keyboard focus to the files');
       }
       await original.waitFor();
-      assert.equal(await panel.locator('[data-action="archive-file"]').count(), 3);
+      const rows = panel.locator('[data-action="archive-file"]');
+      assert.equal(await rows.count(), 3);
+      if (compatibility.report_correction) {
+        await verifyCorrection(rows.first(), panel, compatibility.report_correction);
+        assert.equal(await original.getAttribute('aria-describedby'), null);
+        record.checks.push('app recovers the version-specific correction omitted by the earlier ZIP index');
+      }
       const saved = await download(page, original);
       assert.equal(saved.filename, compatibility.filename);
       assert.equal(saved.bytes.length, compatibility.bytes);
       assert.equal(sha256(saved.bytes), compatibility.sha256);
       record.checks.push('app recovers the original omitted by the earlier ZIP index');
+    }
+    if (RH_ARCHIVE_REVIEW_ID) {
+      await page.keyboard.press('Escape');
+      await page.locator('.task-item[data-task="' + RH_ARCHIVE_REVIEW_ID + '"]').click();
+      await page.getByRole('tab', {name: '研究报告'}).click();
+      await page.locator('.report-version-trigger').click();
+      const review = page.locator('#report-version-pane .report-version-review-content');
+      await review.getByText('本版已移除', {exact: true}).waitFor();
+      const logic = review.locator('.review-invalidation').filter({hasText: '本版已移除'});
+      assert.equal(await logic.count(), 1);
+      assert.match(await logic.innerText(), /失效条件/);
+      record.checks.push('saved report review distinguishes a removed condition from an unverified trigger');
     }
   });
   await workspace(false, async page => {

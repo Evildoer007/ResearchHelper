@@ -1,6 +1,7 @@
 """Independent sync safety checks; mocked package receipts are not App acceptance."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -72,6 +73,7 @@ class CurrentDemoSyncTests(unittest.TestCase):
                         file.relative_to(self.source).as_posix(): sync.digest(file)
                         for file in self.source.rglob('*') if file.is_file() and file.name != 'manifest.json'}}
         (self.source / 'manifest.json').write_text(json.dumps(manifest))
+        (self.candidate_path.parent / 'release-manifest.json').write_text(json.dumps({'version': version}))
         self.candidate = {'payload': str(self.candidate_path.parent),
                           'directory_artifacts': {'demo': directory_record(self.source)}}
         if hasattr(self, 'verifier'):
@@ -102,6 +104,8 @@ class CurrentDemoSyncTests(unittest.TestCase):
         self.assertEqual(result['version'], '0.1.0')
         self.assertFalse(result['native_ui_verified'])
         self.assertFalse(result['published'])
+        self.assertTrue(all(not tree['unexpected'] and not tree['missing']
+                            for tree in result['public_after_copy']))
         self.assertEqual(result['files_verified'], 8)
         for index, target in enumerate(self.targets):
             self.assertEqual((target / 'index.html').read_text(), 'current demo entry')
@@ -111,9 +115,192 @@ class CurrentDemoSyncTests(unittest.TestCase):
         self.assertFalse(list(recovery.rglob('*.sqlite')))
         self.assertEqual((recovery / '0/index.html').read_text(), 'previous retained entry')
 
-    def test_new_source_version_controls_demo_validation_and_sync_receipt(self):
-        (self.root / 'VERSION').write_text('0.2.0\n')
+    def test_unmanaged_public_files_block_both_destinations_before_any_write(self):
+        for target, name in zip(self.targets, ('workspace 2.js', 'notes.html')):
+            (target / 'public' / name).write_bytes(b'keep these bytes')
+        before = self.contents()
+        with self.assertRaisesRegex(ValueError, 'public发布目录'):
+            self.run_sync()
+        self.assertEqual(self.contents(), before)
+        receipt = json.loads(next(self.root.glob('result/maintenance/demo-sync/*/receipt.json')).read_text())
+        self.assertEqual(receipt['changes'], [])
+        self.assertEqual([[entry['path'] for entry in tree['unexpected']]
+                          for tree in receipt['public_preflight']], [['workspace 2.js'], ['notes.html']])
+
+    def prepare_generated_copies(self):
+        generated = self.source / 'public/demo-data.js'
+        previous = b'older generated data'
+        generated.write_bytes(previous)
+        self.bind_source()
+        old = self.run_sync()
+        generated.write_bytes(b'newly generated data')
+        self.bind_source()
+        self.run_sync()
+        copies = [target / 'public' / name for target, name in
+                  zip(self.targets, ('demo-data 2.js', 'demo-data 10.js'), strict=True)]
+        for copy in copies:
+            copy.write_bytes(previous)
+        return generated, copies, previous, old
+
+    def test_proven_generated_copies_can_be_recovered_even_without_an_update(self):
+        _, copies, previous, old = self.prepare_generated_copies()
+        result = self.run_sync()
+        self.assertEqual(result['changed_files'], 0)
+        self.assertEqual(len(result['generated_copies']), 2)
+        for path, copy in zip(copies, result['generated_copies'], strict=True):
+            self.assertFalse(path.exists())
+            self.assertEqual(copy['provenance'], old['receipt'])
+            self.assertEqual(Path(copy['recovery']).read_bytes(), previous)
+        self.assertFalse(self.run_sync()['recovery_directory'])
+
+    def test_numbered_component_uses_only_its_own_release_history(self):
+        component = self.source / 'public/ui/desk-workingpaper.js'
+        component.parent.mkdir()
+        previous = b'previous research workpaper'
+        component.write_bytes(previous)
+        self.bind_source()
+        old = self.run_sync()
+        component.write_bytes(b'current research workpaper')
+        self.bind_source()
+        self.run_sync()
+        copy = self.targets[1] / 'public/ui/desk-workingpaper 2.js'
+        copy.write_bytes((self.source / 'public/workspace.js').read_bytes())
         self.assert_rejected_unchanged()
+        copy.write_bytes(previous)
+        result = self.run_sync()
+        self.assertFalse(copy.exists())
+        item, = result['generated_copies']
+        self.assertEqual(item['provenance'], old['receipt'])
+        self.assertEqual(Path(item['recovery']).read_bytes(), previous)
+
+    def test_new_matching_name_with_unknown_content_prevents_all_moves(self):
+        _, copies, _, _ = self.prepare_generated_copies()
+        copies[1].write_bytes(b'user copy')
+        self.assert_rejected_unchanged()
+        copies[1].unlink()
+        copies[1].symlink_to(copies[0])
+        self.assert_rejected_unchanged()
+        self.assertTrue(copies[1].is_symlink())
+
+    def test_previous_local_override_is_not_proven_by_a_before_digest(self):
+        generated, copies, _, _ = self.prepare_generated_copies()
+        local = b'local override, never published'
+        (self.targets[1] / 'public/demo-data.js').write_bytes(local)
+        for copy in copies:
+            copy.unlink()
+        generated.write_bytes(b'third generated version')
+        self.bind_source()
+        self.run_sync()
+        copies[1].write_bytes(local)
+        self.assert_rejected_unchanged()
+
+    def test_failed_copy_restores_numbered_files_without_overwriting_a_concurrent_file(self):
+        for occupied in (False, True):
+            with self.subTest(occupied=occupied):
+                generated, copies, previous, _ = self.prepare_generated_copies()
+                generated.write_bytes(b'the next release')
+                self.bind_source()
+                commit = sync.commit_file
+
+                def fail_on_desktop(staged, target):
+                    if target == self.desktop / 'public/demo-data.js':
+                        if occupied:
+                            copies[1].write_bytes(b'concurrent user file')
+                        raise OSError('injected delivery failure')
+                    commit(staged, target)
+
+                existing = set(self.root.glob('result/maintenance/demo-sync/*/receipt.json'))
+                with patch.object(sync, 'commit_file', side_effect=fail_on_desktop):
+                    with self.assertRaisesRegex(OSError, 'injected delivery failure'):
+                        self.run_sync()
+                receipt, = set(self.root.glob('result/maintenance/demo-sync/*/receipt.json')) - existing
+                record = json.loads(receipt.read_text())
+                self.assertEqual([path.read_bytes() for path in copies],
+                                 [previous, b'concurrent user file' if occupied else previous])
+                self.assertEqual(record['rollback_conflicts'], [str(copies[1])] if occupied else [])
+                for target in self.targets:
+                    self.assertEqual((target / 'public/demo-data.js').read_bytes(), b'newly generated data')
+                if occupied:
+                    self.assertEqual(Path(record['generated_copies'][1]['recovery']).read_bytes(), previous)
+                for copy in copies:
+                    copy.unlink()
+
+    def test_copy_replaced_between_final_check_and_rename_returns_to_its_original_path(self):
+        _, copies, previous, _ = self.prepare_generated_copies()
+        concurrent = self.base / 'replacement'
+        concurrent.write_bytes(b'user replaced the old file')
+        replace = os.replace
+
+        def replace_with_race(source, target):
+            if source == copies[0]:
+                replace(concurrent, source)
+            replace(source, target)
+
+        existing = set(self.root.glob('result/maintenance/demo-sync/*/receipt.json'))
+        with patch.object(sync.os, 'replace', side_effect=replace_with_race):
+            with self.assertRaisesRegex(RuntimeError, '移动期间变化'):
+                self.run_sync()
+        receipt, = set(self.root.glob('result/maintenance/demo-sync/*/receipt.json')) - existing
+        record = json.loads(receipt.read_text())
+        self.assertEqual(copies[0].read_bytes(), b'user replaced the old file')
+        self.assertEqual(copies[1].read_bytes(), previous)
+        self.assertEqual(record['restored_generated_copies'], [str(copies[0])])
+        self.assertEqual(record['rollback_conflicts'], [])
+        self.assertFalse(Path(record['unverified_moved_copy']['recovery']).exists())
+
+    def test_desktop_only_public_pages_keep_their_original_bytes(self):
+        for name in sync.DESKTOP_PUBLIC_PAGES:
+            (self.desktop / 'public' / name).write_text('site-owned ' + name)
+        result = self.run_sync()
+        project, desktop = result['public_after_copy']
+        self.assertEqual(project['preserved'], {})
+        self.assertEqual(desktop['preserved'], {name: sync.digest(self.desktop / 'public' / name)
+                                                for name in sync.DESKTOP_PUBLIC_PAGES})
+        self.assertEqual(result['public_preflight'][1]['preserved'], desktop['preserved'])
+        (self.root / 'demo/public/introduction.html').write_text('unexpected copy')
+        self.assert_rejected_unchanged()
+
+    def test_extra_public_symlink_is_reported_without_following_it(self):
+        (self.desktop / 'public/archive').symlink_to(self.desktop / '.local', target_is_directory=True)
+        tree = sync.public_inventory(self.desktop, {'public/workspace.js': 'unused'})
+        self.assertEqual([(row['path'], row['kind']) for row in tree['unexpected']], [('archive', 'symlink')])
+        with self.assertRaisesRegex(ValueError, 'public发布目录'):
+            self.run_sync()
+        self.assertTrue((self.desktop / 'public/archive').is_symlink())
+
+    def test_unexpected_file_during_copy_rolls_back_managed_files_only(self):
+        before = self.contents()
+        extra = self.desktop / 'public/workspace 2.js'
+        commit = sync.commit_file
+        def copy_and_create_extra(staged, target):
+            commit(staged, target)
+            extra.write_bytes(b'keep')
+        with patch.object(sync, 'commit_file', side_effect=copy_and_create_extra):
+            with self.assertRaisesRegex(RuntimeError, '复制后public'):
+                self.run_sync()
+        after = self.contents()
+        self.assertEqual(after[1].pop('public/workspace 2.js'), b'keep')
+        self.assertEqual(after, before)
+
+    def test_builder_rejects_preexisting_demo_output_before_manifest_creation(self):
+        spec = importlib.util.spec_from_file_location('isolated_demo_builder', ROOT / 'packaging/demo/build_demo.py')
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        output = self.base / 'build-output'
+        public = output / 'demo/public'
+        public.mkdir(parents=True)
+        (public / 'index 2.html').write_text('old entry')
+        with self.assertRaises(FileExistsError):
+            builder.demo(output)
+        self.assertEqual([file.name for file in public.iterdir()], ['index 2.html'])
+        self.assertFalse((public.parent / 'manifest.json').exists())
+
+    def test_frozen_release_version_controls_demo_validation_and_sync_receipt(self):
+        (self.root / 'VERSION').write_text('0.2.0\n')
+        self.assertEqual(self.run_sync()['version'], '0.1.0')
+        (self.candidate_path.parent / 'release-manifest.json').write_text(json.dumps({'version':'0.2.0'}))
+        with self.assertRaisesRegex(ValueError, '清单不一致'):
+            self.run_sync()
         self.bind_source('0.2.0')
         self.assertEqual(self.run_sync()['version'], '0.2.0')
 
@@ -224,6 +411,64 @@ class CurrentDemoSyncTests(unittest.TestCase):
             self.run_sync()
         self.assertEqual(changed.read_text(), 'concurrent user edit')
         self.assertEqual((self.targets[0] / 'public/workspace.js').read_text(), 'previous workspace')
+
+    def test_incomplete_placeholder_read_reopens_and_binds_hydrated_inode(self):
+        target = self.desktop / 'index.html'
+        hydrated = self.base / 'hydrated.html'
+        hydrated.write_bytes(b'complete report')
+        expected = sync.file_state(hydrated)
+        read = sync.digest_stream
+
+        def hydrate(stream):
+            if hydrated.exists():
+                os.replace(hydrated, target)
+                return sync.hashlib.sha256(b'').hexdigest(), 0
+            return read(stream)
+
+        with patch.object(sync, 'digest_stream', side_effect=hydrate) as reads:
+            self.assertEqual(sync.file_state(target), expected)
+        self.assertEqual(reads.call_count, 2)
+
+    def test_persistently_short_reads_cannot_supply_an_empty_digest(self):
+        target = self.desktop / 'index.html'
+        with patch.object(sync, 'digest_stream', return_value=(sync.hashlib.sha256(b'').hexdigest(), 0)) as reads:
+            with self.assertRaisesRegex(ValueError, '完整读取'):
+                sync.file_state(target)
+        self.assertEqual(reads.call_count, 3)
+
+    def test_full_read_rejects_concurrent_replacement_even_with_identical_bytes(self):
+        target = self.desktop / 'index.html'
+        replacement = self.base / 'replacement.html'
+        replacement.write_bytes(target.read_bytes())
+        read = sync.digest_stream
+
+        def replace_after_read(stream):
+            result = read(stream)
+            os.replace(replacement, target)
+            return result
+
+        with patch.object(sync, 'digest_stream', side_effect=replace_after_read):
+            with self.assertRaisesRegex(ValueError, '读取期间变化'):
+                sync.file_state(target)
+
+    def test_timestamp_normalization_preserves_identical_owned_destination(self):
+        target = self.desktop / 'public/workspace.js'
+        plan = sync.destination_plan
+
+        def normalize_timestamp(directory, files):
+            result = plan(directory, files)
+            if directory == self.desktop:
+                stat = target.stat()
+                os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns - 1000))
+                self.assertNotEqual(target.stat().st_mtime_ns, stat.st_mtime_ns)
+            return result
+
+        with patch.object(sync, 'destination_plan', side_effect=normalize_timestamp):
+            result = self.run_sync()
+        self.assertEqual(result['status'], 'synced_offline_candidate')
+        self.assertEqual(target.read_text(), 'current workspace')
+        backup = Path(result['recovery_directory']) / '1/public/workspace.js'
+        self.assertEqual(backup.read_text(), 'previous workspace')
 
     def test_concurrent_edit_to_committed_file_preserved_during_rollback(self):
         real_commit = sync.commit_file

@@ -17,7 +17,8 @@ test('mechanism explanation can have analysis without an investment thesis',()=>
 test('old delivery is labeled by its actual version and all output steps stay accessible',()=>{
  const task=fixture();task.delivery={version:1};const html=V.overview(task,ctx);
  assert.match(html,/版本1已保存/);assert.doesNotMatch(html,/版本2已保存/);
- for(const stage of [1,2,3,4])assert.match(html,new RegExp('data-stage="'+stage+'"'));
+ for(const stage of [1,2,3])assert.match(html,new RegExp('data-stage="'+stage+'"'));
+ assert.doesNotMatch(html,/data-stage="4"/);
 });
 test('observation and zero calculation retain their exact source and method bindings',()=>{
  const task=fixture();const cell=D.cell(D.observations(task.draft_report.facts)[0],task,ctx);
@@ -34,10 +35,13 @@ test('mixed draft and formal claims are visibly distinguished without hiding eit
  const html=V.workingpaper(task,ctx);assert.match(html,/研究草稿/);assert.match(html,/正式论点/);assert.match(html,/分析判断/);assert.match(html,/正式判断/);
 });
 test('risk text does not become a registered tracking condition',()=>{
- const task=fixture();task.draft_report.logics[0].risk='收入下行风险';assert.match(V.workingpaper(task,ctx),/收入下行风险/);assert.doesNotMatch(V.tracking(task,ctx),/收入下行风险/);
+ const task=fixture();task.draft_report.logics[0].risk='收入下行风险';
+ const paper=V.workingpaper(task,ctx);
+ assert.match(paper,/收入下行风险/);assert.doesNotMatch(paper,/paper-conditions/);
+ assert.doesNotMatch(V.reportReview(task,ctx),/收入下行风险/);
 });
 test('rendering every view never mutates research or original input',()=>{
- const task=fixture(),before=JSON.stringify(task);for(const view of ['overview','sources','workingpaper','report','tracking'])V[view](task,ctx);assert.equal(JSON.stringify(task),before);
+ const task=fixture(),before=JSON.stringify(task);for(const view of ['overview','sources','workingpaper','report','reportReview'])V[view](task,ctx);assert.equal(JSON.stringify(task),before);
 });
 
 test('draft theory resolves explicit locked versions rather than retrieval or reference warnings',()=>{
@@ -57,6 +61,15 @@ test('a draft knowledge binding from another input cannot populate theory',()=>{
  task.draft_report.knowledge_context={binding:{task_id:'other',research_version:task.version,knowledge_hash:'bound'}};
  task.draft_report.logics[0].knowledge_refs=[{id:'K1',version:2}];
  assert.deepEqual(JSON.parse(JSON.stringify(D.knowledgeEntries(task,task.draft_report.logics[0]))),[]);
+});
+test('research methods are shown only for the same input and version',()=>{
+ const task=fixture();task.input_hash='current';
+ task.research_methods={binding:{id:task.id,version:task.version,input_hash:task.input_hash},
+  methods:[{title:'同行估值比较',version:1,reason:'同口径样本'}]};
+ assert.match(V.workingpaper(task,ctx),/同行估值比较/);
+ assert.doesNotMatch(V.workingpaper({...task,input_hash:'different'},ctx),/同行估值比较/);
+ assert.doesNotMatch(V.workingpaper({...task,id:undefined,research_methods:{methods:task.research_methods.methods}},ctx),/同行估值比较/);
+ assert.match(V.workingpaper({},ctx),/底稿尚未形成/);
 });
 
 test('a rejected source remains inspectable without being shown as a report input',()=>{

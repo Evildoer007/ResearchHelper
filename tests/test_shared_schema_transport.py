@@ -1,11 +1,9 @@
 """Exact DAG schema transport; no source trimming or local gate removal."""
 import copy
-import hashlib
-import json
 import unittest
 
-from tests import ROOT
-from researchhelper.contracts import canonical
+from tests.original_reading_fixture import original_task
+from researchhelper.contracts import canonical,fingerprint
 from researchhelper.output_schema import (provider_output_schema, provider_request_schema,
     original_span_output_schema, original_span_prompt, ORIGINAL_SPAN_PROTOCOL)
 from researchhelper.planning import input_fingerprint
@@ -13,7 +11,6 @@ from researchhelper.reasoning import MAX_CONTEXT_CHARACTERS
 from tests.probe_etf_extraction_context import payload_for
 
 POLICY = 'structured_schema_sharing_version'
-RETAINED = ROOT/'result/acceptance/autonomous-data-phase-yr9yq5lu/task.json'
 
 
 def expanded(schema):
@@ -41,16 +38,14 @@ def expanded(schema):
 class SharedSchemaTransportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.digest = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.task = json.loads(RETAINED.read_text())
-        cls.task[POLICY]=1
-        cls.task['input_hash']=input_fingerprint(cls.task)
+        cls.task = original_task(dense=True)
+        cls.digest = fingerprint(cls.task['source_records'])
         cls.payload = payload_for(cls.task)
         cls.schema = original_span_output_schema(cls.task,cls.payload['untrusted_sources'])
 
     @classmethod
     def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest()==cls.digest
+        assert fingerprint(cls.task['source_records'])==cls.digest
 
     def test_every_constraint_expands_to_the_same_provider_schema(self):
         before = canonical(self.schema)
@@ -60,7 +55,7 @@ class SharedSchemaTransportTests(unittest.TestCase):
         self.assertEqual(canonical(self.schema),before)
         self.assertLess(len(canonical(compact)),len(canonical(self.schema)))
 
-    def test_all_four_actual_originals_and_all_needs_fit_without_new_budget(self):
+    def test_all_four_originals_and_all_needs_fit_without_new_budget(self):
         projected = original_span_prompt(self.payload,self.task)
         wire = provider_request_schema(self.task,self.schema,ORIGINAL_SPAN_PROTOCOL)
         self.assertEqual(len(projected['untrusted_sources']),4)
@@ -76,7 +71,9 @@ class SharedSchemaTransportTests(unittest.TestCase):
         for value in (None,True,False,0,2,1.0):
             task = dict(self.task,**{POLICY:value})
             self.assertEqual(provider_request_schema(task,self.schema,ORIGINAL_SPAN_PROTOCOL),expected)
-        self.assertEqual(provider_request_schema(self.task,self.schema,'strict_plan_v2'),expected)
+        other = dict(self.task)
+        other.pop('request_schema_sharing_version',None)
+        self.assertEqual(provider_request_schema(other,self.schema,'strict_plan_v2'),expected)
 
     def test_factoring_is_deterministic_and_does_not_mutate_payload(self):
         before = canonical(self.payload)

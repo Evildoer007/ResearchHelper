@@ -1,16 +1,15 @@
 """Qualified report counts are not fund shares; financial quantities stay bound."""
-import copy
-import hashlib
-import json
+import tempfile
 import unittest
 
 from tests import ROOT
-from researchhelper.contracts import ContractError
+from researchhelper.archive import ResearchArchive
+from researchhelper.contracts import ContractError, fingerprint
+from researchhelper.engine import ResearchAgent
 from researchhelper.numeric_integrity import _quantities, _statement_quantities, _segments, _legacy_bindings
 from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import analysis_numeric_review
 
-RETAINED = ROOT/'result/acceptance/one-sentence-research-fvj_gq15/task.json'
 
 
 class QualifiedDocumentCountTests(unittest.TestCase):
@@ -51,27 +50,30 @@ class QualifiedDocumentCountTests(unittest.TestCase):
         self.assertEqual(_statement_quantities(text,dict(nonfinancial_count_grammar_version=True)),_quantities(text))
 
 
-class RetainedQualifiedDocumentCountTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        with RETAINED.open('rb') as stream:
-            cls.digest=hashlib.file_digest(stream,'sha256').hexdigest()
-        cls.old=json.loads(RETAINED.read_text())
-
-    @classmethod
-    def tearDownClass(cls):
-        with RETAINED.open('rb') as stream:
-            if hashlib.file_digest(stream,'sha256').hexdigest()!=cls.digest:
-                raise AssertionError('Closed research changed')
-
-    def test_same_retained_proposal_changes_only_numeric_classification_on_memory_copy(self):
-        task=dict(self.old,nonfinancial_count_grammar_version=1,numeric_lookup_isolation_version=1)
-        task['input_hash']=input_fingerprint(task)
-        old_review=analysis_numeric_review(self.old,self.old['host_result'])
+class QualifiedDocumentReviewTests(unittest.TestCase):
+    def test_same_synthetic_proposal_changes_only_its_count_classification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent = ResearchAgent(ResearchArchive(directory), ROOT, offline=True, require_argument_support=True)
+            try:
+                old = agent.create('核对合成材料中的报告份数。', questions=[
+                    dict(id='q1', kind='fact', question='核对披露材料的份数。')])
+            finally:
+                agent.close_runtime()
+        old['synthetic'] = True
+        old.pop('nonfinancial_count_grammar_version')
+        old.pop('numeric_lookup_isolation_version')
+        old['input_hash'] = input_fingerprint(old)
+        text = '本次核对了两份最近可得正式报告。'
+        proposal = dict(answers={'q1':dict(numeric_segments={'answer':[dict(text=text)]})}, theses=[])
+        before = fingerprint([old, proposal])
+        old_review = analysis_numeric_review(old, proposal)
         self.assertFalse(old_review['accepted'])
-        self.assertEqual(old_review['question_failures'][0]['code'],'unbound_numeric_prose')
-        new_review=analysis_numeric_review(task,self.old['host_result'])
-        self.assertTrue(new_review['accepted'],new_review)
+        self.assertEqual(old_review['question_failures'][0]['code'], 'unbound_numeric_prose')
+
+        task = dict(old, nonfinancial_count_grammar_version=1, numeric_lookup_isolation_version=1)
+        task['input_hash'] = input_fingerprint(task)
+        new_review = analysis_numeric_review(task, proposal)
+        self.assertTrue(new_review['accepted'], new_review)
         self.assertFalse(new_review['approval'])
-        self.assertEqual(self.old['status'],'部分完成')
-        self.assertNotEqual(input_fingerprint(self.old),input_fingerprint(task))
+        self.assertNotEqual(old['input_hash'],task['input_hash'])
+        self.assertEqual(fingerprint([old, proposal]), before)

@@ -17,6 +17,25 @@ from researchhelper.reasoning import MAX_CONTEXT_CHARACTERS, original_context_se
 POLICY = 'original_interval_context_version'
 
 
+def prepare_interval_fixture(*, split_management_label=False, policies=()):
+    task = fee_task(has_trading_code=False, split_management_label=split_management_label)
+    task['questions'][0]['method_needs'] = ['fee_difference_v2']
+    # Begin with the earlier location and interval grammar, then opt into the
+    # exact selector policies the calling test exercises.
+    for flag in ('original_duration_anchor_version', 'original_fee_context_mapping_version',
+                 'original_local_span_version', 'original_whole_part_selection_version',
+                 'method_excerpt_selection_version', 'method_literal_address_version',
+                 'original_observation_reference_version', 'original_scope_wire_version',
+                 'original_explicit_unit_reference_version', 'independent_original_selections_version'):
+        task.pop(flag, None)
+    task.update(original_prompt_projection_version=1, **{POLICY: 1})
+    task.update({flag: 1 for flag in policies})
+    task['input_hash'] = input_fingerprint(task)
+    bundle = read_fee_task(task)
+    task.setdefault('reasoning_state', {})['reading'] = {'bundle': bundle}
+    return task
+
+
 class LiteralIntervalEncodingTests(unittest.TestCase):
     def test_equal_complete_dates_have_one_representation_and_keep_originals(self):
         texts = ['2026年1月1日起至2026年6 月30日','2026年01月01日至2026年06月30日',
@@ -48,21 +67,8 @@ class LiteralIntervalEncodingTests(unittest.TestCase):
 class OriginalIntervalContextTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.task = fee_task(has_trading_code=False)
-        cls.task['questions'][0]['method_needs'] = ['fee_difference_v2']
-        # Pin the earlier location and interval formats. The current fee
-        # candidate protocol is exercised separately on the same disclosures.
-        for flag in ('original_duration_anchor_version','original_fee_context_mapping_version',
-                     'original_local_span_version','original_whole_part_selection_version',
-                     'method_excerpt_selection_version','method_literal_address_version',
-                     'original_observation_reference_version','original_scope_wire_version',
-                     'original_explicit_unit_reference_version','independent_original_selections_version'):
-            cls.task.pop(flag,None)
-        cls.task.update(original_prompt_projection_version=1, **{POLICY:1})
-        cls.task['input_hash'] = input_fingerprint(cls.task)
-        bundle = read_fee_task(cls.task)
-        cls.task.setdefault('reasoning_state',{})['reading'] = {'bundle':bundle}
-        cls.views = bundle['views']
+        cls.task = prepare_interval_fixture()
+        cls.views = cls.task['reasoning_state']['reading']['bundle']['views']
         cls.digest = fingerprint(cls.task['source_records'])
         cls.choices = _original_span_choices(cls.task,cls.views)
         cls.schema = original_span_output_schema(cls.task,cls.views)

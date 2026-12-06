@@ -16,6 +16,7 @@ from researchhelper.reports import compose
 
 
 POLICY = 'planning_main_binding_version'
+LEGACY_SCHEMA_HASH = 'b179091bbacd54e61f02c6951827eccc95484c267a35f84e8283909288c76a92'
 
 
 class BoundInitialPlanTests(unittest.TestCase):
@@ -71,14 +72,24 @@ class BoundInitialPlanTests(unittest.TestCase):
             self.assertEqual(len(result['questions']), 2)
             self.assertFalse(result['questions'][1]['required'])
 
-    def test_explicit_and_retained_questions_do_not_upgrade(self):
+    def test_explicit_and_legacy_questions_do_not_upgrade(self):
         task = self.agent.create('解释ETF净值', questions=[dict(id='q1', question='解释ETF净值', kind='fact',
             answer_scope='general_definition', knowledge_needs=['rh_k_etf_premium_measures'])])
         self.assertEqual(planning_output_schema(task)['properties']['version']['enum'], [2])
-        path = ROOT / 'result/acceptance/one-sentence-research-5ncnyvw1/task.json'
-        before = path.read_bytes(); old = json.loads(before)
-        self.assertEqual(fingerprint(planning_output_schema(old)), old['ledger']['dispatches'][0]['output_schema_hash'])
-        self.assertEqual(path.read_bytes(), before)
+        # A fixed synthetic v2 input exercises the wire without a retired task archive.
+        old = dict(id='rh_synthetic_legacy_plan', version=1, batch=1,
+                   question='分析159915.SZ收盘价与官方单位净值偏离',
+                   cutoff='2026-10-22T15:00:00+08:00', intent='综合研究', entry='ETF', objects=['159915.SZ'],
+                   planning_request_encoding=2, method_catalogue_version=2,
+                   typed_evidence_needs_version=1, typed_observation_contract_version=2, synthetic=True)
+        old['questions'] = [dict(id='q1', question=old['question'], required=True)]
+        old['input_hash'] = input_fingerprint(old)
+        before = copy.deepcopy(old)
+        schema = planning_output_schema(old)
+        self.assertEqual(schema['properties']['version']['enum'], [2])
+        self.assertEqual(fingerprint(schema), LEGACY_SCHEMA_HASH)
+        self.assertNotIn('main_question', schema['properties'])
+        self.assertEqual(old, before)
 
     def test_new_policy_is_input_bound_and_frozen(self):
         self.assertEqual(self.task[POLICY], 1)

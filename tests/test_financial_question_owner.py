@@ -1,5 +1,6 @@
 """One explicit question map replaces contradictory financial owner lists."""
 import copy
+import gzip
 import hashlib
 import json
 import tempfile
@@ -10,32 +11,43 @@ from tests import ROOT
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import ContractError
 from researchhelper.engine import ResearchAgent
-from researchhelper.financial_sources import original_date_anchors
 from researchhelper.output_schema import (financial_reference_output_schema, financial_reference_prompt,
-    decode_financial_references, original_batch_output_schema, decode_original_batch)
+    financial_observation_choices, decode_financial_references, original_batch_output_schema, decode_original_batch)
 from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import evidence_contract
 from researchhelper.reports import compose
 
 POLICY = 'financial_question_owner_version'
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-dyjfhyqh/task.json'
+RETAINED = ROOT / 'tests/fixtures/financial-original.json.gz'
+RETAINED_SHA256 = '64e6a11743e89d97445d48792b0f883f8fadf6abcf87d70ffc7b8401261ad9dc'
 
 
 class FinancialQuestionOwnerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.digest = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.old = json.loads(RETAINED.read_text())
+        original = RETAINED.read_bytes()
+        assert hashlib.sha256(original).hexdigest() == RETAINED_SHA256
+        fixture = json.loads(gzip.decompress(original))
+        cls.old = fixture['task']
+        cls.old.pop(POLICY, None)
+        # Synthetic additional questions exercise ownership over the exact retained filing.
+        cls.old['questions'] += [
+            dict(id='q2', kind='fact', required=True, group='main', dependencies=[],
+                 question='本期报表采用哪项会计准则？', evidence_needs=['财务报表的编制基础及会计准则。']),
+            dict(id='q3', kind='fact', required=True, group='main', dependencies=[],
+                 question='合并利润表对应哪个报告期？', evidence_needs=['合并利润表表头所载报告期。']),
+        ]
+        cls.old['input_hash'] = input_fingerprint(cls.old)
         cls.task = copy.deepcopy(cls.old)
         cls.task[POLICY] = 1
         cls.task['input_hash'] = input_fingerprint(cls.task)
-        cls.views = cls.task['reasoning_state']['reading']['bundle']['views']
+        cls.views = fixture['reading']['views']
         cls.contract = evidence_contract(cls.task, cls.views)
         cls.schema = financial_reference_output_schema(cls.task, cls.views)
 
     @classmethod
     def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest() == cls.digest
+        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest() == RETAINED_SHA256
 
     def selection(self, task=None):
         task = task or self.task
@@ -43,11 +55,11 @@ class FinancialQuestionOwnerTests(unittest.TestCase):
         source = contract['sources'][0]
         schema = financial_reference_output_schema(task, self.views)
         prompt = financial_reference_prompt(dict(untrusted_sources=self.views, evidence_contract=contract), task)
-        dates = original_date_anchors(self.views[0])
         links = {qid:None for qid in contract['question_ids']}
         links['q1'] = [contract['question_requirements']['q1'][0]['id']]
         item = dict(id='fixture_owned_cell', object=source['object_binding']['value'], nature=contract['natures'][0],
-            observation_anchor=next(index for index, date in enumerate(dates) if date['date']=='2026-06-30'),
+            observation_reference=next(choice['reference'] for choice in financial_observation_choices(self.views)
+                                       if choice['date'] == '2026-06-30'),
             review=dict(scope='current_original_descriptive_only', need_links=links),
             financial_context_reference=source['financial_context_cells'][0]['candidate_id'],
             shared_context_references={field:source['financial_shared_context_choices'][field][0]['candidate_id']
@@ -64,9 +76,11 @@ class FinancialQuestionOwnerTests(unittest.TestCase):
         fields = self.schema['properties']['financial_cells']['items']['properties']
         self.assertNotIn('question_ids', fields)
         _, wire = self.selection()
-        wire['financial_cells'][0]['review']['need_links']['q2'] = []
+        review = wire['financial_cells'][0]['review']
+        links = review['need_links']
+        review['need_links'] = {'q2': [], 'q1': links['q1'], 'q3': None}
         item = self.decode(wire)['evidence_specs'][0]
-        self.assertEqual(item['question_ids'], ['q2','q1'])
+        self.assertEqual(item['question_ids'], ['q2', 'q1'])
         self.assertEqual(set(item['review']['evidence_need_texts']), {'q1'})
         self.assertNotIn('source_check', item)
         self.assertNotIn('applicability_check', item)

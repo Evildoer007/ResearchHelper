@@ -12,9 +12,9 @@ from urllib.parse import urlsplit
 from .contracts import METHOD_REGISTRY, DOCUMENT_CONTENT_INTENT, document_content_answer, fingerprint
 from .layout import resource_directory
 from .visual_selection import _shown, argument_charts, ledger_html, plot_values_fit_browser, report_chart_supported, select_figures
-from .publication_content import (distinct_report_risks, observation_raw_unit, observation_title,
-                                  observation_value, reader_period_label, risk_clause_keys, source_label,
-                                  split_report_risks)
+from .publication_content import (calculation_number, distinct_report_risks, observation_raw_unit, observation_title,
+                                  observation_value, percentage_reading_digits, reader_period_label, risk_clause_keys,
+                                  source_label, split_report_risks)
 
 
 MONEY_UNIT_FACTORS = {'元': 1, '千元': 1_000, '万元': 10_000,
@@ -29,15 +29,6 @@ def logic_ordinal(number):
         tens, units = divmod(number, 10)
         return (digits[tens] if tens > 1 else '') + '十' + (digits[units] if units else '')
     return str(number)
-
-
-def percentage_reading_digits(method, value):
-    """One display precision for the same approved result in prose and charts."""
-    digits = 4 if method in ('etf_nav_premium_v1', 'etf_daily_nav_premium_v1') else 2
-    value = Decimal(str(value))
-    while value and abs(value) < Decimal(1).scaleb(-digits) and digits < 8:
-        digits += 1
-    return digits
 
 
 def display_money_scale(figure):
@@ -90,6 +81,17 @@ def display_prose_numbers(text):
                   grouped,text)
 
 
+def readable_amount(value, unit):
+    yuan = value * MONEY_UNIT_FACTORS[unit]
+    target = '亿元' if abs(yuan) >= 100000000 else '万元' if abs(yuan) >= 10000 else '元'
+    shown = yuan / MONEY_UNIT_FACTORS[target]
+    try:
+        rounded = shown.quantize(Decimal('.01'), rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return None
+    return format(rounded, ',.2f') + target if rounded or not shown else None
+
+
 def statement_presentation(record, field, content):
     """Render only verified quantity spans at reading precision.
 
@@ -131,19 +133,11 @@ def statement_presentation(record, field, content):
                 metric = (source.get('calculation_context') or {}).get('metric')
                 if (kind == 'evidence' and path == 'value' and unit == source.get('unit') and unit in factors
                         and metric in ('revenue', 'net_profit', 'operating_cash_flow', 'gross_profit')):
-                    yuan = value * factors[unit]
-                    target, factor = (('亿元', Decimal(100000000)) if abs(yuan) >= 100000000
-                        else ('万元', Decimal(10000)) if abs(yuan) >= 10000 else ('元', Decimal(1)))
-                    shown = yuan / factor
-                    rounded = shown.quantize(Decimal('.01'), rounding=ROUND_HALF_UP)
-                    if rounded or not shown:
-                        label = format(rounded, ',.2f') + target
-                elif kind == 'calculation' and unit == source.get('output', {}).get('unit') == '%' and path == 'value':
-                    # Never round a real small movement to a displayed zero.
-                    digits = percentage_reading_digits(source.get('method'), value)
-                    rounded = value.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
-                    if rounded or not value:
-                        label = format(rounded, f'.{digits}f') + '%'
+                    label = readable_amount(value, unit)
+                elif kind == 'calculation' and path == 'value' and unit and unit == source.get('output', {}).get('unit'):
+                    shown = calculation_number(value, unit=unit, method=source.get('method'))
+                    if shown is not None:
+                        label = shown + unit
                 if label is None:
                     continue
         except (InvalidOperation, ValueError, TypeError, KeyError):
@@ -236,6 +230,15 @@ def reading_diagnostics(content):
     states.extend(reading for reading in content.get('source_readings', []) if isinstance(reading, dict))
     return {note for note in content.get('reading_diagnostics', []) if isinstance(note, str)} | {
         note for state in states for note in state.get('limitations', []) if isinstance(note, str)}
+
+
+def _optional_question_diagnostics(content):
+    """Match saved coverage diagnostics to the optional questions that produced them."""
+    unanswered = ['可选问题未回答：' + item['question'] for item in content['questions']
+                  if item.get('required') is False and item['status'] == '未回答']
+    notes = (note for note in content.get('optional_findings', []) if isinstance(note, str))
+    return [note for note in dict.fromkeys(notes)
+            if any(note == message or note.startswith(message + '；未覆盖：') for message in unanswered)]
 
 
 def inspection_link(target, label, purpose=None, *, observation_ref=None, described_by=None):
@@ -568,7 +571,7 @@ def question_observation_figures(content, question):
         if content.get('market_calendar_coverage_version') != 1:
             figure['note'] = '只连接已核验观测，不补齐缺失日期，不代表完整交易日历或持有总回报。'
         figures.append(calendar_observation_figure(content, figure, full_query_window=True)
-                       if len(rows) >= 3 else dict(figure, note='两期未复权收盘价。'))
+                       if len(rows) >= 3 else dict(figure, presentation='table', note='两期未复权收盘价。'))
     return figures
 
 
@@ -1246,14 +1249,12 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
                     return str(value)
                 if scenario:
                     return _shown(value)
-                return format(value, '.4f').rstrip('0').rstrip('.')
+                return calculation_number(value, unit=row['unit'], method=method) or ''
             rows = ''.join(("<tr data-observation-id='" + escape(row['ref']) + "'>" if row['ref'] else '<tr>')
                            + f"<td>{escape(row['label'])}</td><td class='num' data-raw-value='{escape(row['value'])}'>{escape(row_number(row))}{escape(row['unit'])}</td><td>"
                            + (evidence_link(row['ref']) if row['ref'] else calculation_link(row.get('calculation_ref', ref)))
                            + '</td></tr>' for row in figure['rows'])
-            precision = ('.'+str(percentage_reading_digits(method, figure['result_value']))+'f'
-                         if figure['result_unit'] == '%' else '.4f')
-            result_number = format(figure['result_value'], precision).rstrip('0').rstrip('.')
+            result_number = calculation_number(figure['result_value'], unit=figure['result_unit'], method=method) or ''
             result = f"{figure['result_label']}：{result_number}{figure['result_unit']}"
             if scenario:
                 result = '；'.join(row['label'] + row_number(row) + row['unit'] for row in figure['rows'])
@@ -1268,9 +1269,18 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
                 visual = f"<div id='{figure['target']}' class='chart chart-grouped' role='img' aria-label='{escape(accessible)}' aria-details='figure-detail-{escape(ref)}'></div>"
                 if report_profile=='detailed':visual=ledger_html(figure,visual,'figure-detail-'+ref)
             elif inline:
+                amounts = method in ('gross_margin_v1', 'net_profit_margin_v1', 'operating_cash_profit_ratio_v1')
+                def inline_value(row):
+                    if amounts and row['unit'] in MONEY_UNIT_FACTORS:
+                        label = readable_amount(Decimal(str(row['value'])), row['unit'])
+                        if label:
+                            return label
+                    return row_number(row) + row['unit']
+                if amounts:
+                    context = identity_context + ('；' + '，'.join(displayed_basis) if displayed_basis else '')
                 visual = "<p class='measured-reading'>" + '，'.join(
                     "<span data-observation-id='" + escape(row['ref']) + "' data-raw-value='" + escape(row['value']) + "'>"
-                    + escape(row['label']) + '为' + inspection_link('figure-detail-'+ref, row_number(row)+row['unit'],
+                    + escape(row['label']) + '为' + inspection_link('figure-detail-'+ref, inline_value(row),
                         '查看' + row['label'] + '的原始数据') + '</span>' if row['ref']
                     else escape(row['label']+row_number(row)+row['unit']) for row in figure['rows']) + '。</p>'
             else:
@@ -1302,7 +1312,7 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
                                       + ' '.join(evidence_link(r) for r in figure['refs']) + ' '
                                       + ' '.join(calculation_link(r) for r in calculation_refs) + '</div></section>')
             result_band = ('' if scenario else f"<p class='figure-result'><span>{escape(figure['result_label'])}</span>"
-                           f"<strong>{escape(result_number)}{escape(figure['result_unit'])}</strong></p>")
+                           f"<strong data-calculation-value='{escape(figure['result_value'])}'>{escape(result_number)}{escape(figure['result_unit'])}</strong></p>")
             presentation = 'chart' if chart else 'inline' if inline else 'table'
             markup.append(f"<figure class='research-figure' data-calculation-ref='{escape(ref)}' data-presentation='{presentation}'><figcaption>"
                           + inspection_link(detail_id, caption, '查看' + caption + '的数据与口径') + '</figcaption>' +
@@ -1353,7 +1363,7 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
             identity = fingerprint(figure)
             if identity in drawn_observations:
                 continue
-            chart = admit_chart(figure, admitted)
+            chart = figure['presentation'] == 'chart' and admit_chart(figure, admitted)
             inline = not chart and report_profile == 'standard' and len(figure['rows']) <= 2
             if not chart and not include_tables:
                 continue
@@ -1700,8 +1710,11 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
         sections.append(('figures', f'{len(sections)+1}.数据与测算',
                          "<div class='measurement-figures'>" + ''.join(unattached_figures) + '</div>'))
     technical_reading = reading_diagnostics(content)
-    client_limits = distinct_report_risks([item for item in content['limitations'] + content.get('optional_findings', [])
-                                           if item not in technical_reading], moved_risks)
+    optional_diagnostics = _optional_question_diagnostics(content)
+    optional_risks = [item for item in content.get('optional_findings', [])
+                      if item not in optional_diagnostics and item not in technical_reading]
+    client_limits = distinct_report_risks([item for item in content['limitations'] if item not in technical_reading]
+                                          + optional_risks, moved_risks)
     limits = "".join("<li>" + escape(item) + "</li>" for item in client_limits if item not in thesis_limits)
     incomplete = [q for q in content['questions'] if q.get('required', True) and q['status'] != '已回答']
     risk_notice = ''
@@ -1719,8 +1732,7 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
         notice = '研究状态：尚未完成。'
         notice += ('仅可采用已核验内容，不能替代完整投资判断。' if any(q['kind'] == 'investment' for q in incomplete)
                    else '部分必要回答未完成，请结合核验底稿阅读。')
-        findings = distinct_report_risks([item for item in content.get('optional_findings', [])
-                                           if item not in technical_reading], moved_risks)
+        findings = distinct_report_risks(optional_risks, moved_risks)
         limits = ''.join('<li>' + escape(item) + '</li>' for item in findings if item not in thesis_limits)
         risk_notice = '<p>' + escape(notice) + '</p><p>' + inspection_link(diagnosis, '查看核验底稿') + '</p>'
     tracks = "".join(f"<li>{escape(t['indicator'])}；来源{escape(t['source'])}；窗口{escape(t['window'])}；{escape(t['condition'])}"
@@ -1737,6 +1749,9 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
         reading_scope += '<h3>原件阅读记录</h3><ul>' + ''.join('<li>' + escape(note) + '</li>'
             for note in dict.fromkeys(content['limitations'] + content.get('optional_findings', []))
             if note in technical_reading) + '</ul>'
+    if report_profile == 'detailed' and optional_diagnostics:
+        reading_scope += '<h3>补充核验记录</h3><ul>' + ''.join('<li>' + escape(note) + '</li>'
+            for note in optional_diagnostics) + '</ul>'
     if content.get("changes"):
         changes = content["changes"]
         previous = content["update_from"]["version"]

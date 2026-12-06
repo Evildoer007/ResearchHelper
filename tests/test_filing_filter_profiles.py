@@ -1,14 +1,14 @@
 """Fund report discovery does not inherit an unregistered issuer filter."""
 import copy
-import json
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests import ROOT
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import ContractError
 from researchhelper.engine import ResearchAgent
-from researchhelper.evidence import IFIND_REPORT_FIELDS, data_request_contract, validate_ifind_report_request
+from researchhelper.evidence import EvidenceCollector, IFIND_REPORT_FIELDS, data_request_contract, validate_ifind_report_request
 from researchhelper.output_schema import _matches, _planned_request_schemas
 from researchhelper.planning import input_fingerprint
 
@@ -76,15 +76,25 @@ class FilingFilterProfileTests(unittest.TestCase):
         self.assertEqual(legacy['ledger']['used']['model_calls'],0)
 
     def test_old_policy_keeps_both_filters_and_closed_failure_is_not_reclassified(self):
-        legacy=copy.deepcopy(self.task);legacy.pop('filing_filter_profile_version')
-        params=dict(self.params,functionpara={'reportType':'901'})
-        self.assertTrue(self.shape(params,legacy))
-        validate_ifind_report_request(legacy,params)
-        path=ROOT/'result/acceptance/autonomous-data-phase-0_5yufc8/task.json'
-        original=path.read_bytes();closed=json.loads(original)
-        self.assertNotIn('filing_filter_profile_version',closed)
-        self.assertEqual(closed['evidence'],[])
-        self.assertEqual(path.read_bytes(),original)
+        legacy = copy.deepcopy(self.task)
+        legacy.pop('filing_filter_profile_version')
+        legacy['input_hash'] = input_fingerprint(legacy)
+        params = dict(self.params, functionpara={'reportType': '901'})
+        collector = EvidenceCollector(offline=False)
+        with (patch('socket.socket.connect', side_effect=AssertionError('Offline catalogue test')),
+              patch.object(collector, '_http_json', return_value=dict(errorcode=-4001)) as transport):
+            with self.assertRaisesRegex(ContractError, '未返回数据'):
+                collector.external(legacy, 'ifind', 'report_query', params, {'access_token': 'OFFLINE_TEST'})
+            transport.assert_called_once()
+        legacy.update(status='失败', synthetic=True)
+        original = copy.deepcopy(legacy)
+        for filtering in ({}, {'reportType': '901'}):
+            request = dict(params, functionpara=filtering)
+            self.assertTrue(self.shape(request, legacy))
+            validate_ifind_report_request(legacy, request)
+        self.assertEqual(legacy['ledger']['dispatches'][-1]['supplier_rejection_category'], 'no_data')
+        self.assertEqual(legacy['evidence'], [])
+        self.assertEqual(legacy, original)
 
     def test_policy_bound_and_not_applied_to_synthetic_or_document_tasks(self):
         self.assertEqual(self.task['filing_filter_profile_version'],1)

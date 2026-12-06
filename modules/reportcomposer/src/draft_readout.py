@@ -15,10 +15,11 @@ from .economic_sources import (
     DRAFT_PERIOD_POLICY, DRAFT_PERIOD_VERSION, _FREQUENCY_MONTHS, _economic_query_links, _period_label, _period_number,
     economic_comparison_windows, projects_stated_periods,
 )
+from .mainland_quotes import window_close_unit
 from .market_series import SERIES_LABELS
 from .official_sources import (direct_fomc_rate_request, fomc_rate_dates, fomc_rate_request, fomc_rate_statement,
                                fomc_statement_release_clock, research_fomc_rate_request)
-from .publication_content import observation_presentation, requested_financial_statement
+from .publication_content import event_price_reading, observation_presentation, requested_financial_statement, rmb_amount_readings
 from .subject_scope import object_mentions, scope_question, subject_key
 from .tinyshare_sources import analysis_field
 
@@ -35,6 +36,13 @@ PROFITABILITY = {'raw_margin_v1': '收入成本差占比', 'raw_percent_v1': '�
 
 def _direction(value):
     return '上升' if value > 0 else '下降' if value < 0 else '持平'
+
+
+def _rmb_movement(value):
+    if not value:
+        return '持平'
+    amount, = rmb_amount_readings(abs(value))
+    return ('增加' if value > 0 else '减少') + amount
 
 
 def _section(title, rows, calculations, paragraphs=(), risk=''):
@@ -264,11 +272,17 @@ def _financial_sections(task, rows, calculations, show_code):
     return result
 
 
+def _market_comparison_basis(row):
+    if unit := window_close_unit(row):
+        return 'mainland_unadjusted_close', unit
+    return row['series_basis'], row['unit']
+
+
 def _market_paragraphs(rows, changes, ranges, show_code):
     paragraphs = []
     scopes = defaultdict(set)
     for row in rows.values():
-        scopes[row['code'], row['field']].add((row['series_basis'], row['unit']))
+        scopes[row['code'], row['field']].add(_market_comparison_basis(row))
     for calc in changes:
         first, last = (rows[ref] for ref in calc['data_refs'])
         if len(scopes[first['code'], first['field']]) != 1:
@@ -279,8 +293,7 @@ def _market_paragraphs(rows, changes, ranges, show_code):
         supporting = [calc]
         same_window = [sample for sample in ranges if all(
             sample.get(key) == calc.get(key) for key in ('code', 'period', 'window_start', 'window_end'))
-            and all((row['field'], row['series_basis'], row['unit']) ==
-                    (first['field'], first['series_basis'], first['unit'])
+            and all(row['field'] == first['field'] and _market_comparison_basis(row) == _market_comparison_basis(first)
                     for row in (rows[ref] for ref in sample['data_refs']))]
         if len(same_window) == 1:
             sample = same_window[0]
@@ -734,6 +747,7 @@ def _fomc_percent(rate):
 def fomc_readout(task, excerpts):
     """Summarize published statements, with no claims about first release or causality."""
     from .draft_sources import disclosure_excerpt_hash
+    from .official_sources import fomc_runoff_requested, fomc_runoff_statement
     from .source_catalogue import official_record_label
 
     request = research_fomc_rate_request(task) or fomc_rate_request(task)
@@ -748,6 +762,8 @@ def fomc_readout(task, excerpts):
     records = {row['id']: row for row in sources if row.get('source') == 'official'
                and row.get('operation') == 'release_original'}
     readings, clocks, conflicts = {}, {}, set()
+    runoff_readings = {}
+    requested_runoff = fomc_runoff_requested(task)
     for location in excerpts:
         record = records.get(location['source_ref'])
         if (record is None or record.get('task_id') != task['id'] or record.get('research_version') != task['version']
@@ -756,15 +772,22 @@ def fomc_readout(task, excerpts):
             continue
         snapshot = record['snapshot']
         statement = fomc_rate_statement(record, snapshot['parts'])
-        if not statement or statement['date'] not in dates or any(statement[key] != location[key]
-                for key in ('part_index', 'start', 'end')):
+        positions = ('part_index', 'start', 'end')
+        is_rate = statement and all(statement[key] == location[key] for key in positions)
+        if not is_rate and requested_runoff:
+            statement = fomc_runoff_statement(record, snapshot['parts'])
+        if not statement or statement['date'] not in dates or any(statement[key] != location[key] for key in positions):
             continue
-        index, left, right = (statement[key] for key in ('part_index', 'start', 'end'))
+        index, left, right = (statement[key] for key in positions)
         part = snapshot['parts'][index]
         if disclosure_excerpt_hash(record['id'], snapshot['name'], index, part.get('locator'), left, right,
                                     part['text'][left:right]) != location.get('excerpt_hash'):
             continue
         day = statement['date']
+        if not is_rate:
+            if day == dates[-1]:
+                runoff_readings.setdefault(statement['effective'], location)
+            continue
         previous = readings.setdefault(day, (statement['rates'], location))
         if previous[0] != statement['rates']:
             conflicts.add(day)
@@ -811,19 +834,51 @@ def fomc_readout(task, excerpts):
         else:
             notes.append('两次声明的区间变化暂缺。')
     chosen_clocks = clocks.get(dates[-1], {}) if dates and dates[-1] in readings else {}
+    from .event_market import event_arguments_enabled, requested_markets
     from .treasury_rates import requested_series as requested_treasury_series
 
     decision_sources = list(dict.fromkeys(link['document']['source_ref'] for link in links))
-    if requested_treasury_series(task) and direction == 'hold' and len(links) == 2:
+    if (direction == 'hold' and len(links) == 2
+            and (requested_treasury_series(task) or event_arguments_enabled(task) and requested_markets(task))):
         latest = dict(links[-1])
         opening = f'{dates[-1]}议息会议将联邦基金目标区间维持在'
         text = opening + latest['original'] + '。'
         latest.update(start=len(opening), end=len(text)-1)
         links = [latest]
-    return dict(title='FOMC目标利率区间核对', text=text or (notes[0] if notes else ''), links=links, notes=notes,
-                policy_direction=direction, latest_observation=max(readings, default=None),
-                release_clock=next(iter(chosen_clocks.values())) if len(chosen_clocks) == 1 else None,
-                decision_sources=decision_sources)
+    result = dict(title='FOMC目标利率区间核对', text=text or (notes[0] if notes else ''), links=links, notes=notes,
+                  policy_direction=direction, latest_observation=max(readings, default=None),
+                  release_clock=next(iter(chosen_clocks.values())) if len(chosen_clocks) == 1 else None,
+                  decision_sources=decision_sources)
+    if len(runoff_readings) == 1:
+        (effective, location), = runoff_readings.items()
+        prefix = '本次声明同时宣布于' if text else '美联储声明宣布于'
+        clause = effective + '结束证券持仓缩减'
+        start = len(result['text']) + len(prefix)
+        links.append(dict(kind='statement_readout', data_refs=[], calculation_refs=[], document=location,
+                          start=start, end=start + len(clause), original=clause))
+        result['text'] += prefix + clause + '。'
+        result['runoff'] = dict(effective=effective, source_ref=location['source_ref'])
+    return result
+
+
+def verified_fomc_answer(task, draft):
+    """Complete a stated decision readout without approving an event inference."""
+    if (direct_fomc_rate_request(task) is None or draft.get('origin') != 'data_outline'
+            or draft.get('facts') or draft.get('calculations') or draft.get('readout_gaps')):
+        return None
+    from .draft_sources import retained_public_excerpts
+
+    excerpts = retained_public_excerpts(task, verify_text=True)
+    event = fomc_readout(task, excerpts)
+    if not event or event['notes'] or not event['links'] or draft['conclusion'] != event['text']:
+        return None
+    expected = dict(text_hash=fingerprint(event['text']), links=event['links'])
+    if draft.get('quantity_links', {}).get('conclusion') != expected:
+        return None
+    question, = [row for row in task['questions'] if row.get('required', True)]
+    return dict(version=1, task_id=task['id'], research_version=task['version'], question_id=question['id'],
+                input_hash=task['input_hash'], evidence_hash=fingerprint(expected),
+                source_refs=event['decision_sources'])
 
 
 def _policy_market_observations(task, release, rows, calculations):
@@ -863,21 +918,79 @@ def _policy_market_observations(task, release, rows, calculations):
     return _section('发布前后收盘读数', (), [item[2] for item in chosen], paragraphs)
 
 
+def event_relative_reading(spread):
+    difference = Decimal(spread['exact'])
+    if spread.get('requested_benchmark'):
+        if difference == 0:
+            return '涨跌幅持平'
+        if abs(difference) < Decimal('0.005'):
+            return f'{"略高" if difference > 0 else "略低"}，差距不足0.01个百分点'
+    return f'{"高" if difference > 0 else "低"}{abs(difference):.2f}个百分点' if difference else ''
+
+
 def _event_relative_close(spread):
     from .event_market import INDEX_NAMES
 
-    difference = Decimal(spread['exact'])
-    sector = INDEX_NAMES[spread['code']]
-    benchmark = INDEX_NAMES[spread['benchmark_code']]
-    if not difference:
-        return f'{sector}与{benchmark}涨跌幅持平。'
-    direction = '高' if difference > 0 else '低'
-    return f'{sector}较{benchmark}{direction}{abs(difference):.2f}个百分点。'
+    sector = INDEX_NAMES.get(spread['code'], spread['code'])
+    benchmark = INDEX_NAMES.get(spread['benchmark_code'], spread['benchmark_code'])
+    reading = event_relative_reading(spread)
+    return (f'{sector}与{benchmark}涨跌幅持平。' if not Decimal(spread['exact']) else
+            f'{sector}较{benchmark}{reading}。')
 
 
-def _aligned_policy_market_observations(rows, calculations, *, expanded=False):
+def _append_event_price_reading(text, item, links, offset=0):
+    reading = event_price_reading(item)
+    if reading != '持平':
+        start = offset + len(text)
+        links.append(dict(kind='event_price_return', start=start, end=start+len(reading), original=reading,
+                          data_refs=item['data_refs'], calculation_refs=[item['id']], calculation_hash=fingerprint(item)))
+    return text + reading
+
+
+def _bind_event_price_readings(section, links):
+    if links:
+        section['quantity_links'] = {'analysis': dict(text_hash=fingerprint(section['analysis']), links=links)}
+
+
+def event_close_level_label(row):
+    amount = Decimal(str(row['raw_value']))
+    whole, separator, fraction = format(amount, ',f').partition('.')
+    return whole + separator + fraction.rstrip('0').ljust(2, '0') if separator else whole
+
+
+def _summarize_event_close_levels(section, requested, rows, calculations):
+    """Place explicitly requested closing prices in the answer, with original cells."""
+    sources = {row['id']: row for row in rows}
+    text, links, shown = '', [], set()
+    for window in calculations:
+        code = window['code']
+        refs = window['data_refs']
+        if (not (scope := requested.get(code)) or window.get('comparison_kind') != 'event_close_return'
+                or window['id'] not in section['calculation_refs'] or len(refs) != 2 or not set(refs) <= sources.keys()):
+            continue
+        before, after = (sources[ref] for ref in refs)
+        text += after['object_label'] + '于'
+        for leg, row in (('before', before), ('after', after)):
+            if leg not in scope:
+                continue
+            label = event_close_level_label(row)
+            text += f'{row["period"]}收盘'
+            links.append(dict(kind='event_close_level', start=len(text), end=len(text)+len(label), original=label,
+                              data_refs=[row['id']], calculation_refs=[], row_hash=fingerprint(row), window_ref=window['id']))
+            text += label + row['unit'] + '，'
+        if 'change' in scope:
+            text = _append_event_price_reading(text+'较前一交易日', window, links) + '，'
+        text = text[:-1] + '。'
+        shown.add(code)
+    if shown:
+        if not set(requested) <= shown:
+            text += section.get('event_session_summary', '')
+        section.update(event_session_summary=text, event_summary_links=links)
+
+
+def _aligned_policy_market_observations(rows, calculations, *, reading_version=0):
     """Interpret indexed closing changes with a common benchmark and local dates."""
-    from .event_market import INDEXES
+    from .event_market import EVENT_ARGUMENT_VERSION, INDEXES
 
     facts = {row['id']: row for row in rows}
     available = {item['code']: item for item in calculations if item.get('comparison_kind') == 'event_close_return'
@@ -898,11 +1011,27 @@ def _aligned_policy_market_observations(rows, calculations, *, expanded=False):
 
     a, b = _sequence_day(start), _sequence_day(end)
     period = f'{a.month}月{a.day}日收盘至{b.month}月{b.day}日收盘'
-    result = f'{period}，'+'，'.join(map(description, selected))+'。'
-    if expanded:
+    links = []
+    if reading_version >= EVENT_ARGUMENT_VERSION:
+        result = period
+        for item in selected:
+            result = _append_event_price_reading(result+'，'+INDEXES[item['code']][2], item, links)
+        result += '。'
+    else:
+        result = f'{period}，'+'，'.join(map(description, selected))+'。'
+    if reading_version:
         spreads = [item for item in calculations if item.get('comparison_kind') == 'event_market_spread'
+                   and not item.get('requested_benchmark')
                    and item['code'] == target_code and item.get('benchmark_code') in {row['code'] for row in selected}
                    and item['period'] == target['period'] and set(item['data_refs']) <= facts.keys()]
+        if reading_version >= 3 and spreads:
+            relative_return = Decimal(spreads[0]['exact'])
+            if relative_return < 0:
+                result += '若同期实际利率上行，科技股的相对弱势与成长股承受更高折现压力的方向一致。'
+            elif relative_return > 0:
+                result += '若同期实际利率回落，可检验折现压力缓解是否为科技股提供了相对支撑。'
+            else:
+                result += '科技指数与大盘涨跌幅持平。折现率对科技股的影响还需结合实际利率与盈利预期判断。'
         section = _section('港股科技与大盘首日表现' if target_code == 'HSTECH.HI' else '港股大盘首日表现',
                            (), [*selected, *spreads], [result])
         section['event_session_summary'] = _event_relative_close(spreads[0]) if spreads else description(target)+'。'
@@ -911,6 +1040,7 @@ def _aligned_policy_market_observations(rows, calculations, *, expanded=False):
                                           '折现率渠道更可能解释这部分差额。若利率变化有限，回落又集中在少数权重股，'
                                           '应优先核对成分股的盈利预期和同期公司消息。')
         section['workpaper_notes'] = ['指数各用香港当地上一交易日与会议后第一个交易日的收盘点位。']
+        _bind_event_price_readings(section, links)
         return section
     summary = '港股首个收盘窗口已有市场读数。'
     if len(selected) == 2:
@@ -936,29 +1066,76 @@ def _aligned_policy_market_observations(rows, calculations, *, expanded=False):
     return section
 
 
-def _mainland_policy_observations(rows, calculations, codes, *, expanded=False):
-    from .event_market import INDEX_NAMES
+def _listed_event_interpretation(codes, reading, facts, *, group='所列标的'):
+    """Interpret local cash closes without assuming any security is a benchmark."""
+    if not reading or set(reading) != set(codes):
+        return None
+    closes = [facts[item['data_refs'][-1]] for item in reading.values()]
+    if (len({(item['window_start'], item['window_end']) for item in reading.values()}) != 1
+            or len({(row.get('period_basis'), row.get('currency')) for row in closes}) != 1):
+        return None
+    rates = {code: Decimal(item['exact']) for code, item in reading.items()}
+    low, high = min(rates.values()), max(rates.values())
+    weakest = '、'.join(code for code in codes if rates[code] == low)
+    if len(codes) == 1:
+        if low < 0:
+            return (weakest+'首日收跌。', '后续先看价格能否收复议息前收盘，并核对同期基准表现。'
+                    '若绝对价格和相对走势同步修复，首日压力的延续性较弱。')
+        if low > 0:
+            return (weakest+'首日收涨。', '若此后保住首日涨幅且继续强于同期基准，再核对盈利或资金驱动能否支持重估。')
+        return weakest+'首日收盘持平。', '可用后续收盘和同期基准复核是否出现方向。'
+    if low == high:
+        trend = '上涨' if high > 0 else '下跌' if high < 0 else '持平'
+        return group+'首日涨跌幅一致，均'+trend+'。', '判断共性是否延续，可对照后续交易日的相对表现。'
+    if high < 0:
+        summary = group+'首日均回落，'+weakest+'跌幅更深。'
+    elif low > 0:
+        summary = group+'首日均上涨，'+weakest+'涨幅相对较小。'
+    else:
+        summary = group+'首日表现分化，'+weakest+'相对较弱。'
+    return summary, ('若后续同窗的涨跌幅差距持续，可结合同期基准和标的自身消息，核对相对强弱是否有独立驱动。'
+                     '若差距很快收窄，首日排序的延续性较弱。')
 
+
+def _exchange_policy_observations(rows, calculations, codes, *, reading_version, hong_kong=False, cross_market=False):
+    from .event_market import EVENT_ARGUMENT_VERSION, EVENT_CLAUSE_VERSION, INDEX_NAMES, event_close_unit
+
+    expanded = bool(reading_version)
     facts = {row['id']: row for row in rows}
     reading = {item['code']: item for item in calculations if item.get('comparison_kind') == 'event_close_return'
                and item['code'] in codes and set(item['data_refs']) <= facts.keys()}
-    if not reading:
+    securities = [code for code in codes if code not in INDEX_NAMES]
+    if not reading and not securities:
         return None
     groups = defaultdict(list)
     for code in codes:
         if code in reading:
             item = reading[code]
             groups[item['window_start'], item['window_end']].append(item)
-    paragraphs = []
+    paragraphs, links = [], []
     for (first, last), items in groups.items():
         a, b = map(_sequence_day, (first, last))
+        window = f'{a.month}月{a.day}日收盘至{b.month}月{b.day}日收盘'
+        if reading_version >= EVENT_ARGUMENT_VERSION:
+            offset = sum(len(paragraph) + 1 for paragraph in paragraphs)
+            for item in items:
+                name = INDEX_NAMES.get(item['code'], item['code'])
+                window = _append_event_price_reading(window+'，'+name, item, links, offset=offset)
+            paragraphs.append(window+'。')
+            continue
         changes = []
         for item in items:
             rate = Decimal(item['exact'])
             move = '上涨' if rate > 0 else '下跌'
-            changes.append(INDEX_NAMES[item['code']]+(f'{move}{abs(rate):.2f}%' if rate else '持平'))
-        paragraphs.append(f'{a.month}月{a.day}日收盘至{b.month}月{b.day}日收盘，'+'，'.join(changes)+'。')
+            changes.append(INDEX_NAMES.get(item['code'], item['code'])+(f'{move}{abs(rate):.2f}%' if rate else '持平'))
+        paragraphs.append(window+'，'+'，'.join(changes)+'。')
+    if hong_kong and reading:
+        sample = next(iter(reading.values()))
+        currency = facts[sample['data_refs'][0]]['unit']
+        currency = '人民币' if currency == '人民币元' else currency
+        paragraphs[-1] += f'涨跌幅按{currency}计价的未复权收盘价计算。'
     spreads = [item for item in calculations if item.get('comparison_kind') == 'event_market_spread'
+               and not item.get('requested_benchmark')
                and item['code'] in reading and item.get('benchmark_code') in reading and set(item['data_refs']) <= facts.keys()]
     summary = ''
     if spreads:
@@ -974,19 +1151,71 @@ def _mainland_policy_observations(rows, calculations, codes, *, expanded=False):
             paragraphs[-1] += summary
         paragraphs.append('券商的经纪和两融收入对成交活跃度与信用需求较敏感。单日相对表现只刻画市场定价，'
                           '判断盈利变化还须结合后续成交额、两融余额和公司披露。')
-    if uncovered := [INDEX_NAMES[code] for code in codes if code not in reading]:
+    if uncovered := [INDEX_NAMES.get(code, code) for code in codes if code not in reading]:
         paragraphs.append('、'.join(uncovered)+'缺少该窗口可配对的收盘读数。')
     if len(groups) > 1:
-        paragraphs.append('上述收盘区间不同，分开列示各指数表现。')
-    section = _section('A股首个收盘窗口的相对表现' if spreads else 'A股首个收盘窗口',
+        paragraphs.append('上述收盘区间不同，分开列示各标的表现。' if securities else '上述收盘区间不同，分开列示各指数表现。')
+    section = _section('港股上市标的首个收盘窗口' if hong_kong else '境内标的首个收盘窗口' if securities else
+                       'A股首个收盘窗口的相对表现' if spreads else 'A股首个收盘窗口',
                        (), [*reading.values(), *spreads], paragraphs)
     section['event_session_summary'] = summary or (paragraphs[0] if expanded else 'A股首个收盘窗口内已取得实际指数读数。')
+    if reading_version >= EVENT_ARGUMENT_VERSION and len(securities) == len(codes):
+        group = ('所列港股' if hong_kong else '所列A股') if cross_market else '所列标的'
+        if interpretation := _listed_event_interpretation(codes, reading, facts, group=group):
+            section['event_session_summary'], section['implication'] = interpretation
+    if reading and (uncovered_securities := [code for code in securities if code not in reading]):
+        section['event_session_summary'] = '、'.join(uncovered_securities) + '的首日涨跌尚无法核对。' + section['event_session_summary']
     if expanded and spreads:
         section['detail_analysis'] = ('以沪深市场自己的宽基指数衡量板块相对强弱。若随后成交额与两融余额同步回落，'
                                       '并在券商披露中反映为经纪或利息收入承压，盈利预期下修的解释更有依据。'
                                       '若成交和融资活跃度维持，首日差额更可能反映短期风险偏好或仓位调整。')
-    section['workpaper_notes'] = ['境内指数使用各交易所当地交易日的收盘点位。同一日期区间内用价格指数涨跌幅之差衡量相对表现。']
+    if reading_version >= EVENT_CLAUSE_VERSION and any(event_close_unit(code) == '元/份' for code in reading):
+        section['analysis'] += ('先看跟踪指数和基金净值能否延续同向变动，再判断首日方向是否持续。'
+                                '若指数与净值趋稳、场内价格仍偏离净值，后续价格变化更值得从折溢价收敛判断。')
+        if not spreads:
+            section['detail_analysis'] = ('分别用基金自身收盘价和对应净值测量场内收益及净值收益，并与跟踪指数对齐到同一交易日。'
+                                          '如果价格先回到事件前水平、净值也未延续首日方向，首日变化的持续性就较弱。')
+    section['workpaper_notes'] = [
+        '港股所用两个收盘均按香港当地交易日及同一币种对齐。收盘比较衡量价格变化，分红另行核对。'
+        if hong_kong else '境内证券按上市交易所当地交易日的未复权收盘价计量，指数沿用收盘点位。'
+        if securities else '境内指数使用各交易所当地交易日的收盘点位。同一日期区间内用价格指数涨跌幅之差衡量相对表现。']
+    _bind_event_price_readings(section, links)
     return section
+
+
+def _named_benchmark_results(task, markets, calculations):
+    from .event_market import INDEX_NAMES, named_event_benchmarks
+
+    pairs = named_event_benchmarks(task, markets)
+    readings = {(item['code'], item['benchmark_code']): item for item in calculations
+                if item.get('requested_benchmark') and item.get('comparison_kind') == 'event_market_spread'}
+    result, limits = [], []
+    for code, benchmark in pairs:
+        if reading := readings.get((code, benchmark)):
+            result.append(reading)
+        elif code:
+            limits.append(f'{INDEX_NAMES.get(code, code)}与{INDEX_NAMES.get(benchmark, benchmark)}缺少同口径的收盘比较。')
+        else:
+            limits.append(f'需明确与{INDEX_NAMES.get(benchmark, benchmark)}比较的标的。')
+    return result, limits
+
+
+def _named_benchmark_section(task, markets, calculations):
+    readings, limits = _named_benchmark_results(task, markets, calculations)
+    if not readings and not limits:
+        return None
+    by_window = defaultdict(list)
+    for row in readings:
+        by_window[row['period']].append(_event_relative_close(row))
+    paragraphs = [period+'的收盘比较，'+''.join(sentences) for period, sentences in by_window.items()]
+    if readings:
+        paragraphs.append('收盘比较衡量标的相对基准的价格强弱。若下一交易窗口的相对表现延续，再结合绝对涨跌和标的自身消息判断强弱能否持续。')
+    result = _section('相对指定基准的首日表现', (), readings, [*paragraphs, *limits])
+    result['event_session_summary'] = ''.join(_event_relative_close(row) for row in readings) + ''.join(limits)
+    if readings:
+        result['detail_analysis'] = ('相对表现取同市场、同币种、同一对交易日的收盘涨跌幅差。判断绝对价格方向时仍需单独查看标的涨跌。'
+                                     '若相对差额迅速收窄，应重新评估首日排序能否延续。')
+    return result
 
 
 def _other_event_window(rows, calculations):
@@ -1001,12 +1230,110 @@ def _other_event_window(rows, calculations):
     for row in changes:
         change = Decimal(row['exact'])
         movement = f'{"上涨" if change > 0 else "下跌"}{abs(change):.2f}%' if change else '持平'
-        by_window[row['period']].append(INDEX_NAMES[row['code']]+movement)
+        by_window[row['period']].append(INDEX_NAMES.get(row['code'], row['code'])+movement)
     paragraphs = [period+'收盘区间内，'+'，'.join(readings)+'。' for period, readings in by_window.items()]
     section = _section('补充区间收盘表现', (), changes, paragraphs)
     section['event_observation_only'] = True
-    section['workpaper_notes'] = ['此处采用两端实际收盘点位。缺少足以定位相邻交易日的资料，区间读数不纳入首日比较。']
+    section['workpaper_notes'] = [('此处采用两端未复权收盘价或指数收盘点位。' if any(
+        row['code'] not in INDEX_NAMES for row in changes) else '此处采用两端实际收盘点位。')
+        + '缺少足以定位相邻交易日的资料，区间读数不纳入首日比较。']
     return section
+
+
+def _event_price_trend_sections(task, rows, calculations):
+    from .event_market import FOLLOW_THROUGH_RETURN, TREND_RETURN, event_arguments_enabled, price_trend_scopes
+
+    facts = {row['id']: row for row in rows}
+    scoped = defaultdict(list)
+    first_returns = {}
+    follow_through = {}
+    bound_readings = event_arguments_enabled(task)
+    for item in calculations:
+        if item.get('comparison_kind') == TREND_RETURN and set(item['series_refs']) <= facts.keys():
+            scoped[item['trend_key']].append(item)
+        elif item.get('comparison_kind') == 'event_close_return' and set(item['data_refs']) <= facts.keys():
+            first_returns[item['code']] = item
+        elif item.get('comparison_kind') == FOLLOW_THROUGH_RETURN and set(item['data_refs']) <= facts.keys():
+            follow_through[item['trend_key'], item['code']] = item
+    sections = []
+    for scope in price_trend_scopes(task):
+        for item in scoped[scope['key']]:
+            prices = [facts[ref] for ref in item['series_refs']]
+            name = prices[0]['object_label']
+            first, last = map(_sequence_day, (item['window_start'], item['window_end']))
+            interval = (f'{first.month}月{first.day}日至{last.month}月{last.day}日' if first.year == last.year
+                        else f'{first:%Y-%m-%d}至{last:%Y-%m-%d}')
+            links = []
+            lead = f'{interval}，{name}收盘'
+            reading = (_append_event_price_reading(lead, item, links) if bound_readings
+                       else lead+event_price_reading(item))+'。'
+            full = item['complete_window']
+            interpretation = ('把这段表现与决议首日分开看。区间收盘变化反映期间各类消息的共同作用。'
+                              if full else '上述变化以列示日期的两个有效收盘为准，限于这段观察区间。')
+            summary, selected_calculations = reading, [item]
+            if bound_readings and (first_day := first_returns.get(item['code'])):
+                window = item['window_start'], item['window_end']
+                if window[0] < first_day['window_end'] < window[1]:
+                    summary = f'{name}的区间读数覆盖会议前后，会后方向需从首日收盘另行观察。'
+                    interpretation = '全区间从议息前开始，期末与期初的差额包含会前行情。'
+                    if follow := follow_through.get((item['trend_key'], item['code'])):
+                        selected_calculations.append(follow)
+                        rate = Decimal(follow['exact'])
+                        anchor = _sequence_day(follow['window_start'])
+                        relation = '高于' if rate > 0 else '低于' if rate < 0 else '等于'
+                        summary = f'{name}的区间末收盘{relation}议息后首日收盘。'
+                        interpretation = _append_event_price_reading(interpretation
+                            + f'以{anchor.month}月{anchor.day}日首日收盘为基期，到区间末累计', follow, links, offset=len(reading))
+                        interpretation += '。下一步看相对同期基准的表现，以及价格能否收复议息前收盘。'
+            rows_for_display = prices if full else [prices[0], prices[-1]]
+            section = _section(name+'区间收盘走势' if full else name+'区间收盘观察', rows_for_display, selected_calculations,
+                               [reading + interpretation])
+            section['event_trend_summary'] = summary
+            section['detail_analysis'] = (f'起止收盘按当地交易日对齐，区间共核对{len(prices)}个有效收盘。' if full else
+                                          '区间内的读数用于端点比较，连续走势仍以当地交易日完整覆盖为准。')
+            _bind_event_price_readings(section, links)
+            sections.append(section)
+    return sections
+
+
+def event_market_summary(sections, *, quantity_links=None):
+    text = ''
+    for item in sections:
+        if quantity_links is not None:
+            quantity_links.extend(dict(link, start=link['start']+len(text), end=link['end']+len(text))
+                                  for link in item.get('event_summary_links', ()))
+        text += item.get('event_session_summary') or item.get('event_trend_summary', '')
+    return text
+
+
+def event_relative_summary_links(draft, verified):
+    """Link the standardized event summary without changing a saved conclusion."""
+    from .draft_analysis import EVENT_MARKET_SPREAD
+
+    sections, conclusion = draft['logics'], draft['conclusion']
+    summary = event_market_summary(sections)
+    if not summary or not conclusion.startswith(summary):
+        return []
+    candidates = defaultdict(dict)
+    for section in sections:
+        sentences = (section.get('event_session_summary') or '').split('。')
+        for ref in section.get('calculation_refs', ()):
+            item = verified.get(ref)
+            if not item or item.get('comparison_kind') != EVENT_MARKET_SPREAD:
+                continue
+            sentence = _event_relative_close(item)
+            if sentence[:-1] in sentences and (reading := event_relative_reading(item)):
+                candidates[sentence][ref] = (item, reading)
+    links = []
+    for sentence, readings in candidates.items():
+        if len(readings) != 1 or conclusion.count(sentence) != 1:
+            continue
+        item, label = next(iter(readings.values()))
+        start = summary.index(sentence) + len(sentence) - len(label) - 1
+        links.append(dict(kind='event_relative_return', start=start, end=start+len(label), original=label,
+            data_refs=item['data_refs'], calculation_refs=[item['id']],
+            calculation_hash=fingerprint({key: value for key, value in item.items() if key != 'rows'})))
+    return links
 
 
 def _treasury_sections(rows, calculations):
@@ -1058,11 +1385,12 @@ def _treasury_sections(rows, calculations):
     if deltas['DGS10'] > 0 > deltas['DGS2']:
         slope_text += '短端利率下行的同时，长期名义融资的市场利率仍在上移。'
     elif Decimal(shift['exact']) > 0:
-        slope_text += '利差扩大时，较长期限相对短端的利率补偿上升。'
+        slope_text += '10年期收益率的变动高于2年期，曲线走陡。仅凭此次名义利差变化无法区分未来短端利率预期与期限溢价。'
     elif Decimal(shift['exact']) < 0:
         slope_text += '曲线变平时，可结合两端的方向区分长端回落和短端抬升。两种路径对长期融资利率的含义不同。'
     curve = _section('期限利差与长久期定价', (), [prior, current, shift], [slope_text],
-        '长端若继续上行，长久期债券对利率变化更敏感。若2年期回升而10年期企稳，期限利差可能收窄。')
+        '若2年期收益率上行幅度大于10年期，或10年期收益率下行幅度大于2年期，期限利差将收窄。'
+        '长端收益率上行会给长久期债券带来价格压力。')
     curve['event_observation_only'] = True
     curve['event_session_summary'] = '议息日' + moves_text + '10年期与2年期利差' + movement + '。'
     curve['detail_analysis'] = ('期限利差取同日10年期名义收益率减2年期名义收益率。两端变动共同决定利差变化。'
@@ -1071,14 +1399,34 @@ def _treasury_sections(rows, calculations):
     return [changes, curve]
 
 
+def _runoff_transmission(runoff):
+    section = _section('缩表结束改变长端美债的久期供给', (), (), [
+        f'声明把结束证券持仓缩减的日期定在{runoff["effective"]}。'
+        '相对于继续缩表，如果私人部门需要承接的久期供给减少，长端期限溢价可能回落，长期美债由此获得价格支撑。'
+        '这个判断取决于市场是否已经计入政策调整，以及财政部长债发行能否抵消供给变化。'
+        '若同期长债净供给增加，或长期通胀预期推高名义收益率，长端价格支撑可能减弱。'],
+        '财政部长债供给、通胀预期和市场已计入的政策路径均会影响长端定价。')
+    section['source_refs'] = [runoff['source_ref']]
+    section['detail_analysis'] = (
+        '公告日反映预期调整，生效日才改变证券持仓到期后的再投资路径。核对长端反应时，可对照10年期和2年期收益率'
+        '及同期限通胀补偿，并结合美联储持仓、财政部净发行及期限分布，判断私人部门实际承接的久期是否减少。'
+        '若长端收益率回落主要伴随通胀预期下修，或财政部长债供给抵消了再投资变化，缩表机制的解释力有限。')
+    section['mechanism'] = dict(steps=[dict(kind='condition', label='市场需吸收的久期供给减少'),
+                                       dict(kind='hypothesis', label='长端期限溢价可能回落')])
+    return section
+
+
 def policy_transmission_sections(task, event, rows, calculations):
     """Explain the plausible channel and keep any market readout within its window."""
-    from .event_market import event_reading_enabled, requested_markets
+    from .event_market import (HK_LISTED_MARKET, HK_LISTED_VERSION, MAINLAND_STOCK_VERSION, READING_POLICY,
+                               event_mainland_conversion, event_reading_enabled, requested_event_close_levels,
+                               requested_markets, unresolved_event_fund)
     from .treasury_rates import EASTERN, requested_series as requested_treasury_series
 
     if not event['links']:
         return []
     expanded = event_reading_enabled(task)
+    reading_version = task[READING_POLICY] if expanded else 0
     direction = event.get('policy_direction')
     conditions = {
         'tightening': '如果目标利率上调未被市场充分计价，并推高相关期限的实际利率，估值的折现压力会增加。',
@@ -1098,32 +1446,66 @@ def policy_transmission_sections(task, event, rows, calculations):
     section = _section(title, (), (), [text])
     section['source_refs'] = event.get('decision_sources') or list(dict.fromkeys(
         link['document']['source_ref'] for link in event['links']))
+    runoff = event.get('runoff')
+    policy_sections = [section]
+    if runoff:
+        section['title'] = '政策利率变化先影响短端定价'
+        section['analysis'] = ('短端收益率对未来政策利率路径较敏感。若降息幅度或后续路径比会前定价更宽松，'
+                               '短端收益率可能回落，短久期美债价格受益。'
+                               '若此次降息已经充分计入价格，或声明让市场调高后续利率预期，这条逻辑会减弱。'
+                               '长端还受增长、通胀和期限溢价影响，需结合曲线变化判断。'
+                               if direction == 'easing' else '短端收益率取决于声明相对会前利率路径定价的变化。' + text)
+        section['risk'] = '会前预期已反映政策变化，或后续政策路径重估反向。'
+        section['detail_analysis'] = (
+            '以声明标注的美东发布时间对齐会前会后窗口。比较联邦基金利率期货隐含的下一次决议及后续路径，'
+            '再看2年期美债收益率是否同向变化。若期货隐含路径基本不动，短端反应应结合流动性及同期数据判断。'
+            '只有实际敞口、持有窗口和入场价格明确后，才能估算收益影响。')
+        condition, outcome = {
+            'easing': ('会后政策路径较会前定价宽松', '短端美债收益率可能下行'),
+            'tightening': ('会后政策路径较会前定价偏紧', '短端美债收益率可能上行'),
+        }.get(direction, ('市场重估未来政策利率路径', '短端收益率随预期调整'))
+        section['mechanism'] = dict(steps=[dict(kind='condition', label=condition),
+                                           dict(kind='hypothesis', label=outcome)])
+        policy_sections.append(_runoff_transmission(runoff))
     clock = event.get('release_clock')
     requested = requested_markets(task)
+    cross_market = (reading_version >= MAINLAND_STOCK_VERSION and 'mainland' in requested
+                    and ('hong_kong' in requested or HK_LISTED_MARKET in requested))
+    fund_scope = ('问题中涉及的ETF未明确到具体证券代码，首个交易日的基金表现尚无法核对。'
+                  if unresolved_event_fund(task) else '')
     treasuries = requested_treasury_series(task)
     yield_sections = _treasury_sections(rows, calculations) if treasuries else []
     if treasuries and clock:
         release = datetime.fromisoformat(clock['scheduled_at']).astimezone(EASTERN)
         policy = ('两次议息的目标区间相同。2年期收益率对未来政策利率的定价较敏感，'
                   '10年期还纳入远期增长、通胀及期限补偿。' if direction == 'hold' else text)
-        section['analysis'] = f'美联储声明标注的发布时间为美东{release:%m月%d日 %H:%M}。' + policy
+        section['analysis'] = f'美联储声明标注的发布时间为美东{release:%m月%d日 %H:%M}。' + (
+            section['analysis'] if runoff else policy)
         section['workpaper_notes'] = [f'{clock["part"]}标注 {clock["quote"]}。']
-        if not requested:
-            return [section, *yield_sections]
-    if expanded and clock:
+        if not (requested or fund_scope):
+            return [*policy_sections, *yield_sections]
+    if expanded and clock and not runoff:
+        subjects = ('港股' if reading_version >= HK_LISTED_VERSION and HK_LISTED_MARKET in requested
+                    and 'mainland' not in requested else '两地股票')
         section['detail_analysis'] = ('比较声明前后短端政策利率定价与中长期实际利率。前者用于识别市场对后续利率路径的调整，'
-                                      '后者用于核对权益折现率的方向。若两者保持平稳，两地股票的变化更适合从本地交易因素入手。')
+                                      f'后者用于核对权益折现率的方向。若两者保持平稳，{subjects}的变化更适合从本地交易因素入手。')
     observed = []
+    hk = hk_listed = mainland = None
     if clock and (requested or re.search(r'港股|恒生|A股|沪深|深市|沪市', task['question'])):
         from zoneinfo import ZoneInfo
 
         release = datetime.fromisoformat(clock['scheduled_at']).astimezone(ZoneInfo('Asia/Shanghai'))
         section['analysis'] = f'声明所列发布时间折合北京时间{release:%Y-%m-%d %H:%M}。' + section['analysis']
         section['workpaper_notes'] = [f'{clock["part"]}标注 {clock["quote"]}。']
-        hk = _aligned_policy_market_observations(rows, calculations, expanded=expanded)
+        hk = _aligned_policy_market_observations(rows, calculations, reading_version=reading_version)
         if hk:
             observed.append(hk)
-        mainland = _mainland_policy_observations(rows, calculations, requested.get('mainland', ()), expanded=expanded)
+        hk_listed = _exchange_policy_observations(rows, calculations, requested.get(HK_LISTED_MARKET, ()),
+                                                  reading_version=reading_version, hong_kong=True, cross_market=cross_market)
+        if hk_listed:
+            observed.append(hk_listed)
+        mainland = _exchange_policy_observations(rows, calculations, requested.get('mainland', ()),
+                                                 reading_version=reading_version, cross_market=cross_market)
         if mainland:
             observed.append(mainland)
         if not observed:
@@ -1135,14 +1517,16 @@ def policy_transmission_sections(task, event, rows, calculations):
         if hk and 'mainland' in requested and not mainland:
             hk['analysis'] += '\n本次境内指数缺少可配对的收盘读数，结论限于港股。'
         if hk and mainland:
-            hk_returns = {item['code']: item for item in calculations
-                          if item['id'] in hk['calculation_refs'] and item.get('comparison_kind') == 'event_close_return'}
-            cn_spreads = [item for item in calculations if item['id'] in mainland['calculation_refs']
-                          and item.get('comparison_kind') == 'event_market_spread']
-            if ({'HSTECH.HI', 'HSI.HI'} <= hk_returns.keys() and cn_spreads
-                    and Decimal(hk_returns['HSTECH.HI']['exact']) < Decimal(hk_returns['HSI.HI']['exact'])
-                    and all(Decimal(item['exact']) < 0 for item in cn_spreads)):
-                mainland['analysis'] += '\n港股科技和A股券商均弱于各自基准，显示回落中还有板块相对走弱。'
+            if reading_version < 3:
+                # Pending older deliveries reverify the exact saved reasoning.
+                hk_returns = {item['code']: item for item in calculations
+                              if item['id'] in hk['calculation_refs'] and item.get('comparison_kind') == 'event_close_return'}
+                cn_spreads = [item for item in calculations if item['id'] in mainland['calculation_refs']
+                              and item.get('comparison_kind') == 'event_market_spread']
+                if ({'HSTECH.HI', 'HSI.HI'} <= hk_returns.keys() and cn_spreads
+                        and Decimal(hk_returns['HSTECH.HI']['exact']) < Decimal(hk_returns['HSI.HI']['exact'])
+                        and all(Decimal(item['exact']) < 0 for item in cn_spreads)):
+                    mainland['analysis'] += '\n港股科技和A股券商均弱于各自基准，显示回落中还有板块相对走弱。'
             if expanded:
                 mainland['workpaper_notes'].append('沪深和香港按各自当地收盘计量，使用各自基准。')
             else:
@@ -1150,10 +1534,28 @@ def policy_transmission_sections(task, event, rows, calculations):
     boundary = '判断是否由本次决议推动，需核对会前利率预期，并用同窗利率、市场基准和同期消息区分解释。'
     if expanded:
         boundary = '会前利率预期与会后定价若基本相同，板块的相对涨跌更适合结合当地交易和本地消息判断。'
-        if len(observed) > 1:
+        different_markets = bool(mainland and (hk or hk_listed)) if reading_version >= HK_LISTED_VERSION else len(observed) > 1
+        if different_markets:
             boundary += '沪深与香港收盘时刻不同，各自的涨跌覆盖不同交易时段。'
+    if levels := requested_event_close_levels(task, requested):
+        for observation, codes in ((hk, requested.get('hong_kong', ())), (hk_listed, requested.get(HK_LISTED_MARKET, ())),
+                                   (mainland, requested.get('mainland', ()))):
+            if observation:
+                _summarize_event_close_levels(observation, {code: levels.get(code) for code in codes},
+                                              rows, calculations)
+    if mainland and (currency := event_mainland_conversion(task, requested)):
+        mainland['event_session_summary'] += f'境内收盘价按人民币列示。折算{currency}需采用同一估值时点的汇率。'
     if context := _other_event_window(rows, calculations):
         observed.append(context)
+    if benchmark := _named_benchmark_section(task, requested, calculations):
+        observed.append(benchmark)
+    observed.extend(_event_price_trend_sections(task, rows, calculations))
+    if fund_scope:
+        pending = _section('ETF收盘窗口', (), (), [fund_scope])
+        pending['event_session_summary'] = fund_scope
+        observed.insert(0, pending)
+    if not observed and runoff:
+        return [*policy_sections, *yield_sections]
     if not observed:
         observed = [_section('如何验证市场影响', (), (),
             ['区间变化已由会议声明确认。实际市场影响需要对照会前利率预期、发布前后的期限利率与目标资产表现，并检查同期其他消息。'],
@@ -1162,44 +1564,90 @@ def policy_transmission_sections(task, event, rows, calculations):
         observed[-1]['risk'] = boundary
         if any(item.get('event_session_summary') for item in observed) and '估值' in task['question']:
             observed[-1]['risk'] += '拆分估值倍数和盈利预期的贡献，还需取得相同日期的估值与盈利预期读数。'
-    return [section, *yield_sections, *observed]
+    return [*policy_sections, *yield_sections, *observed]
 
 
-def verified_event_market_answer(task, draft):
+def verified_event_market_answer(task, draft, *, gaps=None):
     """Bind a completed local-session observation to its exact dated inputs."""
     from .draft_analysis import analyze
     from .draft_sources import observations, retained_public_excerpts
     from .evidence import declared_security_codes
-    from .event_market import (asks_first_event_session, event_reading_enabled, market_scopes, requested_markets,
-                               verified_event_sessions_enabled)
+    from .event_market import (CASH_SESSION_READOUT_VERSION, HK_LISTED_MARKET, READING_POLICY, TREND_RETURN,
+                               _split_event_price_windows, asks_first_event_session, cash_session_question_covered,
+                               event_arguments_enabled, event_close_levels_enabled, event_mainland_conversion, event_market_selection,
+                               event_mechanism_subjects, event_reading_enabled, hk_listed_code, hk_listed_enabled, market_scopes, price_trend_scopes,
+                               price_trends_enabled, requested_markets, separate_event_price_questions,
+                               unresolved_event_fund, verified_event_sessions_enabled)
     from .planning import input_fingerprint
     from .treasury_rates import bounded_readout as bounded_treasury_readout, requested_series as requested_treasury_series
 
     question_text = task['question']
+    scope_text, separate = _split_event_price_windows(task, question_text) if price_trends_enabled(task) else (
+        question_text, separate_event_price_questions(task))
     treasuries = requested_treasury_series(task)
     treasury_only = bool(treasuries and bounded_treasury_readout(task))
     if (task.get('run_mode') not in ('direct', 'local_draft') or draft.get('origin') != 'data_outline'
             or task.get('question_origin') != 'default' or len(task['questions']) != 1
-            or not (treasury_only or asks_first_event_session(task) and re.search(r'收盘(?:表现|变化|涨跌)|怎么走|走势', question_text))
+            or not (treasury_only or asks_first_event_session(task) and re.search(
+                r'收盘|怎么走|走势' if hk_listed_enabled(task) else r'收盘(?:表现|变化|涨跌)|怎么走|走势', question_text))
             or re.search(r'估值|因果|归因|原因|驱动|为何|为什么|预测|目标价|未来|买入|卖出|推荐|公告|(?:半年|季度|年报)'
-                         r'|成交额|汇率|两融|盈利|持仓|回测|中长|\d+个?交易日|除外|同时另|美股|纳指|大宗|期权', question_text)):
+                         r'|成交额|汇率|两融|盈利|持仓|回测|中长|\d+个?交易日|除外|同时另|美股|纳指|大宗|期权', scope_text)):
         return None
     question, = task['questions']
     if (not question['required'] or question.get('evidence_needs') or question.get('method_needs')
             or task['input_hash'] != input_fingerprint(task)):
         return None
-    # Every requested venue needs its own aligned close window.
+    if unresolved_event_fund(task):
+        if gaps is not None:
+            gaps.append('需要先明确所问ETF的上市证券代码，才能核对该基金的首个交易日表现。')
+        return None
+    if subjects := event_mechanism_subjects(task):
+        # This receipt verifies dated prices and statement wording. A separate
+        # market-specific mechanism needs its own evidence and answer.
+        if gaps is not None:
+            gaps.append('、'.join(subjects)+'的政策传导仍需核对当地传导渠道及其依据。')
+        return None
     requested = requested_markets(task)
+    if currency := event_mainland_conversion(task, requested):
+        if gaps is not None:
+            gaps.append(f'需核对同一估值时点的汇率，才能将境内收盘价折算为{currency}。')
+        return None
+    if (event_reading_enabled(task) and task[READING_POLICY] >= CASH_SESSION_READOUT_VERSION
+            and not treasury_only and not cash_session_question_covered(task)):
+        if gaps is not None:
+            gaps.append('已核对的收盘读数只覆盖本题的一部分。')
+        return None
+    # Every requested venue needs its own aligned close window.
     scopes = market_scopes(task)
+    if HK_LISTED_MARKET in requested and HK_LISTED_MARKET not in scopes and gaps is not None:
+        gaps.append('港股上市证券需要核对币种和当地交易日，才能比较事件首日表现。')
     if (not scopes and not treasury_only) or set(scopes) != set(requested):
         return None
     if not verified_event_sessions_enabled(task) and set(scopes) != {'hong_kong', 'mainland'}:
         return None
-    if set(declared_security_codes(task)).difference(code for codes in requested.values() for code in codes):
-        return None
     facts = observations(task)
     calculations = analyze(task, facts)['results']
     if draft['facts'] != facts or draft['calculations'] != calculations:
+        return None
+    benchmark_readings, benchmark_limits = _named_benchmark_results(task, requested, calculations)
+    if benchmark_limits:
+        if gaps is not None:
+            gaps.extend(benchmark_limits)
+        return None
+    trend_scopes = price_trend_scopes(task)
+    trend_readings = {(row['trend_key'], row['code']): row for row in calculations
+                      if row.get('comparison_kind') == TREND_RETURN and row['complete_window']}
+    requested_trend = {(scope['key'], code) for scope in trend_scopes for code in scope['codes']}
+    if separate and (set(separate) != {scope['clause'] for scope in trend_scopes} or requested_trend != trend_readings.keys()):
+        if gaps is not None:
+            gaps.append('首日收盘与另行询问的区间走势需要分别核对；区间走势需要相应标的的当地交易日和连续收盘。')
+        return None
+    _, excluded = event_market_selection(task)
+    named_codes = set(code for codes in requested.values() for code in codes) | {code for _, code in requested_trend}
+    declared = set(declared_security_codes(task))
+    if hk_listed_enabled(task):
+        declared = {hk_listed_code(code) or code for code in declared}
+    if declared.difference(excluded, named_codes):
         return None
     readouts = {row['code']: row for row in calculations if row.get('comparison_kind') == 'event_close_return'}
     windows = {}
@@ -1226,19 +1674,31 @@ def verified_event_market_answer(task, draft):
     if not event or event['notes'] or not event['links'] or not event['release_clock']:
         return None
     sections = policy_transmission_sections(task, event, facts, calculations)
-    reaction = ''.join(section['event_session_summary'] for section in sections if section.get('event_session_summary'))
+    reaction = event_market_summary(sections)
     expanded = event_reading_enabled(task)
     conclusion = reaction + event['text'] if expanded else event['text'] + reaction
     fields = ('title', 'analysis', 'data_refs', 'source_refs', 'calculation_refs', 'risk')
     if expanded:
         fields += ('detail_analysis',)
+    if event_arguments_enabled(task):
+        fields += ('implication', 'quantity_links')
+    if event_close_levels_enabled(task):
+        fields += ('event_session_summary', 'event_summary_links')
     intended = [{key: section.get(key) for key in fields} for section in sections]
     actual = [{key: section.get(key) for key in fields} for section in draft['logics']]
     if actual != intended or draft['conclusion'] != conclusion:
         return None
-    return dict(version=1, task_id=task['id'], research_version=task['version'], question_id=question['id'],
-                input_hash=task['input_hash'], release_time=event['release_clock']['scheduled_at'], windows=windows,
-                answer_hash=fingerprint(dict(conclusion=conclusion, sections=actual)))
+    receipt = dict(version=1, task_id=task['id'], research_version=task['version'], question_id=question['id'],
+                   input_hash=task['input_hash'], release_time=event['release_clock']['scheduled_at'], windows=windows,
+                   answer_hash=fingerprint(dict(conclusion=conclusion, sections=actual)))
+    if benchmark_readings:
+        receipt['relative_comparisons'] = [dict(code=row['code'], benchmark_code=row['benchmark_code'],
+            period=row['period'], calculation_ref=row['id']) for row in benchmark_readings]
+    if trend_scopes:
+        receipt['price_trends'] = [dict(code=code, requested_start=scope['start'], requested_end=scope['end'],
+            start=trend_readings[scope['key'], code]['window_start'], end=trend_readings[scope['key'], code]['window_end'],
+            sessions=len(trend_readings[scope['key'], code]['series_refs'])) for scope in trend_scopes for code in scope['codes']]
+    return receipt
 
 
 def filing_directory_report(task, parameters):
@@ -1261,13 +1721,20 @@ def filing_directory_report(task, parameters):
         official = directory['official']
         if official is None:
             conclusion += '所用来源的完整覆盖尚未核实。'
+        elif official['complete']:
+            conclusion = (f'{parameters["codes"]}在{window}的公告目录，'
+                          f'{official["name"]}共查到{len(official["rows"])}条。')
+        elif official['rows']:
+            summary = (f'{parameters["codes"]}在{window}的公告目录，'
+                       f'{official["name"]}本次查到{len(official["rows"])}条。')
+            conclusion = summary + official['gap']
+            if directory['rows']:
+                conclusion += f'iFinD返回{len(directory["rows"])}条可核对记录。'
         else:
-            if official['complete']:
-                conclusion += f'{official["name"]}已查完该区间的目录，共{len(official["rows"])}条。'
-            else:
-                count = len(official['source_refs'])
-                conclusion += f'{official["name"]}已取得{count}页目录。' if count else f'{official["name"]}目录暂缺。'
-                conclusion += official['gap']
+            count = len(official['source_refs'])
+            conclusion += f'{official["name"]}已取得{count}页目录。' if count else f'{official["name"]}目录暂缺。'
+            conclusion += official['gap']
+        if official is not None:
             notes = ['公告日期采用所列目录字段。首发时刻与公告正文仍需依据原件核对。']
     return dict(title=parameters['codes'] + '公告目录核对', conclusion=conclusion, organization='fact',
                 logics=[], risks=[], reader_notes=notes, workpaper_notes=[], filing_directory=directory)
@@ -1309,11 +1776,6 @@ def _bank_profit_sections(peers, facts, calculations):
     if not selected:
         return None
 
-    def movement(value):
-        if not value:
-            return '持平'
-        return f'{"增加" if value > 0 else "减少"}{abs(value)/Decimal(100000000):.1f}亿元'
-
     def rate_text(value):
         if value is None:
             return ''
@@ -1326,7 +1788,7 @@ def _bank_profit_sections(peers, facts, calculations):
     for peer, bridge in selected:
         name = peer['name']
         interest, other, credit = (bridge[key] for key in ('net_interest', 'noninterest', 'credit_impact'))
-        explanation = f'{name}净利息收入{movement(interest)}，非利息净收入{movement(other)}。'
+        explanation = f'{name}净利息收入{_rmb_movement(interest)}，非利息净收入{_rmb_movement(other)}。'
         if interest > 0 and 0 <= other < interest:
             share = interest/(interest+other)*100
             explanation += f'净利息收入贡献约{share:.0f}%的营收增量。'
@@ -1340,7 +1802,7 @@ def _bank_profit_sections(peers, facts, calculations):
             income_calculations[item['id']] = item
             profit_calculations[item['id']] = item
         profit = peer['fields']['ths_np_atoopc_stock']
-        detail = f'{name}信用减值损失{movement(-credit)}'
+        detail = f'{name}信用减值损失{_rmb_movement(-credit)}'
         if observation := rate_text(profit['rate']):
             detail += f'，归母净利润{observation}'
         detail += '。'
@@ -1374,9 +1836,6 @@ def _peer_operating_sections(peers, facts, profitability, calculations):
     margins, cash_rows, cash_copy, cash_calcs = [], [], [], []
     completed, diverging_cash = [], []
 
-    def movement(amount):
-        return f'{"增加" if amount > 0 else "减少"}{abs(amount)/Decimal(100000000):.1f}亿元' if amount else '持平'
-
     for peer in peers:
         fields, name = peer['fields'], peer['name']
         cost_calc = fields.get(cost, {}).get('calculation')
@@ -1391,12 +1850,12 @@ def _peer_operating_sections(peers, facts, profitability, calculations):
             continue
         before, after = fields[cash]['amounts']
         change = after-before
+        prior_amount, current_amount = rmb_amount_readings(before, after)
         if change:
             move = '升至' if change > 0 else '降至'
-            copy = (f'{name}经营现金流净额由{before/Decimal(100000000):.1f}亿元{move}'
-                    f'{after/Decimal(100000000):.1f}亿元。')
+            copy = f'{name}经营现金流净额由{prior_amount}{move}{current_amount}。'
         else:
-            copy = f'{name}经营现金流净额与上年同期持平，为{after/Decimal(100000000):.1f}亿元。'
+            copy = f'{name}经营现金流净额与上年同期持平，为{current_amount}。'
         cash_calc = fields[cash]['calculation']
         cash_calcs.append(cash_calc)
         cash_rows.append(peer)
@@ -1412,7 +1871,7 @@ def _peer_operating_sections(peers, facts, profitability, calculations):
                 continue
             first, last = component['amounts']
             movements[field] = last-first
-            changes.append(label+movement(last-first))
+            changes.append(label+_rmb_movement(last-first))
             cash_effect += sign*(last-first)
             cash_calcs.append(component_calc)
         sales_change = movements.get(PEER_SALES_RECEIPTS, Decimal(0))
@@ -1425,7 +1884,7 @@ def _peer_operating_sections(peers, facts, profitability, calculations):
                     copy += '，新增采购付款超过新增收款'
                 elif purchase_change >= sales_change*Decimal('0.8'):
                     copy += '，新增收款大部分被新增采购付款吸收'
-            copy += f'，其余经营收支净额同比{movement(change-cash_effect)}。'
+            copy += f'，其余经营收支净额同比{_rmb_movement(change-cash_effect)}。'
         if diverges:
             diverging_cash.append(name)
         cash_copy.append(copy)
@@ -1443,8 +1902,8 @@ def _peer_operating_sections(peers, facts, profitability, calculations):
             direction = '升至' if latest > earlier else '降至'
             margin_copy = (f'毛利率由{earlier:.1f}%{direction}{latest:.1f}%'
                            if latest != earlier else f'毛利率维持在{latest:.1f}%')
-            copy = (f'{name}毛利同比{movement(bridge["gross_change"])}。收入变动使毛利{movement(revenue_effect)}。'
-                    f'{margin_copy}' + (f'，使毛利{movement(rate_effect)}。' if rate_effect else '。'))
+            copy = (f'{name}毛利同比{_rmb_movement(bridge["gross_change"])}。收入变动使毛利{_rmb_movement(revenue_effect)}。'
+                    f'{margin_copy}' + (f'，使毛利{_rmb_movement(rate_effect)}。' if rate_effect else '。'))
             net = peer['fields'][profit]
             rate = net['rate']
             company = dict(code=peer['code'], name=name, calculations={revenue: revenue_calc['id'], cost: cost_calc['id']})
@@ -1455,7 +1914,7 @@ def _peer_operating_sections(peers, facts, profitability, calculations):
                 components = peer_profit_components(remainder, calculations)
                 drivers = sorted((field for field, part in components.items() if abs(part['effect']) >= Decimal(5000000)),
                                  key=lambda field: abs(components[field]['effect']), reverse=True)
-                copy = f'{name}毛利同比{movement(bridge["gross_change"])}，{margin_copy}'
+                copy = f'{name}毛利同比{_rmb_movement(bridge["gross_change"])}，{margin_copy}'
                 if (set(drivers[:3]) == operating_expenses
                         and len({components[field]['effect'] > 0 for field in operating_expenses}) == 1):
                     total = sum(components[field]['change'] for field in operating_expenses)
@@ -1469,18 +1928,20 @@ def _peer_operating_sections(peers, facts, profitability, calculations):
                         label = part['label']
                         if label.endswith('减值损失'):
                             role = '增厚' if part['effect'] > 0 else '抵减'
-                            changes.append(f'{label.removesuffix("损失")}同比{role}利润{abs(part["effect"])/Decimal(100000000):.1f}亿元')
+                            amount, = rmb_amount_readings(abs(part['effect']))
+                            changes.append(f'{label.removesuffix("损失")}同比{role}利润{amount}')
                         else:
-                            changes.append(label+movement(part['change']))
+                            changes.append(label+_rmb_movement(part['change']))
                     copy = (f'{name}毛利同比{movement(bridge["gross_change"])}，'+'、'.join(changes)
-                            +f'，归母净利润{movement(profit_change)}。')
+                            +f'，归母净利润{_rmb_movement(profit_change)}。')
                     margin_notes.append(name+margin_copy)
                 elif abs(net_effect) >= Decimal(5000000):
                     direction = '增厚' if net_effect > 0 else '抵减'
-                    copy += (f'。毛利以下项目净变动{direction}{abs(net_effect)/Decimal(100000000):.1f}亿元，'
-                             f'归母净利润{movement(profit_change)}。')
+                    amount, = rmb_amount_readings(abs(net_effect))
+                    copy += (f'。毛利以下项目净变动{direction}{amount}，'
+                             f'归母净利润{_rmb_movement(profit_change)}。')
                 else:
-                    copy += f'，归母净利润{movement(profit_change)}。'
+                    copy += f'，归母净利润{_rmb_movement(profit_change)}。'
                 company['calculations'][PEER_NET_AFTER_GROSS] = remainder['id']
                 references[remainder['id']] = remainder
                 references.update({item['calculation']['id']: item['calculation'] for item in components.values()})
@@ -1587,7 +2048,13 @@ def peer_financial_readout(task, facts, calculations):
     rate_names = '、'.join(peer['name'] for peer in rate_leaders)
     delta_names = '、'.join(peer['name'] for peer in delta_leaders)
     rank_differs = delta > 0 and rate_names != delta_names
-    if len(ranked) == 1:
+    uniform_rate = len(ranked) > 1 and len(rate_leaders) == len(ranked)
+    common_reading = '持平'
+    if uniform_rate:
+        if latest:
+            common_reading = f'{"增长" if latest > 0 else "下降"}{abs(latest):.1f}%'
+        opening = f'样本公司营业收入均同比{common_reading}。'
+    elif len(ranked) == 1:
         reading = f'同比{_direction(latest)}{abs(latest):.1f}%' if latest else '同比持平'
         opening = f'{rate_names}的营收{reading}。'
     elif latest > 0 and delta > 0 and not rank_differs:
@@ -1621,8 +2088,13 @@ def peer_financial_readout(task, facts, calculations):
         for peer in operating_only:
             reading = f'同比{_direction(rate(peer))}{abs(rate(peer)):.1f}%' if rate(peer) else '同比持平'
             opening += f'{peer["name"]}披露的营业总收入{reading}，其口径剔除了证券业务的投资收益和公允价值变动。'
-    rev_direction = ('样本公司营业收入均同比增长' if all(rate(peer) > 0 for peer in peers)
-                     else '样本公司的营收增速存在分化')
+    rates = [rate(peer) for peer in peers]
+    if min(rates) > 0:
+        rev_direction = '样本公司营业收入均同比增长'
+    elif max(rates) < 0:
+        rev_direction = '样本公司营业收入均同比下降'
+    else:
+        rev_direction = '样本公司营业收入均同比持平' if all(value == 0 for value in rates) else '样本公司的营收增速存在分化'
     growth_values = [peer['fields'][field]['calculation'] for peer in peers for field in (revenue, profit)]
     growth = _section('收入增速与增量', (), growth_values, [opening] + ([selection] if sample else []))
     if sample:
@@ -1701,11 +2173,6 @@ def peer_financial_readout(task, facts, calculations):
     bridge = peer_revenue_breakdown(peers, facts, calculations) if scope.get('revenue_bridge') else []
     market_driven, fee_interest_driven, operating_only_driven = [], [], []
     if bridge:
-        def movement(value):
-            if not value:
-                return '持平'
-            return f'{"增加" if value > 0 else "减少"}{abs(value)/Decimal(100000000):.1f}亿元'
-
         fee, interest, investment, fair_value = PEER_REVENUE_COMPONENTS
         paragraphs, references = [], []
         for company in bridge:
@@ -1715,7 +2182,8 @@ def peer_financial_readout(task, facts, calculations):
             if company['operating_only']:
                 operating = amounts[fee]+amounts[interest]
                 share = (operating/company['revenue_delta']*100) if company['revenue_delta'] > 0 and operating > 0 else None
-                copy = (company['name']+'的手续费及佣金净收入'+movement(amounts[fee])+'，利息净收入'+movement(amounts[interest]))
+                copy = (company['name']+'的手续费及佣金净收入'+_rmb_movement(amounts[fee])
+                        +'，利息净收入'+_rmb_movement(amounts[interest]))
                 if share is not None:
                     copy += f'，两项合计占营收增量的{share:.0f}%'
                     if share > 50:
@@ -1729,18 +2197,18 @@ def peer_financial_readout(task, facts, calculations):
                 market_driven.append(company['name'])
             elif company['revenue_delta'] > 0 and operating > max(0, market, company['residual']):
                 fee_interest_driven.append(company['name'])
-            trade = '投资收益和公允价值变动收益合计'+movement(market)
+            trade = '投资收益和公允价值变动收益合计'+_rmb_movement(market)
             if amounts[investment]*amounts[fair_value] < 0:
-                trade += ('。其中投资收益'+movement(amounts[investment])
-                          +'，公允价值变动收益'+movement(amounts[fair_value])+'，两项方向相反')
+                trade += ('。其中投资收益'+_rmb_movement(amounts[investment])
+                          +'，公允价值变动收益'+_rmb_movement(amounts[fair_value])+'，两项方向相反')
             elif company['revenue_delta'] > 0 and max(amounts, key=amounts.get) == fair_value:
                 share = amounts[fair_value]/company['revenue_delta']*100
-                trade += f'。其中公允价值变动收益{movement(amounts[fair_value])}，相当于营收增量的{share:.0f}%'
-            operating_copy = ('的手续费及佣金净收入与利息净收入合计'+movement(operating)
-                              if expanded_broker else '的手续费及佣金净收入'+movement(amounts[fee]))
+                trade += f'。其中公允价值变动收益{_rmb_movement(amounts[fair_value])}，相当于营收增量的{share:.0f}%'
+            operating_copy = ('的手续费及佣金净收入与利息净收入合计'+_rmb_movement(operating)
+                              if expanded_broker else '的手续费及佣金净收入'+_rmb_movement(amounts[fee]))
             message = company['name']+operating_copy+'，'+trade+'。'
             if abs(company['residual']) > abs(company['revenue_delta'])*Decimal('0.1') and company['residual']:
-                message += '上述四项之外的收入项目合计'+movement(company['residual'])+'。'
+                message += '上述四项之外的收入项目合计'+_rmb_movement(company['residual'])+'。'
             paragraphs.append(message)
         contribution = _section('营收增量的业务来源', (), references, paragraphs)
         if expanded_broker:
@@ -1782,12 +2250,21 @@ def peer_financial_readout(task, facts, calculations):
         boundary += '经营现金流还受经营性往来和付款时点影响，量价与渠道贡献需结合各公司分项披露判断。'
         if len(operating) < len(peers):
             boundary += '毛利及现金回流的比较限于披露口径可比的样本。'
-    if not rank_differs:
+    if uniform_rate:
+        conclusion = f'样本公司营业收入均同比{common_reading}。'
+        if rank_differs:
+            conclusion += f'{delta_names}的营收增量最大。'
+    elif latest < 0:
+        conclusion = rev_direction + f'，{rate_names}降幅最小。'
+    elif not rank_differs:
         conclusion = rev_direction + f'，{rate_names}营收增速居样本首位。'
     else:
         conclusion = rev_direction + f'，{rate_names}增速最快，{delta_names}营收增量最大。'
     if separate_basis and len(ranked) > 1:
-        conclusion = f'{rate_names}的营收增速位居可比样本首位。'
+        if uniform_rate:
+            conclusion = f'在营业收入计入证券业务投资损益的样本中，各公司营业收入均同比{common_reading}。'
+        else:
+            conclusion = f'{rate_names}的营收增速位居可比样本首位。'
     elif separate_basis:
         conclusion = rev_direction+'。'
     if expanded_broker:
@@ -1817,6 +2294,97 @@ def peer_financial_readout(task, facts, calculations):
             coverage = dict(sample_source=sample['source_ref'], sample_date=sample['workbook_date'],
                             codes=scope['codes'], periods=scope['periods'])
     return dict(title=title, conclusion=conclusion, sections=sections, risks=[boundary], coverage=coverage)
+
+
+def verified_financial_answer(task, draft, *, gaps=None):
+    """Bind a pure requested readout to fresh original cells, unit proofs and the delivered figures."""
+    from .draft_analysis import analyze
+    from .drafts import normalize_report
+    from .draft_sources import _financial_cell_address, observations
+    from .evidence import current_query_reference
+    from .financial_sources import FINANCIAL_ANSWER_POLICY, direct_financial_scope
+    from .ifind_financial_catalog import definition
+    from .planning import input_fingerprint
+
+    if (type(task.get(FINANCIAL_ANSWER_POLICY)) is not int or task[FINANCIAL_ANSWER_POLICY] != 1
+            or task.get('run_mode') not in ('direct', 'host') or draft.get('origin') != 'data_outline'
+            or task['input_hash'] != input_fingerprint(task)):
+        return None
+    scope = direct_financial_scope(task)
+    if not scope:
+        return None
+    if scope['kind'] == 'research':
+        if gaps is not None:
+            gaps.append('财务读数已按研究问题列示，经营归因或策略判断仍需相应论据和反证。')
+        return None
+    question, = task['questions']
+    facts = observations(task)
+    if fingerprint(facts) != fingerprint(draft.get('facts')):
+        return None
+    records = defaultdict(list)
+    for record in task.get('source_records', []):
+        records[record['id']].append(record)
+    cells = defaultdict(list)
+    references = {}
+    for row in facts:
+        candidates = records[row['artifact_id']]
+        if len(candidates) != 1:
+            continue
+        record, = candidates
+        address = _financial_cell_address(task, row, record)
+        if address not in scope['cells'] or question['id'] not in record.get('question_ids', ()):
+            continue
+        if record['id'] not in references:
+            references[record['id']] = current_query_reference(task, record)
+        if references[record['id']]:
+            dispatch = task['ledger']['dispatches'][record['acquisition']['dispatch_index']]
+            if (dispatch.get('source'), dispatch.get('operation')) == ('ifind', 'basic_data_service'):
+                cells[address].append(row)
+
+    verified = []
+    missing = []
+    for address in sorted(scope['cells']):
+        code, field, period, statement = address
+        rows = cells[address]
+        if len(rows) != 1:
+            reason = '需核对唯一原值及同版取数凭据'
+        elif rows[0].get('unit_reference', {}).get('kind') != 'calibrated_definition':
+            reason = '需核对金额单位及其原件依据'
+        else:
+            row, = rows
+            verified.append(dict(address=list(address), data_ref=row['id'], locator=row['locator'],
+                source=references[row['artifact_id']], raw_value=row['raw_value'], unit=row['unit'],
+                unit_reference=row['unit_reference']))
+            continue
+        metadata = definition(field)
+        basis = next(label for label, value in metadata['supported_report_types'].items() if value == statement)
+        missing.append(f'{code}的{period}报告期{basis}{metadata["name"]}{reason}')
+    if missing:
+        if gaps is not None:
+            gaps.append('；'.join(missing)+'。')
+        return None
+    calculations = analyze(task, facts)['results']
+    if fingerprint(calculations) != fingerprint(draft.get('calculations')):
+        return None
+    expected = normalize_report({}, task, facts)
+    if (not expected.get('conclusion') or any(fingerprint(expected.get(key)) != fingerprint(draft.get(key))
+            for key in ('organization', 'conclusion', 'logics', 'quantity_links'))):
+        return None
+    conclusion = expected['conclusion']
+    links = expected.get('quantity_links', {}).get('conclusion', {}).get('links', [])
+    included = {ident for section in draft.get('logics', []) for ident in section.get('data_refs', [])}
+    included.update(ident for link in links for ident in link.get('data_refs', []))
+    if not all(item['data_ref'] in included for item in verified):
+        return None
+    if '同比' in task['question']:
+        pairs = {(row['code'], row['field']) for row in facts
+                 if any(c['method'] == 'raw_change_v1' and row['id'] in c['data_refs'] for c in calculations)}
+        if not all((code, field) in pairs for code, field, _, _ in scope['cells']):
+            if gaps is not None:
+                gaps.append('所问同比变化仍需可复算的同期原值及有效基数。')
+            return None
+    return dict(version=1, task_id=task['id'], research_version=task['version'], input_hash=task['input_hash'],
+                question_id=question['id'], cells=verified, answer_hash=fingerprint(conclusion))
 
 
 def verified_industry_answer(task, draft):
@@ -2238,6 +2806,175 @@ def verified_etf_answer(task, draft):
                 answer_hash=fingerprint(dict(conclusion=draft['conclusion'], sections=delivered)))
 
 
+def _market_reading_addresses(task, facts, question_id, indicator):
+    from .draft_sources import acquisition_coverage
+    from .hkex_quotes import window_sessions
+    from .hkex_schedule import session_close
+    from .mainland_quotes import close_windows as mainland_windows, window_sessions as mainland_window_sessions
+    from .mainland_schedule import possible_session_day
+    from .market_calendar import (hk_close_available_at_cutoff, mainland_close_available_at_cutoff,
+                                  retained_calendars, stated_close_pairs,
+                                  stated_close_returns, stated_close_window_readout, stated_daily_nav_premiums,
+                                  stated_direct_market_day, stated_market_points, verified_session_window)
+    from .market_series import stated_direct_latest_scopes
+
+    if latest := stated_direct_latest_scopes(task):
+        if any(scope['indicator'] != indicator for scope in latest):
+            return {}
+        coverage = acquisition_coverage(task, facts=facts)
+        scope = coverage.get('stated_latest_observation')
+        scopes = [scope] if scope else coverage.get('stated_latest_observations', [])
+        by_id = {row['id']: row for row in facts}
+        addresses = {}
+        for scope in scopes:
+            readings = scope['current_observation_refs']
+            if (scope['question_id'] != question_id or scope.get('needs_subject') or scope['missing_codes']
+                    or scope.get('unconfirmed_session_codes') or not readings
+                    or set(readings) != set(scope['as_of_by_code'])):
+                return {}
+            for code, ref in readings.items():
+                if ref not in by_id:
+                    return {}
+                addresses[subject_key(code), by_id[ref]['period']] = ref
+        return addresses
+    if indicator == 'close' and (window := stated_close_window_readout(task)):
+        if window['question_id'] != question_id:
+            return {}
+        calendars = retained_calendars(task)
+        domestic = {scope['code'] for scope in mainland_windows(task) if scope['question_id'] == question_id}
+        first, last = window['start'], window['end']
+        addresses = {}
+        for code in window['codes']:
+            if code.endswith('.HK'):
+                if session_close(task, last) is not None and not hk_close_available_at_cutoff(task, last):
+                    return {}
+                days = window_sessions(task, code, first, last, calendars)
+            else:
+                if possible_session_day(task, last) and not mainland_close_available_at_cutoff(task, last.isoformat()):
+                    return {}
+                days = (mainland_window_sessions(task, code, first, last, calendars) if code in domestic else
+                        verified_session_window(code, first, last, calendars))
+            if not days:
+                return {}
+            addresses.update({(subject_key(code), day.isoformat()): None for day in days})
+        return addresses
+    if (indicator != 'close' or not stated_direct_market_day(task) or stated_close_pairs(task) or stated_close_returns(task)
+            or stated_daily_nav_premiums(task)):
+        return {}
+    points = stated_market_points(task)
+    if any(field != 'close' or ident != question_id for _, _, field, ident in points):
+        return {}
+    return {(subject_key(code), day.isoformat()): None for code, day, _, _ in points}
+
+
+def verified_market_close_answer(task, draft):
+    """Complete a literal close-price question only from all of its cited original cells."""
+    return _verified_market_reading(task, draft, 'close')
+
+
+def verified_latest_nav_answer(task, draft):
+    """Complete a latest unit NAV question using its quoted source and valuation date."""
+    from .market_series import NAV_INDICATOR
+
+    return _verified_market_reading(task, draft, NAV_INDICATOR)
+
+
+def _verified_market_reading(task, draft, indicator):
+    from .contracts import ContractError
+    from .draft_sources import observations, validate_stated_source
+    from .drafts import normalize_report
+    from .mainland_quotes import ETF_DAILY, STOCK_DAILY
+    from .event_market import frozen_hk_close_refs
+    from .evidence import current_query_reference
+    from .hkex_quotes import OPERATION as HKEX_CLOSE
+    from .market_calendar import CLOSE_ANSWER_POLICY, stated_close_window_readout
+    from .planning import input_fingerprint
+
+    if (type(task.get(CLOSE_ANSWER_POLICY)) is not int or task[CLOSE_ANSWER_POLICY] != 1
+            or task.get('run_mode') not in ('direct', 'host', 'local_draft')
+            or task.get('research_mode') != 'current' or len(task['questions']) != 1
+            or draft.get('origin') != 'data_outline' or draft.get('readout_gaps')
+            or task['input_hash'] != input_fingerprint(task)):
+        return None
+    question, = task['questions']
+    if (not question['required'] or any(question.get(key) for key in ('dependencies', 'evidence_needs', 'method_needs'))
+            or task.get('calculation_specs')):
+        return None
+    facts = observations(task)
+    targets = _market_reading_addresses(task, facts, question['id'], indicator)
+    if not targets or draft.get('facts') != facts:
+        return None
+    expected = normalize_report({}, task, facts, retained_data_only=task['run_mode'] == 'local_draft')
+    if any(expected.get(key) != draft.get(key) for key in ('conclusion', 'organization', 'logics', 'quantity_links')):
+        return None
+    links = expected.get('quantity_links', {}).get('conclusion', {}).get('links', ())
+    cited = dict.fromkeys(link['data_refs'][0] for link in links
+                         if not link['calculation_refs'] and len(link['data_refs']) == 1)
+    by_id = {row['id']: row for row in facts}
+    window_readout = indicator == 'close' and stated_close_window_readout(task)
+    if window_readout:
+        if window_readout['includes_interval_return']:
+            covered = {subject_key(by_id[link['data_refs'][0]]['code']) for link in links
+                       if link.get('kind') == 'series_change' and link['data_refs'][0] in by_id}
+            if {code for code, _ in targets} != covered:
+                return None
+        # The compact conclusion cites endpoints; all daily cells are in the data appendix.
+        cited.update(dict.fromkeys(by_id))
+    records = defaultdict(list)
+    for record in task.get('source_records', ()):
+        records[record['id']].append(record)
+    close_price = indicator == 'close'
+    dated_hk_targets = close_price and any(code.endswith('.HK') and ref is None for (code, _), ref in targets.items())
+    hk_refs = (frozen_hk_close_refs(dict(task, task_id=task['id'], research_version=task['version']), facts)
+               if dated_hk_targets else set())
+    valid_fields = {'close'} if close_price else {indicator, 'unit_nav'}
+    valid_sources = ({('ifind', 'cmd_history_quotation'), ('official', HKEX_CLOSE),
+                      ('official', ETF_DAILY), ('official', STOCK_DAILY),
+                      ('tinyshare', 'daily'), ('tinyshare', 'fund_daily')} if close_price else
+                     {('ifind', 'date_sequence'), ('official', 'etf_pcf')})
+    references = {}
+    cells = {}
+    for ref in cited:
+        if not (row := by_id.get(ref)):
+            continue
+        address = subject_key(row['code']), row['period']
+        # A latest reading already names its exact source cell. A literal
+        # Hong Kong date uses the separate exchange-date and HKD binding.
+        dated_hk = close_price and address[0].endswith('.HK') and targets.get(address) is None
+        if (address not in targets or targets[address] not in (None, ref)
+                or row['field'] not in valid_fields or row.get('value') is None or not row.get('unit_reference')
+                or row['value'] <= 0 or (dated_hk and row['id'] not in hk_refs)):
+            continue
+        candidates = records[row['artifact_id']]
+        if len(candidates) != 1:
+            continue
+        record, = candidates
+        if ((record['source'], record['operation']) not in valid_sources
+                or question['id'] not in record.get('question_ids', ())):
+            continue
+        if record['id'] not in references:
+            try:
+                validate_stated_source(task, record['source'])
+            except ContractError:
+                references[record['id']] = None
+            else:
+                references[record['id']] = current_query_reference(task, record)
+        if reference := references[record['id']]:
+            if window_readout and address in cells:
+                old = by_id[cells[address]['data_ref']]
+                if (_value_key(old) != _value_key(row) or
+                        (window_close_unit(old) or old['unit']) != (window_close_unit(row) or row['unit'])):
+                    return None
+                continue
+            cells[address] = dict(data_ref=row['id'], code=row['code'], day=row['period'], unit=row['unit'],
+                                  raw_value=row['raw_value'], locator=row['locator'], source=reference)
+    if set(cells) != set(targets):
+        return None
+    return dict(version=1, task_id=task['id'], research_version=task['version'], input_hash=task['input_hash'],
+                question_id=question['id'], cells=list(cells.values()),
+                answer_hash=fingerprint(expected['conclusion']))
+
+
 def _family(row, record, legacy_statements):
     operation = record.get('operation')
     field = analysis_field(row)
@@ -2246,7 +2983,8 @@ def _family(row, record, legacy_statements):
         return 'financial'
     if operation == 'edb_service' and field == 'value' and row.get('axis_role') == 'time':
         return 'economic'
-    if operation in SERIES_OPERATIONS and field in SERIES_FIELDS and row.get('axis_role') == 'time':
+    dated_hkex = (row.get('hk_dated_close') or row.get('hk_close_window')) and operation == 'hkex_mainboard_day_close'
+    if (operation in SERIES_OPERATIONS or dated_hkex or row.get('mainland_close_window')) and field in SERIES_FIELDS and row.get('axis_role') == 'time':
         return 'series'
     return None
 
@@ -2276,7 +3014,8 @@ def _changes(calculations, groups, eligible, stated_codes):
     return changes
 
 
-def _claim(content, key, days, changes, records, *, financial_level, legacy_statements, index_name=None):
+def _claim(content, key, days, changes, records, *, financial_level, legacy_statements, index_name=None,
+           exact_index_points=False):
     family, code, field = key
     if family == 'financial' and financial_level:
         readings = [day for day, rows in days.items() if any(row['value'] is not None for row in rows)]
@@ -2289,7 +3028,7 @@ def _claim(content, key, days, changes, records, *, financial_level, legacy_stat
             days = {end: days[end]}
     if any(len({_value_key(row) for row in rows}) > 1 for rows in days.values()):
         return None
-    if len({(row['series_basis'], row['unit']) for rows in days.values() for row in rows}) != 1:
+    if len({_market_comparison_basis(row) for rows in days.values() for row in rows}) != 1:
         return None
     end = max(day for day, rows in days.items() if rows[0]['value'] is not None)
     row = days[end][0]
@@ -2325,13 +3064,18 @@ def _claim(content, key, days, changes, records, *, financial_level, legacy_stat
             lead = label.replace(':', '') + '两期读数' + comparison
         else:
             head = f'{start}至{end}，{code}'
-            lead = label + '两期读数' + comparison
+            if row.get('hk_close_window') or row.get('mainland_close_window'):
+                basis = '人民币' if row.get('currency') == 'RMB' else '港元'
+                head += f'以{basis}计，'
+                lead = label + {'上升': '区间上涨', '下降': '区间下跌', '变化': '区间涨跌幅为'}[comparison]
+            else:
+                lead = label + '两期读数' + comparison
         link = dict(kind=kind, data_refs=calc['data_refs'], calculation_refs=[calc['id']],
                     calculation_hash=fingerprint(calc))
         suffix = '，以两端单位一致为前提' if family == 'series' and calc['conditional_equal_scale'] else ''
         return head, lead, number, suffix, link
 
-    reading = observation_presentation(row)
+    reading = observation_presentation(row, exact_index_points=exact_index_points)
     value = reading['value']
     unit = reading['unit']
     if family == 'filing':
@@ -2611,7 +3355,8 @@ def retained_readout(task, rows, calculations, *, nav_readings=(), index_names=N
             if not available:
                 continue
             point = _claim(content, key, {day:available}, (), records, financial_level=financial_level,
-                           legacy_statements=legacy_statements, index_name=(index_names or {}).get(code))
+                           legacy_statements=legacy_statements, index_name=(index_names or {}).get(code),
+                           exact_index_points=True)
             if point:
                 exact_by_code[key[1]].append((key, point))
                 date_key = (code, day.isoformat())

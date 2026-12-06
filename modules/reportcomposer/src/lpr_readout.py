@@ -1,6 +1,7 @@
 """Loan benchmark research backed by the current task's two monthly releases."""
 
 from decimal import Decimal, ROUND_HALF_UP
+import re
 
 from .contracts import fingerprint
 from .lpr_rates import FIELD, NAMES, direct_scope
@@ -16,10 +17,10 @@ def _date(day):
     return f'{year}年{month}月{date}日'
 
 
-def _change(value):
+def _change(value, *, explicit_bp=False):
     delta = Decimal(value)
     if not delta:
-        return '持平'
+        return '变动0个基点' if explicit_bp else '持平'
     return ('上调' if delta > 0 else '下调') + _decimal(abs(delta)) + '个基点'
 
 
@@ -31,7 +32,7 @@ def _display_margin(row):
     return f'{Decimal(row["raw_value"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)}%'
 
 
-def lpr_readout(task, facts, calculations):
+def lpr_readout(task, facts, calculations, *, legacy_zero=False):
     from .knowledge import ResearchKnowledge
     from .publication_content import requested_strategy_count
 
@@ -50,10 +51,13 @@ def lpr_readout(task, facts, calculations):
     latest_levels = '、'.join(f'{name}{_decimal(current[tenor]["raw_value"])}%'
                              for tenor, name in NAMES.items() if tenor in current)
     held = full and all(Decimal(calc['exact']) == 0 for calc in moves.values())
+    explicit_bp = not legacy_zero and bool(re.search(r'基点|(?<![A-Za-z])bps?(?![A-Za-z])', task['question'], re.I))
     lead = '两期限报价维持不变，' if held else '报价为'
+    if held and explicit_bp:
+        lead = '两期限报价较上期的变动均为0个基点，'
     conclusion = f'{_date(current_date)}公布的LPR{lead}{latest_levels}。'
     if full and not held:
-        conclusion += '较上期，' + '，'.join(f'{name}{_change(moves[tenor]["exact"])}'
+        conclusion += '较上期，' + '，'.join(f'{name}{_change(moves[tenor]["exact"], explicit_bp=explicit_bp)}'
                                               for tenor, name in NAMES.items()) + '。'
     sections, risks = [], []
 
@@ -157,13 +161,22 @@ def verified_lpr_answer(task, draft):
     used = [row for row in facts if row.get('field') in fields]
     if used != [row for row in draft['facts'] if row.get('field') in fields]:
         return None
-    report = lpr_readout(task, used, current_analysis(task, facts)['results'])
+    calculations = current_analysis(task, facts)['results']
+    report = lpr_readout(task, used, calculations)
+    # A frozen answer carries its original conclusion hash. Reproduce its
+    # wording only when that exact historical conclusion is still bound.
+    archived = task['questions'][0].get('lpr_answer')
+    legacy = (report and report['conclusion'] != draft['conclusion'] and isinstance(archived, dict)
+              and (task.get('delivery') or {}).get('version') == task['version'])
+    if legacy:
+        report = lpr_readout(task, used, calculations, legacy_zero=True)
     fields = ('title', 'analysis', 'detail_analysis', 'data_refs', 'source_refs', 'calculation_refs', 'knowledge_refs')
     if not report or report['gaps'] or report['conclusion'] != draft['conclusion'] or report['risks'] != draft['risks']:
         return None
     expected = [{key: row[key] for key in fields} for row in report['sections']]
     if [{key: row.get(key) for key in fields} for row in draft['logics']] != expected:
         return None
-    return dict(version=1, task_id=task['id'], research_version=task['version'], input_hash=task['input_hash'],
-                question_id=scope['question_id'], facts_hash=fingerprint(used),
-                answer_hash=fingerprint(dict(conclusion=report['conclusion'], sections=expected)))
+    answer = dict(version=1, task_id=task['id'], research_version=task['version'], input_hash=task['input_hash'],
+                  question_id=scope['question_id'], facts_hash=fingerprint(used),
+                  answer_hash=fingerprint(dict(conclusion=report['conclusion'], sections=expected)))
+    return answer if not legacy or answer == archived else None

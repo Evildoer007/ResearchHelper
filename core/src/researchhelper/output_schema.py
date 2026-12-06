@@ -425,7 +425,7 @@ def _planned_request_schemas(task, selected_contract=None):
                 selection[SERIES_PARAMETER_BINDING] = dict(version=1, fields=fields)
             references = array_schema(_identifier_schema())
             if selected_contract is not None:
-                ids = contract.get('question_ids', [])
+                ids = tool.get('question_ids', contract.get('question_ids', []))
                 references = (dict(array_schema({'type': 'string', 'enum': ids}), minItems=1)
                               if ids else dict(array_schema(_identifier_schema()), maxItems=0))
             fields={'id': _identifier_schema(),

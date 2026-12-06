@@ -245,9 +245,10 @@ class TinyshareDraftHandoffTests(unittest.TestCase):
         self.assertEqual(fingerprint(self.archive.get(old['id'],1)),original)
 
     def test_financial_visuals_share_registered_calculations_and_comparability_note(self):
+        from lxml import html
         from researchhelper.drafts import compose,normalize_report,source_binding
-        from researchhelper.draft_visuals import _validated,planned_figures
-        from researchhelper.publication_content import reader_notes
+        from researchhelper.draft_visuals import _validated
+        from researchhelper.report_designer import design
         prior=parameters('income',period='20241231');prior['start_date']='20250101'
         row=financial_row('20241231',revenue=100,oper_cost=50,n_income=10)
         row.update(ann_date='20250415',f_ann_date='20250415')
@@ -258,14 +259,26 @@ class TinyshareDraftHandoffTests(unittest.TestCase):
             data_refs=[r['id'] for r in facts],calculation_refs=[r['id'] for r in self.task['draft_analysis']['results']])]),self.task,facts)
         self.task['draft_report']=dict(report,facts=facts,calculations=self.task['draft_analysis']['results'],source_binding=source_binding(self.task))
         content=compose(self.task);before=fingerprint(content)
-        self.assertEqual(len(_validated(content)),7)
-        notes=reader_notes(content);self.assertTrue(any('金额单位尚未确认' in note for note in notes))
-        figures=planned_figures(content,report_profile='standard')
-        self.assertTrue(any(f.get('field')=='financial_comparison' and f.get('unit')=='%' for f in figures))
-        self.assertFalse(any(f.get('field') in ('revenue','oper_cost','n_income') and f.get('unit') in ('',None,'原值','接口原值','原始单位待核对') for f in figures))
+        verified = _validated(content)
+        self.assertEqual(len(verified),7)
+        self.assertTrue(all(item['conditional_equal_scale'] for item in verified))
+        changes = {item['id']:item for item in verified if item['method']=='raw_change_v1'}
+        self.assertEqual([item['display'] for item in changes.values()],['20.00']*3)
+        for profile in ('standard','detailed'):
+            with self.subTest(profile=profile):
+                result = design(content,ROOT,profile=profile)
+                chart, = result['document']['visual_sources'].values()
+                self.assertEqual((chart['field'],chart['unit']),('financial_comparison','%'))
+                self.assertEqual(set(chart['calculation_refs']),set(changes))
+                self.assertEqual(set(chart['data_refs']),{ref for item in changes.values() for ref in item['data_refs']})
+                tree=html.document_fromstring(result['html'])
+                risk=tree.get_element_by_id('risk')
+                condition='若计量单位不一致' if profile=='standard' else '跨期比较以单位一致为前提'
+                self.assertIn(condition,risk.text_content())
+                self.assertFalse(risk.xpath('following-sibling::*[not(self::footer)]'))
         self.assertEqual(fingerprint(content),before)
 
-    def test_engine_saves_both_report_profiles_with_actual_charts_and_raw_dataset(self):
+    def test_engine_saves_both_profiles_with_two_linked_prices_and_raw_dataset(self):
         from lxml import html
         from researchhelper.report_designer import design
         self.source();self.source('income');self.archive.save(self.task)
@@ -281,9 +294,19 @@ class TinyshareDraftHandoffTests(unittest.TestCase):
             tree=html.document_fromstring(design(content,ROOT,profile=profile)['html'])
             document=json.loads(tree.get_element_by_id('rh-publication-document').text)
             self.assertEqual(document['template']['id'],'report-'+profile)
-            self.assertEqual(len(document['dataset']['rows']),9)
-            self.assertTrue(tree.xpath('//*[@data-echart] | //*[contains(@class,"chart")]'))
-            self.assertIn('千元',tree.text_content())
+            rows=document['dataset']['rows']
+            self.assertEqual(len(rows),9)
+            self.assertEqual([row[2:] for row in rows if row[1]=='成交额'],[
+                ['20261029',12000,'千元','Tinyshare'],['20261030',15000,'千元','Tinyshare']])
+            logic=tree.get_element_by_id('logic-1')
+            self.assertFalse(logic.xpath('.//figure'))
+            links=logic.xpath('.//a[@data-inspection-observation]')
+            self.assertEqual([node.text_content() for node in links],['100.125','110.1375'])
+            for link,day in zip(links,('2026-10-29','2026-10-30'),strict=True):
+                target=tree.get_element_by_id(link.get('href')[1:])
+                ref=link.get('data-inspection-observation')
+                expected=[CODE,'收盘价',day,link.text_content(),'元']
+                self.assertEqual(target.xpath('.//tr[@data-observation-id=$ref]/td/text()',ref=ref),expected)
         self.assertEqual(len(done['source_records']),2)
 
 

@@ -1,16 +1,14 @@
 """One known-complete address resubmission; no numeric or source repair."""
 import copy
-import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock,patch
 
-from tests import ROOT
+from tests import test_original_interval_context
 from researchhelper.contracts import ContractError,budget,charge,fingerprint
 from researchhelper.engine import ResearchAgent
-from researchhelper.output_schema import (object_schema,array_schema,
-    registered_literal_choice_issues,original_span_output_schema)
-from tests.probe_etf_extraction_context import payload_for
+from researchhelper.output_schema import (StructuredOutputError, object_schema, array_schema,
+    _original_span_choices, original_span_output_schema, registered_literal_choice_issues)
 
 POLICY='original_literal_choice_recovery_version'
 PATH='$.selections[*].number_reference.literal_ref'
@@ -104,12 +102,24 @@ class LiteralChoiceRecoveryTests(unittest.TestCase):
             dict(schema_issues=[]),dict(schema_issues=[dict(path=PATH,code='enum_mismatch',value='unknown')])):
             self.assertIsNone(registered_literal_choice_issues(self.schema,dict(d,**changes)))
 
-    def test_actual_closed_failure_identified_without_reopening_or_approving(self):
-        path=ROOT/'result/acceptance/one-sentence-research-f_u3gj2f/task.json';raw=path.read_bytes()
-        task=json.loads(raw);schema=original_span_output_schema(task,payload_for(task)['untrusted_sources'])
-        event=next(e for e in task['ledger']['dispatches'] if e.get('research_phase')=='extract')
-        self.assertEqual(event['output_schema_hash'],fingerprint(schema))
-        self.assertEqual(registered_literal_choice_issues(schema,event['structured_output_diagnostic']),
-            [dict(path=PATH,code='enum_mismatch')])
-        self.assertEqual(task['status'],'部分完成');self.assertEqual(task['evidence'],[])
-        self.assertEqual(path.read_bytes(),raw)
+
+class LiteralSchemaDiagnosticTests(unittest.TestCase):
+    def test_actual_selector_rejects_an_unregistered_literal_without_adopting_it(self):
+        fixture = test_original_interval_context.OriginalIntervalContextTests()
+        fixture.task = test_original_interval_context.prepare_interval_fixture(
+            policies=('method_literal_address_version',))
+        fixture.views = fixture.task['reasoning_state']['reading']['bundle']['views']
+        fixture.choices = _original_span_choices(fixture.task, fixture.views)
+        fixture.schema = original_span_output_schema(fixture.task, fixture.views)
+        before = fingerprint((fixture.task, fixture.views, fixture.schema))
+        valid = fixture.decode()
+        self.assertEqual((valid['raw_value'], valid['raw_unit']), (0.15, '%'))
+        invalid = fixture.wire()
+        invalid['selections'][0]['number_reference']['literal_ref'] = 'n1_9999'
+        with self.assertRaises(StructuredOutputError) as caught:
+            fixture.decode(invalid)
+        self.assertEqual(registered_literal_choice_issues(fixture.schema, caught.exception.diagnostic),
+                         [dict(path=PATH, code='enum_mismatch')])
+        self.assertEqual(fixture.task['evidence'], [])
+        self.assertEqual(fixture.task['calculations'], [])
+        self.assertEqual(fingerprint((fixture.task, fixture.views, fixture.schema)), before)

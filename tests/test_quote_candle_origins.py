@@ -112,7 +112,8 @@ def verify_quote_page(page, replay, profile, *, baseline=False):
         assert (len({row['artifact_id'] for row in expected[1]}) == 2) == (version in (2, 3))
     else:
         assert not candles, f'Version {version} used a candle with mixed quote origins'
-        assert len(charts) == 4
+        assert 1 <= len(charts) <= 2
+        assert len({chart['field'] for chart in charts}) == len(charts)
         for chart in charts:
             field = chart['field']
             expected = sorted((fact['period'], fact['value'], fact['id']) for fact in facts if fact['field'] == field)
@@ -142,9 +143,8 @@ def test_partial_quote_refresh_retains_values_without_mixing_candle_origins():
             agent.close_runtime()
 
 
-@pytest.mark.parametrize('case,has_candle', [('complete',True), ('flat',True), ('missing',False),
-                                            ('mixed',False), ('outside_range',False)])
-def test_single_session_presents_only_same_row_ohlc(tmp_path,case,has_candle):
+@pytest.mark.parametrize('case', ['complete','flat','missing','mixed','outside_range'])
+def test_single_session_keeps_the_input_prices_without_a_one_candle_chart(tmp_path,case):
     with patch.object(socket.socket,'connect',side_effect=AssertionError('No network')):
         agent=ResearchAgent(ResearchArchive(tmp_path),ROOT,offline=True,require_argument_support=True,draft_first=True)
         try:
@@ -167,19 +167,11 @@ def test_single_session_presents_only_same_row_ohlc(tmp_path,case,has_candle):
             for profile in ('standard','detailed'):
                 paper=html.document_fromstring(render_html(report['content'],ROOT,profile=profile))
                 document=json.loads(paper.get_element_by_id('rh-publication-document').text)
-                charts=list(document['visual_sources'].values())
-                assert len(charts)==int(has_candle)
-                assert len(document['dataset']['rows'])==len(actual)
-                if not has_candle:
-                    continue
-                spec=charts[0];data=spec['auto_visual']['data']
-                assert spec['auto_visual']['scheme']=='candlestick' and data['labels']==[day]
-                by_field={row['field']:row for row in actual}
-                ordered=[by_field[field] for field in ('open','close','low','high')]
-                assert data['values']==[[row['value'] for row in ordered]]
-                assert spec['point_refs']==[[row['id'] for row in ordered]]
-                links=paper.xpath('//main//a[@data-chart-observation]')
-                assert [link.text for link in links]==[by_field[key]['raw_value'] for key in ('open','high','low','close')]
-                assert {link.get('data-chart-observation') for link in links}=={row['id'] for row in ordered}
+                assert all(chart['auto_visual']['scheme'] != 'candlestick'
+                           for chart in document['visual_sources'].values())
+                readings = document['dataset']['rows']
+                assert len(readings) == len(actual)
+                assert {tuple(row[:4]) for row in readings} == {
+                    (fact['code'], fact['label'], fact['period'], fact.get('raw_value', fact['value'])) for fact in actual}
         finally:
             agent.close_runtime()

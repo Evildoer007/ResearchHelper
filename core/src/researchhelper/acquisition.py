@@ -597,6 +597,108 @@ def navigation_progress(task):
     return progress
 
 
+def initial_planning_sources(task, ifind_credentials, tinyshare_credentials=None):
+    """Map each independently authorized source to the questions it can use."""
+    from .draft_sources import _unquoted_local_scope, validate_stated_source
+    from .settings import ifind_credential_field
+    from .subject_scope import scope_question
+
+    # An unspecified configuration denotes a capability-only planner, as used
+    # by callers that supply their own adapter. The App supplies its settings.
+    candidates = ['ifind'] if ifind_credentials is None or ifind_credential_field(ifind_credentials) else []
+    if (tinyshare_credentials and tinyshare_credentials.get('token') and re.search(
+            r'(?:使用|通过|来自|用|以|从)\s*Tinyshare|Tinyshare(?:的)?(?:行情|接口|数据)',
+            _unquoted_local_scope(scope_question(task)), re.I)):
+        candidates.append('tinyshare')
+    if task.get('official_channels_version') == 1:
+        candidates.append('official')
+    questions = [q['id'] for q in task['questions']]
+    sources = {}
+    for source in candidates:
+        try:
+            validate_stated_source(task, source)
+        except ContractError:
+            continue
+        allowed = [question for question in questions if not supplement_request_blocked(task, source, [question])]
+        if allowed:
+            sources[source] = allowed
+    return sources
+
+
+def scope_planning_tools(contract, sources):
+    """Apply question-specific source permissions to the registered tools."""
+    questions = contract.get('question_ids')
+    if questions is None:
+        questions = list(dict.fromkeys(question for refs in sources.values() for question in refs))
+    tools = []
+    for tool in contract['tools']:
+        allowed = set(sources.get(tool['source'], []))
+        declared = tool.get('question_ids', questions)
+        refs = [question for question in questions if question in allowed and question in declared]
+        if not refs:
+            continue
+        if refs == questions and 'question_ids' not in tool:
+            tools.append(tool)
+            continue
+        scoped = copy.deepcopy(tool)
+        scoped['question_ids'] = refs
+        for example in [scoped.get('example'), *scoped.get('examples', [])]:
+            if isinstance(example, dict) and any(ref not in refs for ref in example.get('question_ids', [])):
+                example.pop('question_ids')
+        tools.append(scoped)
+    available = {question for tool in tools for question in tool.get('question_ids', questions)}
+    return dict(contract, tools=tools, question_ids=[question for question in questions if question in available])
+
+
+def planning_tool_scopes(contract):
+    return {(tool['source'], tool['operation']): tool.get('question_ids', contract['question_ids'])
+            for tool in contract['tools']}
+
+
+def planning_request_allowed(request, tool_scopes):
+    if not isinstance(request, dict):
+        return False
+    source, operation = request.get('source', 'ifind'), request.get('operation')
+    if not isinstance(source, str) or not isinstance(operation, str):
+        return False
+    refs = request.get('question_ids')
+    scope = tool_scopes.get((source, operation), [])
+    return (isinstance(refs, list) and bool(refs)
+            and all(isinstance(ref, str) and ref in scope for ref in refs))
+
+
+def can_replan_after_rejection(task, prior_sources, dispatch_offset, ifind_credentials, tinyshare_credentials=None):
+    """Continue within budget only if a confirmed rejection left a required branch."""
+    from .reasoning import permission_rejection_scope
+
+    required = {question['id'] for question in task['questions'] if question.get('required', True)}
+
+    def required_scopes(sources):
+        return {source: allowed for source, refs in sources.items() if (allowed := required.intersection(refs))}
+
+    prior_sources = required_scopes(prior_sources)
+    remaining = required_scopes(initial_planning_sources(task, ifind_credentials, tinyshare_credentials))
+    if not remaining or remaining == prior_sources:
+        return False
+    for event in task['ledger']['dispatches'][dispatch_offset:]:
+        failed = event.get('source')
+        if event.get('kind') != 'data_requests' or failed not in prior_sources:
+            continue
+        if ((failed, event.get('http_status'), event.get('supplier_rejection_category'))
+                == ('ifind', 401, 'authentication_failed') and set(remaining) == {'official'}):
+            from .market_calendar import stated_direct_market_day
+
+            # Narrow quotation requests already try any applicable fixed
+            # public route. Another model plan cannot repair authentication.
+            return not stated_direct_market_day(task, for_report=True)
+        if (event.get('http_status'), event.get('supplier_rejection_category')) != (403, 'permission_denied'):
+            continue
+        affected = permission_rejection_scope(task, event)
+        if affected is not None and any(source != failed and set(refs) - affected for source, refs in remaining.items()):
+            return True
+    return False
+
+
 def complete_initial_acquisition(engine, task):
     if (task.get('run_mode') != 'model' or task.get('intent') == DOCUMENT_CONTENT_INTENT
             or engine.offline or engine._active_supplement(task)):
@@ -626,6 +728,10 @@ def complete_initial_acquisition(engine, task):
         binding['source_request_fields_version']=1
     state = task.setdefault('reasoning_state', {}).setdefault('acquisition', {
         'version': 1, 'binding': binding, 'decisions': [], 'status': 'ready'})
+
+    public_navigation = task.get('official_channels_version') == 1
+    ifind = engine.source_credentials.get('ifind', {})
+    tinyshare = engine.source_credentials.get('tinyshare')
 
     def stop(reason):
         state.update(status='stopped', stop_reason=reason)
@@ -669,20 +775,14 @@ def complete_initial_acquisition(engine, task):
                 else '提取、分析复核及交付')
             stop('剩余模型额度需用于'+stages+'，保留已取得资料与实际缺口')
             return
-        questions = [q['id'] for q in task['questions'] if q['required']]
-        if supplement_request_blocked(task, 'ifind', questions):
-            stop('来源已遇到授权权限失败，不继续派发或换源')
+        permitted_sources = initial_planning_sources(task, ifind, tinyshare)
+        if not permitted_sources:
+            stop('本任务没有可派发的数据来源。核对独立凭据、授权与指定来源限制')
             return
         ledger = task['ledger']
         if (not engine._reasoning_available(task)
                 or ledger['used']['data_requests'] >= ledger['limits']['data_requests']):
             stop('全局研究预算不足，保留交付预留')
-            return
-        has_ifind_credentials = any(engine.source_credentials.get('ifind', {}).get(key)
-                                    for key in ('access_token', 'refresh_token'))
-        public_navigation = task.get('official_channels_version') == 1
-        if not has_ifind_credentials and not public_navigation:
-            stop('未配置本任务可用的iFinD来源')
             return
         before = navigation_progress(task)
         source_hash = fingerprint(original_sources(task))
@@ -690,11 +790,6 @@ def complete_initial_acquisition(engine, task):
         source_contract = copy.deepcopy(source_contract)
         # Dispatch is authorized by the registered source/operation pair, not
         # an unqualified operation name. This does not enable vendor fallback.
-        permitted_sources = {'ifind'}
-        if public_navigation:
-            permitted_sources.add('official')
-            if not has_ifind_credentials:
-                permitted_sources.discard('ifind')
         source_contract['tools'] = [tool for tool in source_contract.get('tools', [])
                                    if tool.get('source') in permitted_sources]
         financial_methods = any(set(FINANCIAL_PERIOD_METHODS).intersection(question.get('method_needs', []))
@@ -702,7 +797,7 @@ def complete_initial_acquisition(engine, task):
         explicit_query_scope = any(question.get('evidence_need_scopes') for question in task['questions'])
         method_policy = type(task.get('method_source_coverage_version')) is int and task['method_source_coverage_version'] == 1
         pending_methods = coverage.get('pending_method_inputs', []) if method_policy else []
-        if (financial_methods and not explicit_query_scope and not method_policy
+        if ('ifind' in permitted_sources and financial_methods and not explicit_query_scope and not method_policy
                 and task.get('structured_source_priority_version') != 1):
             # Registered finance endpoints are raw-only: they cannot supply
             # the audited unit/scope required by these methods. Fetch the
@@ -726,16 +821,22 @@ def complete_initial_acquisition(engine, task):
                 source_contract['tools'] = original_navigation_tools(task, source_contract['tools'])
             source_contract['acquisition_priority'] = dict(version=3, pending_method_inputs=copy.deepcopy(pending_methods),
                 financial_approval=False, reason='必要方法仍缺少可用的输入或口径来源。先完成对应来源路径，不能以已有价格代替官方净值或财务口径；原始日期序列不等于可计算输入，不重复已经就绪的行情。')
-        source_contract['tools'] = _structured_navigation_tools(task, source_contract['tools'])
+        if 'ifind' in permitted_sources:
+            source_contract['tools'] = _structured_navigation_tools(task, source_contract['tools'])
         if coverage.get('pending_economic_question_ids'):
             source_contract['acquisition_priority'] = dict(version=4,
                 pending_economic_question_ids=coverage['pending_economic_question_ids'],
                 financial_approval=False,
                 reason='本任务已搜索到EDB目录，但尚未取得对应业务序列。先核对实际候选并取所需窗口；已有其他原件不能代替这一步，不重复目录搜索或新增无关原件。')
-        available_requests = {(tool['source'], tool['operation'])
-                              for tool in source_contract.get('tools', [])}
-        available_operations = {operation for _, operation in available_requests}
         source_contract, navigation_questions = navigation_question_projection(task, source_contract, coverage)
+        source_contract = scope_planning_tools(source_contract, permitted_sources)
+        available_requests = planning_tool_scopes(source_contract)
+        if not available_requests:
+            stop('当前尚缺来源的问题没有适用的已登记请求')
+            return
+        available_operations = {operation for _, operation in available_requests}
+        navigation_questions = [question for question in navigation_questions
+                                if question['id'] in source_contract['question_ids']]
         payload = {'question': task['question'], 'questions': navigation_questions,
             'objects': task['objects'], 'cutoff': task['cutoff'],
             'data_request_contract': source_contract,
@@ -793,11 +894,11 @@ def complete_initial_acquisition(engine, task):
                 entry['status'] = 'stopped'
                 stop(proposed['stop_reason'])
                 return
-            needs = proposed['data_requests']
-            if any(not isinstance(need, dict) or not isinstance(need.get('source', 'ifind'), str)
-                   or not isinstance(need.get('operation'), str) or
-                   (need.get('source', 'ifind'), need.get('operation')) not in available_requests for need in needs):
+            needs = [need for need in proposed['data_requests'] if planning_request_allowed(need, available_requests)]
+            if not needs:
                 raise ContractError('初次导航只允许已登记且前置条件满足的来源与操作组合')
+            if len(needs) != len(proposed['data_requests']):
+                entry['out_of_scope_request_count'] = len(proposed['data_requests']) - len(needs)
             validate_navigation_question_scope(task, needs, coverage, source_contract.get('question_ids', []))
             validate_plan(task, {'questions': question_specs(task), 'data_requests': needs, 'calculations': []})
             if receipt.get('acquisition_rules_version', 1) >= 2:
@@ -817,6 +918,7 @@ def complete_initial_acquisition(engine, task):
             if task.get('acquisition_reading_intent_version')==1:
                 entry['reading_intent_hash']=fingerprint(dict(binding=entry['binding'],data_requests=entry['data_requests']))
             engine._save_model_checkpoint(task)
+            dispatch_offset = len(ledger['dispatches'])
             if type(task.get('progressive_financial_acquisition_version')) is int and task['progressive_financial_acquisition_version'] == 1:
                 batch_result = engine._acquire_sources(task, needs, yield_on_readable_financial=True)
                 if batch_result and batch_result.get('deferred_request_ids'):
@@ -830,6 +932,11 @@ def complete_initial_acquisition(engine, task):
                 progress=[len(new - old) for old, new in zip(before, after)])
             engine._save_model_checkpoint(task)
             if not any(entry['progress']):
+                # A confirmed rejection can narrow the next model decision to
+                # independently allowed public sources. This never retries the
+                # rejected provider or extends the task's dispatch budget.
+                if can_replan_after_rejection(task, permitted_sources, dispatch_offset, ifind, tinyshare):
+                    continue
                 reason = ('未增加已核验映射、目录候选、可提取原件或明确新检索覆盖，不重复导航'
                     if task.get('catalogue_search_navigation_version') == 1 else
                     '未增加已核验映射、可下载目录候选或可提取原件，不重复导航')

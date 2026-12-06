@@ -44,6 +44,23 @@ test('original validation checks decoded bytes and accepts a retained empty file
   assert.equal((await recoveryBytes(empty)).length, 0);
 });
 
+test('a correction accompanies its saved version and leaves both report files intact', async () => {
+  const reason = '第1版比较期间应为上半年。';
+  const createdAt = '2026-11-21T10:00:00+08:00';
+  const second = {...report, version: 2, content: {...report.content, research_version: 2}};
+  const {reports, originals} = recoveryEntries({...backup, reports: [
+    {...report, corrections: [[reason, createdAt], ['无时间记录'], [' ', createdAt]]}, second,
+  ]});
+  assert.equal(reports[0].corrections.length, 1);
+  assert.equal(reports[0].corrections[0].reason, reason);
+  assert.equal(reports[0].corrections[0].created_at, createdAt);
+  assert.equal(reports[1].corrections.length, 0);
+  assert.equal(originals[0].corrections, undefined);
+  for (const record of reports) {
+    assert.deepEqual(Buffer.from(await recoveryBytes(record)), Buffer.from(html));
+  }
+});
+
 test('previous task backups preserve standard, detailed and embedded material files', async () => {
   const source = {name: '历史资料.md', hash: hash(original), original_base64: original.toString('base64')};
   const old = {...task, report_html: html, report_detailed_html: html + '\\n',

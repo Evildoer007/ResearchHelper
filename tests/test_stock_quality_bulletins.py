@@ -240,6 +240,46 @@ def test_summary_amounts_share_the_header_unit_and_percent_column(tmp_path, curr
         agent.close_runtime()
 
 
+@pytest.mark.parametrize(('prior_profit', 'reading'), [
+    ('-1,000', '归母净利润由上年同期亏损100万元转为盈利50万元'),
+    ('0', '归母净利润由上年同期的0万元变动至50万元'),
+])
+def test_partial_report_keeps_profit_readings_when_yoy_is_unavailable(tmp_path, prior_profit, reading):
+    def parse(*args, **kwargs):
+        material = _parse(True)(*args, **kwargs)
+        summary = material['parts'][0]
+        summary['text'] = (summary['text']
+            .replace('营业收入（千元） 1,200,000 1,000,000 20.00%\n', '')
+            .replace('净利润（千元） 120,000 110,000 9.09%', f'净利润（人民币千元） 500 {prior_profit} 不适用')
+            .replace('经营活动产生的现金流量净额（千元） 165,000 160,000 3.13%\n', ''))
+        material['parts'] = [summary]
+        return material
+
+    archive = ResearchArchive(tmp_path)
+    agent = ResearchAgent(archive, ROOT, offline=False, draft_first=True, require_argument_support=True, isolate_sources=True)
+    try:
+        with (patch('researchhelper.engine.now', return_value=CUTOFF),
+              patch('researchhelper.source_transport.official_announcement', side_effect=_network),
+              patch('researchhelper.source_transport.IsolatedEvidenceCollector._parse_official_material', side_effect=parse),
+              patch('socket.socket.connect', side_effect=AssertionError('No external calls'))):
+            task = agent.start(agent.create(QUESTION, research_mode='current')['id'])
+        assert task['status'] == '部分完成' and task['delivery']
+        draft = task['draft_report']
+        assert draft['conclusion'] == reading + '。'
+        section, = draft['logics']
+        assert reading in section['analysis'] and verified_stock_quality_answer(task, draft) is None
+        facts = {row['id']: row for row in draft['facts']}
+        assert {facts[ref]['raw_value'] for ref in section['data_refs']} == {prior_profit.replace(',', ''), '500'}
+        frozen = archive.report(task['id'], 1)['content']
+        for profile in ('standard', 'detailed'):
+            report = html.document_fromstring(design(frozen, ROOT, profile=profile)['html'])
+            assert reading in report.get_element_by_id('summary').text_content()
+            assert '经营现金流净额' not in report.get_element_by_id('summary').text_content()
+            assert '经营现金流净额缺少可比的本期或上年同期数据' in report.find('.//main').text_content()
+    finally:
+        agent.close_runtime()
+
+
 @pytest.mark.parametrize(('question', 'omit_adjusted'), (
     (QUESTION, False), (QUESTION, True), (SPOKEN_QUESTION, False), (OPEN_QUESTION, False), (DATED_QUESTION, False)))
 def test_plain_question_acquires_own_a_share_filing_and_tests_conversion(tmp_path, question, omit_adjusted):
@@ -286,6 +326,11 @@ def test_plain_question_acquires_own_a_share_filing_and_tests_conversion(tmp_pat
         standard_text = standard.find('.//main').text_content()
         detailed_text = detailed.text_content()
         assert 'https://static.cninfo.com.cn/finalpage/2026-08-29/3.PDF' in standard.xpath('//footer//a/@href')
+        for document in (standard, detailed):
+            cash_text = document.get_element_by_id('logic-3').text_content()
+            assert '下期销售收现增速追上营收且应收周转稳定' in cash_text
+            assert '长账龄应收占比上升，则回收压力加大' in cash_text
+        assert '还需按相同报告窗口核对应收账款周转和账龄' in detailed_text
         assert '90,000 100,000' not in standard_text
         assert any('毛利率为25%，同比下降5个百分点' in row['analysis'] for row in draft['logics'])
         assert any('销售收现贡献5,000万元' in row['analysis'] and '经营现金流出拖累5,000万元' in row['analysis']
@@ -532,3 +577,78 @@ def test_open_question_uses_same_issuer_structured_data(tmp_path, source_request
         assert report['calculations'] and len(report['logics']) >= 2
     finally:
         agent.close_runtime()
+
+
+@pytest.mark.parametrize('case', ['resume', 'missing', 'mismatch', 'download_failure', 'cancel'])
+def test_interrupted_official_pdf_uses_original_download_on_resume(tmp_path, case):
+    from researchhelper.evidence import current_original_reference
+
+    class Interrupted(BaseException):
+        pass
+
+    def transport(*args, **kwargs):
+        if case == 'download_failure' and args[2] == 'original':
+            raise ContractError('下载中断')
+        return _network(*args, **kwargs)
+
+    def open_agent():
+        return ResearchAgent(ResearchArchive(tmp_path), ROOT, offline=False, draft_first=True,
+                             require_argument_support=True, isolate_sources=True)
+
+    agent = open_agent()
+    with patch('socket.socket.connect', side_effect=AssertionError('offline')):
+        try:
+            with patch('researchhelper.engine.now', return_value=CUTOFF):
+                task = agent.create(QUESTION, research_mode='current')
+            def stop_before_parse(*args, **kwargs):
+                if case == 'cancel':
+                    agent.cancel(task['id'])
+                    agent._check_run_control(args[0])
+                raise Interrupted
+            with (patch('researchhelper.source_transport.official_announcement', side_effect=transport) as calls,
+                  patch.object(agent.collector, '_parse_official_material', side_effect=stop_before_parse)):
+                if case in ('cancel', 'download_failure'):
+                    first = agent.start(task['id'])
+                else:
+                    with pytest.raises(Interrupted):
+                        agent.start(task['id'])
+                assert [call.args[2] for call in calls.call_args_list] == ['lookup', 'catalogue', 'original']
+            if case == 'download_failure':
+                assert first['status'] == '部分完成'
+                assert not first['ledger']['dispatches'][-1].get('download_receipt')
+                return
+        finally:
+            agent.close_runtime()
+        agent = open_agent()
+        try:
+            agent.recover_interrupted()
+            before = agent.archive.get(task['id'])
+            assert before['status'] == ('已取消' if case == 'cancel' else '失败')
+            assert not before['delivery']
+            event = before['ledger']['dispatches'][-1]
+            receipt = event['download_receipt']
+            if case == 'mismatch':
+                receipt['original_hash'] = '0' * 64
+                agent.archive.save(before)
+            if case == 'missing':
+                with agent.archive.connect() as db:
+                    db.execute('DELETE FROM originals WHERE id=?', (receipt['original_id'],))
+            with (patch.object(agent.collector, 'external', side_effect=AssertionError('duplicate download')),
+                  patch.object(agent.collector, '_parse_official_material', side_effect=_parse(False)) as parser):
+                done = agent.start(task['id'])
+            assert done['ledger']['dispatches'] == before['ledger']['dispatches']
+            assert done['ledger']['used']['data_requests'] == before['ledger']['used']['data_requests']
+            assert done['ledger']['used']['model_calls'] == 0
+            assert done['source_records'][0] == before['source_records'][0]
+            if case in ('missing', 'mismatch'):
+                parser.assert_not_called()
+                assert done['status'] == '部分完成'
+                assert not any(r['operation'] == 'release_original' for r in done['source_records'])
+            else:
+                parser.assert_called_once()
+                assert done['status'] == '已完成', done['gaps']
+                original, = [r for r in done['source_records'] if r['operation'] == 'release_original']
+                assert original['download_receipt'] == receipt
+                assert current_original_reference(done, original)['original_hash'] == receipt['original_hash']
+        finally:
+            agent.close_runtime()

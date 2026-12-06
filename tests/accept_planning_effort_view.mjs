@@ -7,8 +7,9 @@ const {chromium}=createRequire(import.meta.url)('/Users/haoranxu/.cache/codex-ru
 const base=new URL(process.env.RESEARCHHELPER_PACKAGE_URL),output=process.env.RESEARCHHELPER_ACCEPTANCE_DIR;
 assert.equal(base.hostname,'127.0.0.1');
 const record={status:'failed',checks:[],screens:[],errors:[],externalRequests:0,geometry:[],
-  headless:true,syntheticConfiguration:true,realResearchAccepted:false};
+  credentialChecks:[],headless:true,syntheticConfiguration:true,realResearchAccepted:false};
 const check=(name,value)=>{assert.equal(value,true,name);record.checks.push(name)};
+const checkCredential=(name,value)=>{assert.equal(value,true,name);record.credentialChecks.push(name)};
 let browser;
 try{
   browser=await chromium.launch({channel:'chrome',headless:true});
@@ -20,7 +21,7 @@ try{
   });
   const page=await context.newPage();page.on('pageerror',error=>record.errors.push(error.message));
   const login=async account=>{
-    await page.goto(base.href);await page.locator('#login-account').fill(account);
+    await page.locator('#login-account').fill(account);
     await page.locator('#login-password').fill(account==='admin'?'66666666':'88888888');
     await page.locator('#login-submit').click();await page.locator('#chat-input').waitFor();
   };
@@ -42,6 +43,7 @@ try{
     await frame.locator('#model-form button[type=submit]').click();
     await frame.locator('#model-form .form-result').filter({hasText:'已保存并核对'}).waitFor();
   };
+  await page.goto(base.href);
   await login('admin');const initial=await boot();
   check('isolated offline Store has no tasks',initial.execution.mode==='offline'&&initial.tasks.length===0);
   let frame=await settings();
@@ -67,6 +69,46 @@ try{
   await frame.locator('.settings-close').click();await page.reload();await page.locator('#chat-input').waitFor();
   frame=await settings();
   check('reload retains the explicit planning choice',await frame.locator('#model-planning').inputValue()==='low');
+  await frame.locator('.settings-nav a[href="#data"]').click();
+  const dataForm=frame.locator('#data-form'),refresh=dataForm.locator('#ifind-refresh-token');
+  const clearRefresh=dataForm.locator('#clear-ifind-refresh-token');
+  const saveData=async()=>{
+    const submitted=page.waitForRequest(request=>request.method()==='POST'&&new URL(request.url()).pathname==='/api/settings/data');
+    await dataForm.locator('button[type=submit]').click();
+    await dataForm.locator('.form-result').filter({hasText:'已保存并核对'}).waitFor();
+    return (await submitted).postDataJSON();
+  };
+  const expired='fixture.'+Buffer.from(JSON.stringify({user:{refreshTokenExpiredTime:'2000-01-01 00:00:00'}})).toString('base64url')+'.fixture';
+  await dataForm.locator('#ifind-access-token').fill('fixture-access');
+  await dataForm.locator('#tinyshare-token').fill('fixture-tinyshare');
+  await refresh.fill(expired);
+  await saveData();
+  checkCredential('expired refresh exposes the provider account path', (await boot()).source_settings.ifind.refresh_token_expired===true&&
+    (await dataForm.locator('.field-help').innerText()).includes('iFinD超级命令的账号详情'));
+  await clearRefresh.check();
+  await clearRefresh.uncheck();
+  checkCredential('unchecking clear preserves the saved credential', (await saveData()).ifind.clear_refresh_token===false&&
+    (await boot()).source_settings.ifind.refresh_token_expired===true);
+  await clearRefresh.check();
+  await refresh.fill('fixture-replacement');
+  checkCredential('entering a replacement cancels clear', !(await clearRefresh.isChecked()));
+  let credentialPayload=await saveData();
+  checkCredential('save sends only the replacement',credentialPayload.ifind.refresh_token==='fixture-replacement'&&
+    credentialPayload.ifind.clear_refresh_token===false);
+  await frame.locator('.settings-close').click();
+  frame=await settings('data');
+  let savedCredentials=(await boot()).source_settings;
+  checkCredential('reopening preserves the replacement without exposing it',savedCredentials.ifind.has_refresh_token&&
+    !savedCredentials.ifind.refresh_token_expired&&await refresh.inputValue()===''&&!(await clearRefresh.isChecked()));
+  await refresh.fill('fixture-unsaved');
+  await clearRefresh.check();
+  checkCredential('explicit clear discards only the pending replacement',await refresh.inputValue()===''&&await clearRefresh.isChecked());
+  credentialPayload=await saveData();
+  savedCredentials=(await boot()).source_settings;
+  checkCredential('saving clear leaves other sources available',credentialPayload.ifind.refresh_token===''&&
+    credentialPayload.ifind.clear_refresh_token===true&&!savedCredentials.ifind.has_refresh_token&&
+    savedCredentials.ifind.has_access_token&&savedCredentials.tinyshare.has_token);
+  await frame.locator('.settings-nav a[href="#model"]').click();
   for(const [width,height] of [[1440,900],[1024,768],[390,844]]){
     await page.setViewportSize({width,height});
     for(const theme of ['light','dark']){
@@ -114,6 +156,7 @@ try{
   await frame.locator('.settings-close').click();
   if(await page.locator('[data-account-menu-toggle]').isHidden())await page.locator('.web-control[data-action=tasks]').click();
   await page.locator('[data-account-menu-toggle]').click();await page.locator('#account-menu [data-action=logout]').click();
+  await page.waitForURL('**/login/index.html');
   await login('sales');const sales=await boot();frame=await settings('preferences');
   check('sales cannot see model management controls',await frame.locator('.settings-nav a[href="#model"]').isHidden()&&
     await frame.locator('#model-form').count()===0);

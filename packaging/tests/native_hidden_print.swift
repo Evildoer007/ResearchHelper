@@ -85,6 +85,8 @@ struct HiddenPrintProbe {
         if let failure = failure { throw failure }
         return result
     }
+    static let chartCounts = ["reports/semi.html": 5, "reports/ipo.html": 1, "reports/broker.html": 1,
+        "reports/consumer.html": 2, "reports/medicine.html": 1, "reports/internet.html": 2, "reports/retained.html": 5]
     static func run(_ base: URL, _ output: URL, route: String = "reports/semi.html") throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         NSApp.finishLaunching()
@@ -139,13 +141,14 @@ struct HiddenPrintProbe {
               let view = owner.reportWindows[window] else { throw NSError(domain: "owned preview missing", code: 1) }
         defer { window.close() }
         try wait(30, until: { !view.isLoading && view.url == target })
+        guard let chartCount = chartCounts[route] else { throw NSError(domain: "unknown report route", code: 1) }
         var chartReady = false
         let chartDeadline = Date().addingTimeInterval(20)
         while !chartReady && Date() < chartDeadline {
-            chartReady = (try evaluate(view, "document.querySelectorAll('.example-chart svg,.chart svg').length === 5") as? Bool) == true
+            chartReady = (try evaluate(view, "[...document.querySelectorAll('.example-chart svg,.chart svg')].filter(n=>n.getBoundingClientRect().width>0 && n.getBoundingClientRect().height>0).length === \(chartCount) && document.querySelectorAll('.example-chart svg,.chart svg').length === \(chartCount)") as? Bool) == true
             if !chartReady { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
         }
-        try check("five actual offline charts rendered in WebKit", chartReady)
+        try check("all \(chartCount) actual offline charts rendered in WebKit", chartReady)
         try check("owned report remains hidden", !window.isVisible && NSApp.keyWindow == nil)
         try check("controller accepts the same actual report URL", owner.isReportURL(target))
         let mainText = try evaluate(view, "document.querySelector('main').innerText") as? String ?? ""
@@ -192,10 +195,10 @@ struct HiddenPrintProbe {
             guard [3, 4].contains(CommandLine.arguments.count), let base = URL(string: CommandLine.arguments[1]),
                   base.scheme == "http", base.host == "127.0.0.1" else { throw NSError(domain: "local fixture required", code: 1) }
             let route = CommandLine.arguments.count == 4 ? CommandLine.arguments[3] : "reports/semi.html"
-            guard ["reports/semi.html", "reports/retained.html"].contains(route) else { throw NSError(domain: "registered local report required", code: 1) }
+            guard chartCounts[route] != nil else { throw NSError(domain: "registered local report required", code: 1) }
             try run(base, URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true), route: route)
             let data = try JSONSerialization.data(withJSONObject: ["status": "passed", "checks": checks,
-                "native_controller_used": true, "print_operations": PrintCapture.calls,
+                "native_controller_used": true, "visible_charts": chartCounts[route]!, "print_operations": PrintCapture.calls,
                 "page_geometry": PrintCapture.state["page_geometry"] ?? [:],
                 "diagnostic": PrintCapture.state,
                 "foreground_opened": false, "system_panels_shown": false, "physical_job_sent": false], options: [.sortedKeys])

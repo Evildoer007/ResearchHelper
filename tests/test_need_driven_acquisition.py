@@ -1,12 +1,5 @@
-"""Need-driven fixed routes and reuse of retained real catalogue aliases.
-
-Offline replay only. The closed original task and downloaded files are read
-without mutation; no model, supplier, production store or other product access.
-"""
+"""Offline routing and catalogue alias identity using synthetic fund disclosures."""
 import copy
-import hashlib
-import json
-from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
@@ -17,14 +10,21 @@ from researchhelper.evidence import (acquisition_channels, data_request_contract
 from researchhelper.planning import question_specs
 from researchhelper.reasoning import validate_plan
 
-ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = ROOT / 'result/acceptance/selected-filing-originals-2cdlwnwg/task.json'
+from tests.original_reading_fixture import original_task
 
 
 class NeedDrivenAcquisitionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.original = original_task(dense=True)
+        cls.original_hash = fingerprint(cls.original)
+
+    @classmethod
+    def tearDownClass(cls):
+        assert fingerprint(cls.original) == cls.original_hash
+
     def setUp(self):
-        self.digest = hashlib.sha256(ORIGINAL.read_bytes()).hexdigest()
-        self.task = json.loads(ORIGINAL.read_text())
+        self.task = copy.deepcopy(self.original)
         self.task['source_attempts'] = {}
         self.filing = next(r for r in self.task['source_records'] if r.get('kind') == 'filing')
         self.catalog = next(r for r in self.task['source_records'] if r['id'] == self.filing['parameters']['catalog_id'])
@@ -41,20 +41,21 @@ class NeedDrivenAcquisitionTests(unittest.TestCase):
         guard = patch('socket.socket.connect', side_effect=AssertionError('No network'))
         guard.start(); self.addCleanup(guard.stop)
 
-    def tearDown(self):
-        self.assertEqual(hashlib.sha256(ORIGINAL.read_bytes()).hexdigest(), self.digest)
-
-    def need(self, *, ident='required_filing', catalog=None, source_id=None, reason='核对本问题所需持仓和资产配置，保留披露期间'):
+    def need(self, *, ident='required_filing', catalog=None, source_id=None, reason='核对所选基金披露的跟踪标的，保留披露期间'):
         return dict(id=ident, source='ifind', operation='filing_original',
             parameters=dict(catalog_id=(catalog or self.catalog)['id'], source_id=source_id or self.filing['directory']['source_id']),
-            question_ids=['q1'], selection_reason=reason)
+            question_ids=['index'], selection_reason=reason)
 
     def test_fixed_routes_are_implemented_not_arbitrary_websites(self):
         channels = acquisition_channels()
         self.assertEqual(channels['default_source'], 'ifind')
         self.assertFalse(channels['automatic_fallback'])
         routes = {c['id']: c for c in channels['channels']}
-        self.assertEqual(set(routes), {'ifind', 'disclosure_original', 'user_material', 'tinyshare'})
+        self.assertEqual(set(routes), {'ifind', 'disclosure_original', 'user_material', 'tinyshare', 'official'})
+        self.assertFalse(routes['official']['automatic_fallback'])
+        self.assertTrue(routes['official']['selection_reason_required'])
+        legacy = acquisition_channels(dict(self.task, official_channels_version=None))
+        self.assertEqual({item['id'] for item in legacy['channels']}, set(routes) - {'official'})
         self.assertFalse(routes['tinyshare']['enabled_by_default'])
         self.assertFalse(routes['user_material']['network'])
         self.assertTrue(routes['disclosure_original']['requires_retained_catalogue'])
@@ -101,12 +102,12 @@ class NeedDrivenAcquisitionTests(unittest.TestCase):
 
     def test_different_originals_are_allowed_no_fixed_document_count(self):
         originals = [r for r in self.task['source_records'] if r.get('kind') == 'filing']
-        requests = [self.need(ident='doc_'+str(i), source_id=r['directory']['source_id']) for i, r in enumerate(originals)]
-        self.assertEqual(len(self.agent._validated_data_needs(self.task, requests)), 3)
+        requests = [self.need(ident='doc_'+str(i), catalog={'id':r['parameters']['catalog_id']},
+                              source_id=r['directory']['source_id']) for i, r in enumerate(originals)]
+        self.assertEqual(len(self.agent._validated_data_needs(self.task, requests)), 4)
 
     def test_same_file_serves_multiple_questions_by_one_request(self):
-        self.task['questions'].append(dict(self.task['questions'][0], id='q2'))
-        need = self.need(); need['question_ids'] = ['q1', 'q2']
+        need = self.need(); need['question_ids'] = ['index', 'fee']
         self.assertEqual(len(self.agent._validated_data_needs(self.task, [need])), 1)
 
     def test_retained_original_is_reused_through_another_catalogue(self):

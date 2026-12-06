@@ -1,11 +1,17 @@
 """Offline navigation scheduling regressions; no provider or model transport."""
+import base64
 import copy
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from researchhelper import acquisition
-from researchhelper.contracts import ContractError, DOCUMENT_CONTENT_INTENT, budget
+from researchhelper.contracts import ContractError, DOCUMENT_CONTENT_INTENT, budget, fingerprint
+from researchhelper.reasoning import supplement_request_blocked
+
+
+EXPIRED_REFRESH = 'head.' + base64.urlsafe_b64encode(
+    b'{"user":{"refreshTokenExpiredTime":"2000-01-01 00:00:00"}}').decode() + '.signature'
 
 
 class InitialAcquisitionNavigationTests(unittest.TestCase):
@@ -27,7 +33,8 @@ class InitialAcquisitionNavigationTests(unittest.TestCase):
             'navigation_progress': lambda task: tuple({str(index)} if self.stage >= index else set() for index in (1, 2, 3)),
             'data_request_contract': lambda task: {'callable_codes': [], 'tools': [
                 {'source': 'ifind', 'operation': operation} for operation in
-                ('get_thscode', 'report_query', 'filing_original', 'cmd_history_quotation')]},
+                ('get_thscode', 'report_query', 'filing_original', 'cmd_history_quotation')] + [
+                {'source': 'official', 'operation': 'release_catalog'}]},
             'question_specs': lambda task: copy.deepcopy(task['questions']),
             'context_sources': lambda task: {'catalog': []},
             'supplement_request_blocked': lambda *args: False,
@@ -43,8 +50,8 @@ class InitialAcquisitionNavigationTests(unittest.TestCase):
         guard.start(); self.addCleanup(guard.stop)
 
     @staticmethod
-    def proposal(operation):
-        return {'data_requests': [dict(id=operation, source='ifind', operation=operation,
+    def proposal(operation, source='ifind'):
+        return {'data_requests': [dict(id=operation, source=source, operation=operation,
             parameters={'synthetic_scheduler_fixture': True}, question_ids=['q1'])], 'stop_reason': ''}
 
     def respond(self, *args):
@@ -58,6 +65,12 @@ class InitialAcquisitionNavigationTests(unittest.TestCase):
 
     def run_navigation(self):
         acquisition.complete_initial_acquisition(self.engine, self.task)
+
+    def record_ifind_rejection(self, http_status, category):
+        ledger = self.task['ledger']
+        ledger['used']['data_requests'] += 1
+        ledger['dispatches'].append(dict(kind='data_requests', source='ifind', operation='report_query',
+            http_status=http_status, supplier_rejection_category=category))
 
     def test_name_mapping_directory_original_share_budget_without_supplements(self):
         before_hash = self.task['input_hash']
@@ -142,6 +155,114 @@ class InitialAcquisitionNavigationTests(unittest.TestCase):
         with patch.object(acquisition, 'supplement_request_blocked', return_value=True):
             self.run_navigation()
         self.model.assert_not_called()
+
+    def test_ifind_401_preserves_an_independent_official_request(self):
+        self.task['official_channels_version'] = 1
+        self.record_ifind_rejection(401, 'authentication_failed')
+        self.decisions = [self.proposal('release_catalog', source='official')]
+        self.engine._acquire_sources.side_effect = lambda task, needs: setattr(self, 'stage', 3)
+        with patch.object(acquisition, 'supplement_request_blocked', side_effect=supplement_request_blocked):
+            self.run_navigation()
+        self.assertEqual(self.model.call_count, 1)
+        self.assertEqual(self.model.call_args.args[3]['navigation']['allowed_requests'],
+                         [{'source': 'official', 'operation': 'release_catalog'}])
+        self.assertEqual(self.engine._acquire_sources.call_args.args[1],
+                         self.proposal('release_catalog', source='official')['data_requests'])
+        self.assertEqual(self.task['reasoning_state']['acquisition']['status'], 'complete')
+
+    def test_rejection_during_navigation_allows_one_source_narrowing(self):
+        self.task['official_channels_version'] = 1
+        self.decisions = [self.proposal('report_query'), self.proposal('release_catalog', source='official')]
+
+        def acquire(task, needs):
+            if needs[0]['source'] == 'ifind':
+                self.record_ifind_rejection(401, 'authentication_failed')
+            else:
+                self.acquire(task, needs)
+                self.stage = 3
+
+        self.engine._acquire_sources.side_effect = acquire
+        with patch.object(acquisition, 'supplement_request_blocked', side_effect=supplement_request_blocked):
+            self.run_navigation()
+        self.assertEqual(self.model.call_count, 2)
+        first, last = self.model.call_args_list
+        self.assertIn({'source': 'ifind', 'operation': 'report_query'}, first.args[3]['navigation']['allowed_requests'])
+        self.assertEqual(last.args[3]['navigation']['allowed_requests'],
+                         [{'source': 'official', 'operation': 'release_catalog'}])
+        self.assertEqual(self.engine._acquire_sources.call_args.args[1],
+                         self.proposal('release_catalog', source='official')['data_requests'])
+        self.assertEqual(self.task['ledger']['used']['data_requests'], 2)
+
+    def test_ifind_only_prevents_official_continuation_after_401(self):
+        self.task.update(official_channels_version=1, draft_nav_source_scope_version=1,
+                         question=self.task['question'] + '。仅使用iFinD。')
+        self.record_ifind_rejection(401, 'authentication_failed')
+        with patch.object(acquisition, 'supplement_request_blocked', side_effect=supplement_request_blocked):
+            self.run_navigation()
+        self.model.assert_not_called()
+        self.engine._acquire_sources.assert_not_called()
+
+    def test_permission_rejection_does_not_grant_official_continuation(self):
+        self.task['official_channels_version'] = 1
+        self.record_ifind_rejection(403, 'permission_denied')
+        with patch.object(acquisition, 'supplement_request_blocked', side_effect=supplement_request_blocked):
+            self.run_navigation()
+        self.model.assert_not_called()
+        self.engine._acquire_sources.assert_not_called()
+
+    def test_permission_rejection_limits_each_staged_tool_to_independent_questions(self):
+        self.task['official_channels_version'] = 1
+        self.task['questions'].append(dict(id='q2', required=True, evidence_needs=['独立核对居民消费统计']))
+        denied = self.proposal('report_query')['data_requests'][0]
+        self.task['data_need_specs'].append(denied)
+        self.record_ifind_rejection(403, 'permission_denied')
+        event = self.task['ledger']['dispatches'][-1]
+        event['fingerprint'] = fingerprint({key: denied[key] for key in ('source', 'operation', 'parameters')})
+        independent = self.proposal('release_catalog', source='official')
+        independent['data_requests'][0]['question_ids'] = ['q2']
+        wrong_question = dict(independent['data_requests'][0], id='wrong_question', question_ids=['q1'])
+        self.decisions = [dict(independent, data_requests=[wrong_question, *independent['data_requests']])]
+        self.engine._acquire_sources.side_effect = lambda task, needs: setattr(self, 'stage', 3)
+        with patch.object(acquisition, 'supplement_request_blocked', side_effect=supplement_request_blocked):
+            self.run_navigation()
+        contract = self.model.call_args.args[3]['data_request_contract']
+        self.assertEqual(contract['question_ids'], ['q2'])
+        self.assertEqual(acquisition.planning_tool_scopes(contract), {('official', 'release_catalog'): ['q2']})
+        self.assertEqual(self.engine._acquire_sources.call_args.args[1], independent['data_requests'])
+
+    def test_unidentified_permission_rejection_stays_fail_closed(self):
+        self.task['official_channels_version'] = 1
+        self.task['questions'].append(dict(id='q2', required=True, evidence_needs=['另需官方发布']))
+        self.task['data_need_specs'].extend(self.proposal('report_query')['data_requests'])
+        self.record_ifind_rejection(403, 'permission_denied')
+        self.task['ledger']['dispatches'][-1]['fingerprint'] = 'unmatched'
+        with patch.object(acquisition, 'supplement_request_blocked', side_effect=supplement_request_blocked):
+            self.run_navigation()
+        self.model.assert_not_called()
+        self.engine._acquire_sources.assert_not_called()
+
+    def test_expired_refresh_is_not_advertised_as_a_dispatchable_source(self):
+        self.task['official_channels_version'] = 1
+        self.engine.source_credentials['ifind']['refresh_token'] = EXPIRED_REFRESH
+        self.decisions = [self.proposal('report_query')]
+        self.run_navigation()
+        self.assertEqual(self.model.call_args.args[3]['navigation']['allowed_requests'],
+                         [{'source': 'official', 'operation': 'release_catalog'}])
+        self.engine._acquire_sources.assert_not_called()
+
+    def test_local_expiry_with_unconfirmed_result_does_not_add_a_model_round(self):
+        self.task['official_channels_version'] = 1
+        self.decisions = [self.proposal('report_query'), self.proposal('release_catalog', source='official')]
+
+        def acquire(task, needs):
+            self.record_ifind_rejection(None, 'result_unconfirmed')
+            self.engine.source_credentials['ifind']['refresh_token'] = EXPIRED_REFRESH
+
+        self.engine._acquire_sources.side_effect = acquire
+        with patch.object(acquisition, 'supplement_request_blocked', side_effect=supplement_request_blocked):
+            self.run_navigation()
+        self.assertEqual(self.model.call_count, 1)
+        self.assertEqual(self.engine._acquire_sources.call_count, 1)
 
     def test_payload_excludes_original_text_and_keeps_stable_scope(self):
         self.decisions = [{'data_requests': [], 'stop_reason': '没有适用来源'}]

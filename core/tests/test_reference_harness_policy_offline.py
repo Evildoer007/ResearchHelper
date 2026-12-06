@@ -2,12 +2,13 @@
 import copy
 import json
 import unittest
+from decimal import Decimal
 from lxml import html
 
 from researchhelper.reports import compose, render, research_figures
 from researchhelper.report_examples import example_figures, render_example
 from tests import test_report_visual_selection_offline as fixtures
-from tests.test_report_measurement_accessibility_offline import MeasurementTables, chart_data
+from tests.test_report_measurement_accessibility_offline import MeasurementTables, chart_data, measurement_details
 from tests.test_report_argument_figures_offline import ArgumentFigures
 from tests.test_report_editorial_figures_offline import Tables
 
@@ -19,13 +20,14 @@ class ReferenceHarnessPolicyTests(unittest.TestCase):
         self.fixture = fixtures.ReportVisualSelectionTests()
         self.addCleanup(self.fixture.doCleanups)
 
-    def test_price_plot_occurs_once_beside_answer_and_preserves_all_bindings(self):
+    def test_two_price_readings_occur_once_beside_answer_and_preserve_all_bindings(self):
         content = self.fixture.saved_price_report()['content']
         before = copy.deepcopy(content)
         paper = render(content, ROOT)
         descriptor = next(iter(research_figures(content).values()))
         self.assertEqual(descriptor['kind'], 'points')
-        self.assertEqual(descriptor['presentation'], 'chart')
+        self.assertEqual(descriptor['presentation'], 'table')
+        self.assertEqual(chart_data(paper), [])
         self.assertEqual([row['value'] for row in descriptor['rows']], [4.416, 4.432])
         ref = content['calculations'][0]['id']
         tree = html.document_fromstring(paper)
@@ -36,8 +38,9 @@ class ReferenceHarnessPolicyTests(unittest.TestCase):
         order = list(shared.iterdescendants())
         self.assertLess(order.index(answer), order.index(figure))
         self.assertTrue(tree.get_element_by_id(ref).xpath('ancestor::*[@id="report-records"]'))
-        plot, = figure.xpath('.//*[@aria-details]')
-        detail = tree.get_element_by_id(plot.get('aria-details'))
+        self.assertEqual(figure.get('data-presentation'), 'inline')
+        target, = measurement_details(figure)
+        detail = tree.get_element_by_id(target)
         for row in descriptor['rows']:
             self.assertIn(str(row['value'])+row['unit'], detail.text_content())
             target = 'ev-' + row['ref']
@@ -49,22 +52,30 @@ class ReferenceHarnessPolicyTests(unittest.TestCase):
         content = self.fixture.method('gross_margin_v1')
         before = copy.deepcopy(content)
         figure = next(iter(research_figures(content).values()))
-        self.assertEqual(figure['presentation'], 'chart')
+        self.assertEqual(figure['presentation'], 'table')
         self.assertEqual(figure['kind'], 'bar')
         self.assertEqual([row['value'] for row in figure['rows']], [100, 60])
         self.assertEqual([row['unit'] for row in figure['rows']], ['百万元']*2)
         self.assertEqual(figure['basis'], ['合并口径', 'CAS'])
-        self.assertIn('40%', render(content, ROOT))
+        margin, = content['calculations']
+        tree = html.document_fromstring(render(content, ROOT))
+        value, = tree.xpath('//main//figure[@data-calculation-ref=$ref]'
+                            '//p[span[normalize-space(.)="同口径营业毛利率"]]/strong[@data-calculation-value]',
+                            ref=margin['id'])
+        reading = value.text_content().strip()
+        self.assertTrue(reading.endswith('%'), reading)
+        self.assertEqual(Decimal(reading[:-1]), Decimal('40'))
+        self.assertEqual(Decimal(value.get('data-calculation-value')), Decimal('40'))
         self.assertEqual(before, content)
 
-    def test_negative_cash_plot_and_its_data_table_remain_negative(self):
+    def test_negative_cash_reading_and_its_data_table_remain_negative(self):
         fixture = self.fixture.fixture(fixtures.methods, 'MethodDependencyWorkflowTests')
         task, host, _ = fixtures.earnings.prepare_financial(fixture.agent, 'operating_cash_profit_ratio_v1', cash=-8)
         fixtures.label_synthetic(fixture.agent, task)
         content = compose(fixture.agent.start(task['id'], host))
         before = copy.deepcopy(content)
         figure = next(iter(research_figures(content).values()))
-        self.assertEqual(figure['presentation'], 'chart')
+        self.assertEqual(figure['presentation'], 'table')
         self.assertEqual(figure['rows'][0]['value'], -8)
         paper = render(content, ROOT)
         self.assertIn('-8百万元', paper)
@@ -97,17 +108,19 @@ class ReferenceHarnessPolicyTests(unittest.TestCase):
         content = compose(fixture.agent.start(task['id'], host))
         before = copy.deepcopy(content)
         figure = next(iter(research_figures(content).values()))
-        self.assertEqual((figure['kind'], figure['presentation']), ('points', 'chart'))
+        self.assertEqual((figure['kind'], figure['presentation']), ('points', 'table'))
         self.assertEqual(figure['basis'], ['净全收益指数', '美元', '基期2004-12-31，基点100'])
         calculation = content['calculations'][0]
         self.assertEqual([row['label'] for row in figure['rows']],
                          [calculation['parameters'][key] for key in ('start_date', 'end_date')])
-        selected=chart_data(render(content,ROOT))
-        self.assertEqual(len(selected),1)
-        self.assertEqual(selected[0]['kind'],'points')
-        self.assertNotIn(selected[0]['auto_visual']['scheme'],('line','area','multi_line'))
-        self.assertEqual(selected[0]['auto_visual']['data']['labels'],[row['label'] for row in figure['rows']])
-        self.assertEqual(selected[0]['auto_visual']['data']['values'],[row['value'] for row in figure['rows']])
+        paper = render(content, ROOT)
+        self.assertEqual(chart_data(paper), [])
+        root = html.document_fromstring(paper)
+        reading, = root.xpath('//main//figure[@data-presentation="inline"]')
+        self.assertEqual(reading.xpath('.//*[@data-raw-value]/@data-raw-value'),
+                         [str(row['value']) for row in figure['rows']])
+        for date in (row['label'] for row in figure['rows']):
+            self.assertIn(date, reading.text_content())
         self.assertEqual(before, content)
 
     def test_every_measurement_keeps_accessible_table_units_headers_and_evidence(self):

@@ -1,4 +1,4 @@
-"""Five task-view integration checks, extending the unchanged client UI suite.
+"""Task-view integration checks, extending the unchanged client UI suite.
 
 The saved Moutai case is used only for pure HTML rendering; it is never imported
 into the isolated research Store or sent to a model/provider.
@@ -13,12 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 MODULE_CHECKS = r'''
-  check('five task views use distinct user-facing names',JSON.stringify(await page.locator('.views button').allTextContents())===JSON.stringify(['研究概览','数据来源','研究底稿','研究报告','跟踪复核']));
+  check('four task views have distinct user-facing names',JSON.stringify(await page.locator('.views button').allTextContents())===JSON.stringify(['研究概览','数据来源','研究底稿','研究报告']));
   const displayFixture=JSON.parse(await readFile('/Users/haoranxu/Desktop/ResearchHelper/result/acceptance/desk-modules/maotai-display-fixture.json','utf8'));
   const displayReview=await page.evaluate(fixture=>{
     const before=JSON.stringify(fixture),ctx={esc,cutoffLabel,canAddMaterials:false,readOnly:true,sourceRecordName,sourceRecordButtons,unverifiedProposal,processDetails,statusTag,knowledgeView,displayAnswer,calculationButton,draftFactsTable,draftArithmetic,collectionWorkingpaper,gapView,apiMode,reportProfile,reportURL,reportVersionBusy,evidenceButton,calculationName};
     const parse=html=>{const box=document.createElement('div');box.innerHTML=html;return box;};
-    const overview=parse(RHDeskViews.overview(fixture,ctx)),sources=parse(RHDeskViews.sources(fixture,ctx)),paper=parse(RHDeskViews.workingpaper(fixture,ctx)),report=parse(RHDeskViews.report(fixture,ctx)),tracking=parse(RHDeskViews.tracking(fixture,ctx));
+    const overview=parse(RHDeskViews.overview(fixture,ctx)),sources=parse(RHDeskViews.sources(fixture,ctx)),paper=parse(RHDeskViews.workingpaper(fixture,ctx)),report=parse(RHDeskViews.report(fixture,ctx));
     return {observedObject:overview.textContent.includes('已取数对象')&&overview.textContent.includes('600519.SH')&&!overview.textContent.includes('尚未明确'),unchanged:JSON.stringify(fixture)===before,questions:overview.querySelectorAll('[data-question-id]').length,
       sourceFacts:[...sources.querySelectorAll('tbody tr')].filter(row=>row.textContent.includes('草稿取数')).length,
       processCollapsed:!sources.querySelector('details[data-reading-key="source-process"]').open,
@@ -27,8 +27,8 @@ MODULE_CHECKS = r'''
       totalSources:sources.querySelectorAll('[data-source]').length,
       reportFrames:report.querySelectorAll('iframe#report-frame').length,
       reportProfiles:report.querySelectorAll('[data-report-profile]').length,
-      pendingRisks:tracking.querySelectorAll('.tracking-pending li').length,
-      publishedConditions:tracking.querySelectorAll('.tracking-workspace>.section:not(.tracking-pending)').length,
+      risks:paper.querySelectorAll('.paper-validation:not(.paper-conditions)').length,
+      conditions:paper.querySelectorAll('.paper-conditions').length,
       taskId:fixture.id};
   },displayFixture);
   check('saved GUI case shows its actual acquired subject without rewriting scope',displayReview.observedObject);
@@ -37,8 +37,8 @@ MODULE_CHECKS = r'''
   check('saved GUI case renders all three working logics',displayReview.draftLogics===3);
   check('saved GUI case retains original-source links',displayReview.totalSources>=20);
   check('saved GUI case keeps research questions and two report profiles',displayReview.questions>0&&displayReview.reportFrames===1&&displayReview.reportProfiles===2);
-  check('saved GUI risks are pending checks not invented published conditions',displayReview.pendingRisks===3&&displayReview.publishedConditions===0);
-  check('rendering all five modules leaves research unchanged',displayReview.unchanged);
+  check('saved GUI risks remain distinct from actual conditions',displayReview.risks===3&&displayReview.conditions===0);
+  check('rendering all four views leaves research unchanged',displayReview.unchanged);
 '''
 
 

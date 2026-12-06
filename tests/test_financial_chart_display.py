@@ -80,13 +80,19 @@ class FinancialChartDisplayTests(unittest.TestCase):
         html=report['html']
         self.assertEqual(content,before)
         self.assertEqual(SOURCE.read_bytes(),original)
-        money=[chart for chart in report['document']['visual_sources'].values()
-               if chart.get('display', {}).get('unit') == '亿元']
-        self.assertTrue(money)
-        for chart in money:
-            self.assertEqual(chart['auto_visual']['data']['unit'], '亿元')
-            self.assertEqual(chart['auto_visual']['ledger']['unit'], chart['unit'])
-            self.assertEqual(chart['display']['source_unit'], chart['unit'])
+        from lxml import html as dom
+        tree = dom.document_fromstring(html)
+        figures = tree.xpath('//main//figure[@data-calculation-ref]')
+        self.assertEqual({f.get('data-calculation-ref') for f in figures}, {c['id'] for c in content['calculations']})
+        for figure in figures:
+            self.assertEqual(figure.get('data-presentation'),'inline')
+            popup = tree.get_element_by_id(figure.xpath('./figcaption/a/@href')[0][1:])
+            for row in figure.xpath('.//*[@data-observation-id]'):
+                ref = row.get('data-observation-id')
+                source = next(e for e in content['evidence'] if e['id'] == ref)
+                self.assertEqual(row.get('data-raw-value'),str(source['value']))
+                self.assertIn('亿元',row.text_content())
+                self.assertIn(str(source['value'])+source['unit'],popup.text_content())
         if origin:
             directory=Path(tempfile.gettempdir()).resolve()
             self.assertTrue(directory.is_relative_to(ROOT/'result/acceptance'))

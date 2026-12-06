@@ -3,10 +3,10 @@
 Passing these tests means the receipt describes the observations correctly;
 it does not mean every research data requirement passed.
 """
-import hashlib
 import json
 from pathlib import Path
 import unittest
+from tests.historical_data_archive_fixture import historical_folder
 from tests import ROOT
 
 FOLDER=ROOT/'result/acceptance/target-data-current-5kwdf1us'
@@ -64,11 +64,12 @@ class TargetDataCurrentReviewTests(unittest.TestCase):
     def test_every_observed_run_is_closed_and_its_original_receipt_is_unchanged(self):
         self.assertEqual(self.receipt['status'],'closed_with_per_scope_results')
         for row in self.receipt['fresh_cases']+self.receipt['retained_cases']:
-            path=Path(row['receipt'])
-            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),row['receipt_sha256'])
-            original=json.loads(path.read_text())
-            self.assertTrue(original['owned_runtime_closed'])
-            self.assertTrue(original['production_unchanged'] and original['source_unchanged'])
+            name = Path(row['receipt']).parent.name
+            with self.subTest(archive=name):
+                folder = historical_folder(name, row['receipt_sha256'])
+                original = json.loads((folder/'receipt.json').read_text())
+                self.assertTrue(original['owned_runtime_closed'])
+                self.assertTrue(original['production_unchanged'] and original['source_unchanged'])
 
     def test_retained_reviews_do_not_become_fresh_or_installed_app_acceptance(self):
         self.assertEqual(len(self.receipt['retained_cases']),7)

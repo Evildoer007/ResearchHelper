@@ -49,16 +49,17 @@ def dataset_hash(value):
 
 
 class AppClient:
-    def __init__(self, base):
+    def __init__(self, base, *, expected_task_ids=()):
         self.base, self.cookie, self.token = base.rstrip('/'), '', ''
         self.token = self.call('/api/auth/status')['token']
         self.call('/api/auth/login', {'account': 'admin', 'password': '66666666', 'remember': False})
         self.bootstrap = self.call('/api/bootstrap')
-        if not self.bootstrap['offline'] or self.bootstrap['tasks']:
-            raise RuntimeError('包后验收未使用空白离线研究库')
+        task_ids = {task['id'] for task in self.bootstrap['tasks']}
+        if not self.bootstrap['offline'] or task_ids != set(expected_task_ids):
+            raise RuntimeError('包后验收的离线研究库与预期任务不一致')
         self.token = self.bootstrap['token']
 
-    def call(self, route, payload=None, *, text=False):
+    def call(self, route, payload=None, *, text=False, raw=False):
         headers = {'Cookie': self.cookie}
         if payload is not None:
             headers.update({'Content-Type': 'application/json', 'X-ResearchHelper-Token': self.token})
@@ -68,11 +69,23 @@ class AppClient:
             cookie = response.headers.get('Set-Cookie')
             if cookie:
                 self.cookie = cookie.split(';')[0]
-            raw = response.read()
-        return raw.decode() if text else json.loads(raw)
+            body = response.read()
+        if raw:
+            return body
+        return body.decode() if text else json.loads(body)
 
 
-def accept_app_reports(base, html_directory=None, *, client=None):
+def archived_html_sha256(client, task_id, delivery):
+    """Verify the original response bytes against the frozen report metadata."""
+    route = f'/api/tasks/{task_id}/report/{delivery["version"]}'
+    body = client.call(route, raw=True)
+    checksum = hashlib.sha256(body).hexdigest()
+    if not body or checksum != delivery.get('html_sha256'):
+        raise RuntimeError('原始HTML与已保存版次的HTML摘要不一致')
+    return checksum
+
+
+def accept_app_reports(base, html_directory=None, *, client=None, capture_delivery=False):
     client = client or AppClient(base)
     execution = {key: client.bootstrap['execution'][key] for key in ('mode', 'policy_version')}
     result = []
@@ -82,13 +95,16 @@ def accept_app_reports(base, html_directory=None, *, client=None):
         until = time.monotonic() + 30
         while True:
             task = client.call('/api/tasks/' + task['id'])
-            if task.get('delivery'):
+            settling = task.get('batch_settling', False)
+            if task.get('delivery') and not settling:
                 break
-            if task['status'] != '运行中' or time.monotonic() >= until:
+            if (task['status'] != '运行中' and not settling) or time.monotonic() >= until:
                 raise RuntimeError('包内研究未交付：' + case + '，状态：' + task['status'])
             time.sleep(.05)
         if any(task['ledger']['used'][key] != 0 for key in ('model_calls', 'data_requests')):
             raise RuntimeError('离线包后验收出现真实调用')
+        if capture_delivery:
+            original_html_sha256 = archived_html_sha256(client, task['id'], task['delivery'])
         rows, datasets = [], {}
         for profile in PROFILES:
             rendered = client.call('/api/tasks/' + task['id'] + '/report?profile=' + profile, text=True)
@@ -117,8 +133,12 @@ def accept_app_reports(base, html_directory=None, *, client=None):
         saved = client.call('/api/tasks/' + task['id'])
         if saved['delivery'] != task['delivery'] or saved['ledger']['used'] != task['ledger']['used']:
             raise RuntimeError('导出改变了已冻结报告或研究用量')
-        result.append({'case': case, 'dataset_sha256': datasets[PROFILES[-1]],
+        result.append({'case': case, 'task_id': task['id'], 'dataset_sha256': datasets[PROFILES[-1]],
                        'profile_dataset_sha256': datasets, 'exports': rows})
+        if capture_delivery:
+            result[-1]['delivery_snapshot'] = dict(status=saved['status'], version=saved['delivery']['version'],
+                                                   digest=saved['delivery']['digest'], used=saved['ledger']['used'],
+                                                   original_html_sha256=original_html_sha256)
     return result
 
 

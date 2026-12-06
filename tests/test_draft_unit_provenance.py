@@ -343,7 +343,7 @@ class DraftQuantityPresentationTests(unittest.TestCase):
 
 
 
-    def test_client_table_rounds_only_valuation_and_preserves_full_linked_evidence(self):
+    def test_client_reading_rounds_only_valuation_and_preserves_full_linked_evidence(self):
         from researchhelper.publication_content import publication_dataset
         content=self.content()
         content['draft']['logics'][0]['data_refs']=['D12']
@@ -351,16 +351,21 @@ class DraftQuantityPresentationTests(unittest.TestCase):
         content['content_hash']=fingerprint({key:value for key,value in content.items() if key!='content_hash'})
         before=canonical(content);dataset=publication_dataset(content)
         result=design(content,ROOT);tree=html.document_fromstring(result['html'])
-        row=tree.xpath('//main//tr[@data-observation-id="D12"]')[0]
+        row,=tree.xpath('//*[@id="logic-1"]//a[@data-observation-id="D12"]')
         self.assertIn('21.90',row.text_content())
         self.assertNotIn('21.896008878325',row.text_content())
-        self.assertIn('未确认',row.text_content());self.assertNotIn('倍',row.text_content())
-        target=tree.get_element_by_id(row.xpath('.//a/@href')[0][1:])
+        self.assertIn('单位仍未明确',row.getparent().text_content());self.assertNotIn('倍',row.text_content())
+        target=tree.get_element_by_id(row.get('href')[1:])
         self.assertIn('21.896008878325',target.text_content())
         self.assertIn('原始单位待核对',target.text_content())
         self.assertEqual(result['document']['dataset'],dataset)
         detailed=design(content,ROOT,profile='detailed');detail_tree=html.document_fromstring(detailed['html'])
-        self.assertIn('21.896008878325',detail_tree.find('.//main').text_content())
+        detail_text=detail_tree.find('.//main').text_content()
+        self.assertIn('21.90',detail_text)
+        self.assertNotIn('21.896008878325',detail_text)
+        original,=detail_tree.get_element_by_id('complete-report-data').xpath('.//tr[@data-observation-id="D12"]')
+        self.assertEqual(original.xpath('./td/text()')[-2:], ['21.896008878325','原始单位待核对'])
+        self.assertEqual(detailed['document']['dataset'],dataset)
         self.assertEqual(canonical(content),before)
 
     def test_legacy_report_does_not_adopt_the_new_table_or_date_labels(self):
@@ -370,8 +375,9 @@ class DraftQuantityPresentationTests(unittest.TestCase):
         content['draft']['logics'][0]['calculation_refs']=[]
         content['content_hash']=fingerprint({key:value for key,value in content.items() if key!='content_hash'})
         result=design(content,ROOT);tree=html.document_fromstring(result['html'])
-        row=tree.xpath('//main//tr[@data-observation-id="D12"]')[0]
-        self.assertIn('21.896008878325',row.text_content());self.assertIn('原始单位待核对',row.text_content())
+        row,=tree.xpath('//*[@id="logic-1"]//a[@data-observation-id="D12"]')
+        self.assertEqual('21.896008878325',row.text_content())
+        self.assertIn('原始单位待核对',tree.get_element_by_id(row.get('href')[1:]).text_content())
         self.assertTrue(all('dateLabels' not in spec.get('auto_visual',{}).get('data',{}) for spec in logic_figure_plan(content)))
 
     def test_calendar_labels_do_not_guess_invalid_dates_quarters_or_identifiers(self):
@@ -389,17 +395,16 @@ class DraftQuantityPresentationTests(unittest.TestCase):
         from researchhelper.draft_visuals import logic_figure_plan
         from tests.test_client_report_audience import fixture
         task,content=fixture();facts=content['draft']['facts']
-        for period,value in [('20241231',5000000000),('20251231',4500000000)]:
-            row=dict(id='reported-net-'+period,artifact_id='financial',code='600519.SH',field='ths_np_stock',label='净利润',
-                period=period,value=value,raw_value=value,unit='原始单位待核对',series_basis='annual',axis_role='time')
-            facts.append(row);content['draft']['logics'][1]['data_refs'].append(row['id'])
-        content['draft']['calculations']=analyze(task,facts)['results'];before=canonical(content)
-        charts=logic_figure_plan(content);dates=[spec for spec in charts if spec.get('auto_visual',{}).get('data',{}).get('dateLabels')]
-        self.assertTrue(dates)
-        for spec in dates:
-            data=spec['auto_visual']['data']
-            self.assertEqual(data['dateLabels']['20241231'],'2024-12-31')
-            self.assertIn('20241231',data.get('periods',data.get('comparison_periods',[])))
+        market=[row for row in facts if row['field']=='close']
+        for row in market:
+            row['period']=row['period'].replace('-','')
+        before=canonical(content)
+        chart,=[spec for spec in logic_figure_plan(content) if spec.get('field')=='close']
+        self.assertEqual(chart['data_refs'],[row['id'] for row in market])
+        data=chart['auto_visual']['data']
+        self.assertEqual(data['labels'],['2026-10-26','2026-10-27','2026-10-28'])
+        self.assertEqual(data['values'],[1330,1340,1335])
+        self.assertEqual([row['period'] for row in market],['20261026','20261027','20261028'])
         self.assertEqual(canonical(content),before)
 
 

@@ -1,18 +1,21 @@
 """Explicit price-cell selection retains context, never financial approval.
 
-The retained failed study is read-only. Synthetic model returns exercise the
-wire protocol; they are not a new live research acceptance.
+An archived ETF quote supplies all eleven raw observations. The study, dispatch
+receipt and model return used to exercise the protocol are offline controls.
 """
 import copy
 from decimal import Decimal
 import json
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from tests import ROOT
-from researchhelper.contracts import ContractError, fingerprint, validate_evidence
+from tests.market_observation_fixtures import append_simulated_ifind_response
+from researchhelper.planning import input_fingerprint
+from researchhelper.contracts import ContractError, METHOD_REGISTRY, fingerprint, validate_evidence
 from researchhelper.evidence import api_cell_choices, candidate_evidence, expand_api_cell_selections
 from researchhelper.analyzer import ResearchAnalyzer
 from researchhelper.archive import ResearchArchive
@@ -22,18 +25,41 @@ from researchhelper.output_schema import api_extraction_output_schema, decode_ap
 from researchhelper.reasoning import evidence_contract, extractable_source_views, model_object
 
 
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-bc8mz68b/task.json'
+RETAINED = ROOT / 'tests/fixtures/ifind-etf-october-closes.json'
+METHOD = 'observed_price_return_v1'
 
 
 class StrictAPICellSelectionTests(unittest.TestCase):
     def setUp(self):
+        guard = patch('socket.socket.connect', side_effect=AssertionError('No external calls'))
+        guard.start()
+        self.addCleanup(guard.stop)
         self.original = RETAINED.read_bytes()
-        self.task = json.loads(self.original)
+        self.assertEqual(hashlib.sha256(self.original).hexdigest(),
+                         '820ab65c4be320a03a70dd67e7690ce6cbc65928e545ef6e7cc59c71ac401cf1')
+        capture = json.loads(self.original)
+        self.assertEqual(fingerprint(capture['snapshot']), capture['hash'])
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.agent = ResearchAgent(ResearchArchive(folder.name), ROOT, offline=True, require_argument_support=True)
+        self.addCleanup(self.agent.close_runtime)
+        question = '核对510300.SH的未复权收盘价及首尾价格变动。'
+        self.task = self.agent.create(question, entry='ETF', objects=['510300.SH'], research_mode='current',
+            questions=[dict(id='q1', question=question, kind='fact',
+                evidence_needs=['核对区间实际收盘价'], method_needs=[METHOD])])
+        # Exercise the version-2 selection wire with the archived full quote.
+        self.task.pop('api_need_compatibility_version', None)
         self.task['api_cell_selection_encoding'] = 1
+        self.task['input_hash'] = input_fingerprint(self.task)
+        self.agent._adopt_method_knowledge(self.task)
+        self.source = append_simulated_ifind_response(self.task, capture['operation'],
+                                                       capture['parameters'], capture['snapshot'])
         self.views = extractable_source_views(self.task)
-        self.source = self.task['source_records'][0]
         self.cells = api_cell_choices(self.task, self.source)
-        self.assertEqual(len(self.cells), 4)
+        table, = capture['snapshot']['tables']
+        self.assertEqual([(c['period'], c['value']) for c in self.cells],
+                         list(zip(table['time'], table['table']['close'], strict=True)))
+        self.assertEqual(len(self.cells), 11)
         self.review = dict(question_ids=['q1'], allowed_natures=['已实现事实'],
             conditions=['只核对当前取得的未复权价格，公司行为仍未知'],
             reason='选择原始位置并保留全部原件口径，不推断总收益',
@@ -41,8 +67,6 @@ class StrictAPICellSelectionTests(unittest.TestCase):
         self.wire = dict(version=2, evidence_specs=[dict(
             api_cell_selections=[cell['candidate_id'] for cell in self.cells],
             question_ids=['q1'], review=self.review)])
-        guard = patch('socket.socket.connect', side_effect=AssertionError('No external calls'))
-        guard.start(); self.addCleanup(guard.stop)
 
     def tearDown(self):
         self.assertEqual(RETAINED.read_bytes(), self.original)
@@ -92,14 +116,12 @@ class StrictAPICellSelectionTests(unittest.TestCase):
             ResearchAnalyzer().assess(self.task, item, spec['review'], self.task['source_records'])
             validate_evidence(item, self.task)
             self.task['evidence'].append(item)
-        calculation = copy.deepcopy(self.task['calculation_specs'][0])
-        calculation['inputs'] = dict(start_price=self.cells[0]['candidate_id'], end_price=self.cells[-1]['candidate_id'])
-        with tempfile.TemporaryDirectory(prefix='selected-price-calculation-', dir=ROOT / 'result/acceptance') as folder:
-            agent = ResearchAgent(ResearchArchive(folder), ROOT, offline=True)
-            try:
-                agent._calculate_spec(self.task, calculation)
-            finally:
-                agent.close_runtime()
+        first, last = self.cells[0], self.cells[-1]
+        calculation = dict(id='observed_return', method=METHOD, question_ids=['q1'],
+            inputs=dict(start_price=first['candidate_id'], end_price=last['candidate_id']),
+            parameters=dict(METHOD_REGISTRY[METHOD]['parameters'],
+                            start_date=first['period'], end_date=last['period']))
+        self.agent._calculate_spec(self.task, calculation)
         self.assertEqual(len(self.task['calculations']), 1)
         actual = self.task['calculations'][0]
         expected = (Decimal(str(self.cells[-1]['value'])) / Decimal(str(self.cells[0]['value'])) - 1) * 100
@@ -145,7 +167,7 @@ class StrictAPICellSelectionTests(unittest.TestCase):
         self.assertIsNone(api_extraction_output_schema(self.task, self.views + [dict(kind='material')]))
 
     def test_actual_model_container_selects_cells_and_preserves_normal_validators(self):
-        with tempfile.TemporaryDirectory(prefix='strict-price-cells-', dir=ROOT / 'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory(prefix='strict-price-cells-') as folder:
             settings = ModelSettings(Path(folder))
             settings.save(dict(endpoint='https://api.deepseek.com/beta/chat/completions',
                 model='deepseek-flash', api_key='SYNTHETIC_PRICE_CELL_KEY', reasoning_effort='none'))
@@ -159,7 +181,7 @@ class StrictAPICellSelectionTests(unittest.TestCase):
             request = json.loads(wire.call_args.args[1].data)
             self.assertEqual(request['tools'][0]['function']['parameters']['properties']['version']['enum'], [2])
             self.assertEqual(receipt['cell_selection_version'], 1)
-            self.assertEqual(len(output['evidence_specs']), 4)
+            self.assertEqual(len(output['evidence_specs']), len(self.cells))
             self.assertTrue(all(spec['calculation_context'] for spec in output['evidence_specs']))
             self.assertNotIn('source_check', output['evidence_specs'][0])
 

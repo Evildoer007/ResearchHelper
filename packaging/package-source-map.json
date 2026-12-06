@@ -88,6 +88,8 @@
     "modules/evidencecollector/src/fee_sources.py",
     "modules/evidencecollector/src/financial_data.py",
     "modules/evidencecollector/src/financial_sources.py",
+    "modules/evidencecollector/src/hkex_quotes.py",
+    "modules/evidencecollector/src/hkex_schedule.py",
     "modules/evidencecollector/src/html_material.py",
     "modules/evidencecollector/src/ifind_financial_catalog.py",
     "modules/evidencecollector/src/ifind_financial_evidence.py",
@@ -95,6 +97,8 @@
     "modules/evidencecollector/src/index_sources.py",
     "modules/evidencecollector/src/intraday_quotes.py",
     "modules/evidencecollector/src/lpr_rates.py",
+    "modules/evidencecollector/src/mainland_quotes.py",
+    "modules/evidencecollector/src/mainland_schedule.py",
     "modules/evidencecollector/src/market_calendar.py",
     "modules/evidencecollector/src/miit_releases.py",
     "modules/evidencecollector/src/monthly_statistics.py",
@@ -199,6 +203,7 @@
     "products/app/data/reports/medicine.html",
     "products/app/data/reports/semi.html",
     "products/app/desktop/macos/ResearchHelperApp.swift",
+    "products/app/desktop/windows/ArtifactSave.cs",
     "products/app/desktop/windows/Program.cs",
     "products/app/desktop/windows/ResearchHelper.Windows.csproj",
     "products/app/frontend/app-icon-dark.svg",
@@ -273,6 +278,13 @@
     "references/delivery.md",
     "references/evidence.md",
     "references/knowledge.md",
+    "references/research-methods.md",
     "references/runtime.md"
+  ],
+  "local_demo_examples": [
+    "packaging/demo/examples/catalog.json",
+    "packaging/demo/examples/example-csi300-etf.html.gz",
+    "packaging/demo/examples/example-fed-treasury.html.gz",
+    "packaging/demo/examples/example-yili-earnings.html.gz"
   ]
 }

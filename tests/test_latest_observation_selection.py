@@ -3,6 +3,7 @@ from pathlib import Path
 from copy import deepcopy
 import json,socket,tempfile,unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from tests import ROOT
 from researchhelper.archive import ResearchArchive
 from researchhelper.engine import ResearchAgent
@@ -14,6 +15,7 @@ from researchhelper.draft_sources import observations,writing_context,source_iss
 from researchhelper.draft_analysis import analyze
 from researchhelper.draft_workflow import _serialize_request
 from researchhelper.drafts import draft_figures
+from researchhelper import mainland_quotes as exchange
 from researchhelper.planning import input_fingerprint
 
 
@@ -311,6 +313,126 @@ class LatestObservationSelectionTests(unittest.TestCase):
         wire=provider_request_schema(self.task,schema,ACQUISITION_PROTOCOL)
         self.assertIn('observation_window',canonical(wire));self.assertIn('startdate',canonical(wire))
         self.assertEqual(self.task['ledger']['used']['model_calls'],0)
+
+
+class MainlandStockCloseTests(unittest.TestCase):
+    cutoff = '2026-10-29T14:30:00+08:00'
+
+    def run_query(self, question, *, vendor_status=None, no_trade=False):
+        with tempfile.TemporaryDirectory() as folder:
+            credentials = {'ifind': {'access_token': 'fixture'}} if vendor_status else {}
+            agent = ResearchAgent(ResearchArchive(folder), ROOT, offline=False, draft_first=True,
+                                  require_argument_support=True, source_credentials=credentials)
+
+            def observed(event):
+                event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
+
+            def vendor(_task, request, _timeout, event):
+                observed(event)
+                if vendor_status != 200:
+                    raise HTTPError(request.full_url, vendor_status, 'fixture', {}, None)
+                if event['operation'] == 'get_trade_dates':
+                    return {'errorcode': 0, 'tables': [{'time': ['2026-10-28']}]}
+                return {'errorcode': 0, 'tables': [{'thscode': '600000.SH', 'time': ['2026-10-28'],
+                                                   'table': {'close': [10.36]}}]}
+
+            def official(_task, operation, code, _started, _timeout, event, **_options):
+                self.assertEqual(operation, exchange.STOCK_DAILY)
+                observed(event)
+                rows = [('2026-10-27', '10.29', 12000), ('2026-10-28', '10.3500', 15300),
+                        ('2026-10-29', '10.39', 6000)]
+                if no_trade:
+                    rows[1] = ('2026-10-28', None, 0)
+                if code.endswith('.SH'):
+                    data = dict(code=code[:6], kline=[[day.replace('-', ''), price, amount] for day, price, amount in rows])
+                else:
+                    data = dict(code='0', data=dict(code=code[:6], picupdata=[
+                        [day, '10.30', price, '10.20', '10.45', '0.10', '0.20', 300, amount]
+                        for day, price, amount in rows]))
+                return exchange.parse_daily_snapshot(operation, code, json.dumps(data).encode())
+
+            try:
+                with (patch('researchhelper.engine.now', return_value=self.cutoff),
+                      patch.object(socket.socket, 'connect', side_effect=AssertionError('Offline fixtures')),
+                      patch.object(agent.collector, '_http_json', side_effect=vendor),
+                      patch('researchhelper.source_transport.official_stock_trading', side_effect=official) as wire):
+                    task = agent.create(question, research_mode='current')
+                    self.assertNotIn(exchange.STOCK_DAILY, {item['operation'] for item in data_request_contract(task)['tools']})
+                    result = agent.start(task['id'])
+                    public_codes = [call.args[2] for call in wire.call_args_list]
+                saved = agent.archive.report(result['id'], result['version'])
+                self.assertEqual(result['ledger']['used']['model_calls'], 0)
+                return result, public_codes, saved['content'] if saved else None
+            finally:
+                agent.close_runtime()
+
+    def test_both_exchanges_bind_latest_completed_price_and_original_cell(self):
+        from researchhelper.service import workspace_task_view
+
+        for code, vendor_status in [('600000.SH', None), ('000001.SZ', 401)]:
+            with self.subTest(code=code):
+                result, public, content = self.run_query(f'核对{code}最近一个交易日的收盘价。', vendor_status=vendor_status)
+                self.assertEqual(public, [code])
+                self.assertEqual(result['status'], '已完成')
+                answer, = result['questions'][0]['market_close_answer']['cells']
+                self.assertEqual((answer['code'], answer['day'], answer['raw_value'], answer['unit']),
+                                 (code, '2026-10-28', '10.3500', '元/股'))
+                facts = content['draft']['facts']
+                self.assertEqual(exchange.frozen_latest_close_refs(content, facts), {answer['data_ref']})
+                altered = deepcopy(facts)
+                altered[0]['unit'] = '元/份'
+                self.assertEqual(exchange.frozen_latest_close_refs(content, altered), set())
+                record, = (source for source in result['source_records'] if source['operation'] == exchange.STOCK_DAILY)
+                view = workspace_task_view(result)
+                self.assertEqual(view['verified_stock_quote_hashes'], {record['id']: record['snapshot']['response_sha256']})
+                self.assertNotIn('original_base64', canonical(view))
+                self.assertIn('original_base64', record['snapshot'])
+                self.assertNotIn('verified_stock_quote_hashes', workspace_task_view(dict(result, materials=[record])))
+
+                changed = deepcopy(result)
+                altered_record = next(item for item in changed['source_records'] if item['id'] == record['id'])
+                altered_record['snapshot']['rows'][1]['close'] = '999'
+                digest = fingerprint(altered_record['snapshot'])
+                altered_record['hash'] = altered_record['acquisition']['snapshot_hash'] = digest
+                changed['ledger']['dispatches'][altered_record['acquisition']['dispatch_index']]['response_snapshot_hash'] = digest
+                changed['verified_stock_quote_hashes'] = view['verified_stock_quote_hashes']
+                self.assertNotIn('verified_stock_quote_hashes', workspace_task_view(changed))
+
+    def test_ifind_priority_explicit_limits_and_identity_boundaries(self):
+        question = '核对600000.SH最近一个交易日的收盘价'
+        cases = [(question + '。', 200, '已完成'), (question + '。', 403, None),
+                 (question + '，仅用iFinD。', None, None), ('禁止联网，' + question + '。', None, None),
+                 ('核对001001.SZ最近一个交易日的收盘价。', None, None)]
+        for wording, vendor_status, expected in cases:
+            with self.subTest(wording=wording, vendor_status=vendor_status):
+                result, public, _ = self.run_query(wording, vendor_status=vendor_status)
+                self.assertEqual(public, [])
+                answer = result['questions'][0].get('market_close_answer')
+                if expected:
+                    self.assertEqual(result['status'], expected)
+                    self.assertEqual(answer['cells'][0]['raw_value'], 10.36)
+                else:
+                    self.assertIsNone(answer)
+
+    def test_no_trade_keeps_older_reading_without_certifying_latest_session(self):
+        result, public, content = self.run_query('核对600000.SH最近一个交易日的收盘价。', no_trade=True)
+        self.assertEqual(public, ['600000.SH'])
+        self.assertNotEqual(result['status'], '已完成')
+        self.assertIsNone(result['questions'][0].get('market_close_answer'))
+        self.assertIn('2026-10-27', content['draft']['conclusion'])
+
+    def test_exchange_rejects_ambiguous_numeric_literals(self):
+        for price, amount in [('18,60', '1234'), ('1.2', '10,00'), ('1_000', '1400'),
+                              ('1.5e-1000000', '200'), ('1.5', '0e-1000000')]:
+            with self.subTest(price=price, amount=amount), self.assertRaises(ContractError):
+                raw = json.dumps(dict(code='600000', kline=[[20261028, price, amount]])).encode()
+                exchange.parse_daily_snapshot(exchange.STOCK_DAILY, '600000.SH', raw)
+        raw = b'{"code":"600000","kline":[[20261028,"10.3500","1,170,803,425.00"]]}'
+        row, = exchange.parse_daily_snapshot(exchange.STOCK_DAILY, '600000.SH', raw)['rows']
+        self.assertEqual((row['close'], row['turnover']), ('10.3500', '1170803425.00'))
+        halted = b'{"code":"600000","kline":[[20261027,"--",0],[20261028,1.03500e1,15300]]}'
+        stopped, trading = exchange.parse_daily_snapshot(exchange.STOCK_DAILY, '600000.SH', halted)['rows']
+        self.assertEqual((stopped['close'], stopped['turnover'], trading['close']), (None, '0', '10.3500'))
 
 
 if __name__=='__main__':unittest.main()

@@ -1,9 +1,12 @@
 """Independent acceptance-entry guards; never resolve or send a real key."""
+import base64
+import json
 import os
 import unittest
 from unittest.mock import patch
 
-from tests.accept_current_live_document_reading import AUTHORIZATION, eligible_configuration, run, task_context
+from tests import MACOS_APP_STORE, require_live_ifind_credentials
+from tests.accept_current_live_document_reading import AUTHORIZATION, PRODUCTION, eligible_configuration, run, task_context
 from tests.accept_packaged_https_trust import verified_before_authentication
 
 
@@ -28,6 +31,28 @@ class LiveDocumentEntryGuards(unittest.TestCase):
                 {'model': 'deepseek-v4-pro'}, {'api_key': ''}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 eligible_configuration(dict(valid, **change))
+
+    def test_saved_credentials_use_the_installed_research_store(self):
+        from tests.accept_installed_natural_research import MACOS_APP_STORE as natural_store
+        from tests.accept_one_sentence_research import PRODUCTION as chat_store
+
+        self.assertEqual(MACOS_APP_STORE.name, 'research-v1')
+        self.assertEqual(PRODUCTION, natural_store)
+        self.assertEqual(PRODUCTION, chat_store)
+
+    def test_live_ifind_uses_the_same_credential_priority_and_fallback_as_the_app(self):
+        fixture = {'user': {'refreshTokenExpiredTime': '2000-01-01 00:00:00'}}
+        claims = base64.urlsafe_b64encode(json.dumps(fixture).encode()).decode().rstrip('=')
+        expired = f'fixture.{claims}.signature'
+        self.assertEqual(require_live_ifind_credentials('  opaque-fixture  '), {'refresh_token': 'opaque-fixture'})
+        for fields in ({'access_token':'access-only'}, {'access_token':'access-only','refresh_token':expired}):
+            with self.subTest(fields=fields.keys()):
+                self.assertEqual(require_live_ifind_credentials(fields), {'access_token':'access-only'})
+        self.assertEqual(require_live_ifind_credentials({'access_token':'new-access','refresh_token':'saved-refresh'}),
+                         {'refresh_token':'saved-refresh'})
+        for value in ('', expired, {}):
+            with self.subTest(value=bool(value)), self.assertRaises(RuntimeError):
+                require_live_ifind_credentials(value)
 
     def test_context_is_exact_and_contains_no_credential_or_material(self):
         task = {'id': 'owned', 'version': 1, 'batch': 0, 'cutoff': '2026-10-13T00:00:00Z',

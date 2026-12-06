@@ -207,6 +207,57 @@ class ServiceStoreLeaseTests(unittest.TestCase):
                         stream.close()
                     reader.join(2)
 
+    def test_desktop_parent_exit_releases_a_store_before_startup_can_finish(self):
+        initial = self.server()
+        task = initial.agent.create_case('etf')
+        before = initial.agent.archive.get(task['id'])
+        initial.server_close()
+        code = """
+from pathlib import Path
+import sqlite3
+import threading
+from core.bootstrap import configure_imports
+
+configure_imports()
+from researchhelper import service
+
+def blocked_startup(store, *args, **kwargs):
+    # make_server has already acquired the exclusive Store lease here.
+    db = sqlite3.connect(Path(store) / 'researchhelper.sqlite3')
+    db.execute('BEGIN IMMEDIATE')
+    db.execute('UPDATE tasks SET body=?', ('uncommitted startup write',))
+    print('store-locked', flush=True)
+    threading.Event().wait(30)
+    raise RuntimeError('test startup should have been cancelled')
+
+service._make_server = blocked_startup
+service.serve()
+"""
+        environment = dict(os.environ, RESEARCHHELPER_STORE=str(self.store),
+                           RESEARCHHELPER_DESKTOP_LIFETIME='stdin')
+        environment.pop('RESEARCHHELPER_DESKTOP_PORT', None)
+        child = subprocess.Popen([sys.executable, '-B', '-c', code], cwd=ROOT, env=environment,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        events = queue.Queue()
+        reader = threading.Thread(target=lambda: events.put(child.stdout.readline()), daemon=True)
+        reader.start()
+        try:
+            self.assertEqual(events.get(timeout=10), b'store-locked\n')
+            with self.assertRaises(ContractError):
+                StoreLease(self.store)
+            child.stdin.close()
+            self.assertEqual(child.wait(timeout=5), 0)
+            self.assertEqual(child.stdout.read(), b'')  # No ready message or late failure.
+            reopened = self.server()
+            self.assertEqual(reopened.agent.archive.get(task['id']), before)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+            for stream in (child.stdin, child.stdout, child.stderr):
+                stream.close()
+            reader.join(2)
+
     def test_shutdown_signals_running_work_before_waiting_on_a_local_write(self):
         server = self.server()
         agent = server.agent

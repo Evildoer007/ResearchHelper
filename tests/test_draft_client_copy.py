@@ -30,6 +30,24 @@ class DraftClientCopyTests(unittest.TestCase):
         guard=patch.object(socket.socket,'connect',side_effect=AssertionError('No external calls'))
         guard.start();self.addCleanup(guard.stop)
 
+    def test_volume_observation_does_not_identify_investor_motive(self):
+        task, facts, _ = fixture()
+        task['draft_client_copy_version'] = 9
+        quote = '放量下跌反映获利盘兑现'
+        text = ('反之' + quote + '。放量冲高后缩量回踩若再放量，说明资金关注未散。'
+                '缩量下跌可能反映获利盘兑现。若放量下跌反映获利盘兑现，该解释仍待核验。'
+                '放量下跌反映获利盘兑现吗？')
+        proposal = dict(title='量价研究', conclusion=text, logics=[dict(title='成交观察',
+            analysis='原文称“' + quote + '”。', source_refs=['S1'])])
+        source = dict(source_ref='S1', name='交易观察', parts=[dict(text=quote+'。')])
+        with patch('researchhelper.draft_numeric_review.writing_context', return_value={'documents':[source]}):
+            result, edits = prepare_draft_client_copy(task, proposal, facts)
+        self.assertEqual(result['conclusion'], text.replace('反之'+quote, '反之放量下跌，投资者动机仍待验证')
+                         .replace('说明资金关注未散', '资金关注程度仍待验证'))
+        self.assertEqual(result['logics'][0]['analysis'], proposal['logics'][0]['analysis'])
+        self.assertEqual([edit['original'] for edit in edits], ['反映获利盘兑现', '说明资金关注未散'])
+        self.assertEqual(proposal['conclusion'], text)
+
     def test_client_text_preserves_boundary_and_remaps_checked_numbers(self):
         draft=('金额仅以已登记的同比增速呈现。收入增长54.8%，该项数据缺少可核对的依据，'
                '经营现金流增长2.6%。销售回款仍需结合现金流量表附注判断。')
@@ -40,6 +58,35 @@ class DraftClientCopyTests(unittest.TestCase):
         self.assertEqual([text[ref['start']:ref['end']] for ref in projected], ['54.8%', '2.6%'])
         self.assertEqual(draft_logic_title('', '经营现金流增长2.6%，表明现金增量落后于利润增量。'),
                          '现金增量落后于利润增量')
+
+    def test_rejected_reading_drops_orphans_and_keeps_the_independent_evidence(self):
+        from researchhelper.publication_content import compact_quantity_review, quantity_review_fragments
+
+        gap = '收入缺少可核对的读数'
+        audit = dict(copy_adjustments=[dict(reason='draft_quantity_unsubstantiated', replacement=gap,
+                                           original='收入增长21.60%')])
+        frozen = deepcopy(audit)
+        reading = ('年报载明，该项数据缺少可核对的依据。较上次公告，该项数据缺少可核对的依据。'
+                   + gap + '，高于上半年累计13.61%；经营现金流回升2.6%。'
+                   '会前报价未取得，无法判断政策变化是否已被市场定价。')
+        links = [dict(start=reading.index(text), end=reading.index(text)+len(text), original=text)
+                 for text in ('13.61%', '2.6%')]
+        copy, anchors = compact_quantity_review(reading, links, reviewed=quantity_review_fragments(audit))
+        self.assertEqual(copy, '经营现金流回升2.6%。会前报价未取得，无法判断政策变化是否已被市场定价。')
+        self.assertEqual([copy[ref['start']:ref['end']] for ref in anchors], ['2.6%'])
+        self.assertEqual(audit, frozen)
+
+    def test_quantity_compaction_preserves_qualified_judgments_and_retained_wording(self):
+        from researchhelper.publication_content import compact_quantity_review, quantity_review_fragments
+
+        qualified = '该项数据缺少可核对的依据，无法判断会前价格是否反映预期。'
+        quoted = '公司称“收入缺少可核对的读数”，并公布了现金流。'
+        mixed = '收入读数待补而经营现金流回升2.6%'
+        edits = dict(copy_adjustments=[dict(reason='draft_quantity_unsubstantiated', replacement=mixed)])
+        self.assertEqual(quantity_review_fragments(edits), set())
+        for value in (qualified, quoted, mixed):
+            self.assertEqual(compact_quantity_review(value, reviewed=quantity_review_fragments(edits)), (value, []))
+        self.assertEqual(client_research_text(qualified, section='body'), (qualified, []))
 
     def test_client_editorial_pass_preserves_the_specific_risk_and_evidence(self):
         note = '收入同比增长3.55%。后续表现仍有待进一步观察。若营业成本继续上升，毛利率将低于25%。以上分析仅供参考。'
@@ -74,9 +121,12 @@ class DraftClientCopyTests(unittest.TestCase):
 
         reading = ('2025-12-10 FOMC声明正文未成功提取，目标利率区间及其较前次变化无法核对；'
                    '本版也未取得会议前市场隐含政策路径，无法判断降息在多大程度上已被定价。')
-        revised, links = reconcile_policy_prose(reading, [], easing=True)
-        self.assertEqual(revised, '会前隐含政策路径尚待核对，无法判断降息在多大程度上已被定价。')
+        revised, links = reconcile_policy_prose(reading, [], statement_dates=('2025-10-29', '2025-12-10'), easing=True)
+        self.assertEqual(revised, '会前市场对降息的定价程度仍有不确定性。')
         self.assertEqual(links, [])
+        other = '2024-12-18 FOMC声明正文未提取，目标利率区间无法核对。'
+        self.assertEqual(reconcile_policy_prose(other, [], statement_dates=('2025-10-29', '2025-12-10')),
+                         (other, []))
 
     def test_client_edition_projects_workflow_out_of_frozen_prose(self):
         original = ('2026-11-2411月24日收18元，区间收益为12.85%（A1为12.85%）。'
@@ -425,7 +475,7 @@ class DraftClientCopyTests(unittest.TestCase):
                     self.assertIn(actual+forecast, summary.text_content())
                     detail = tree.get_element_by_id(link.get('href')[1:])
                     self.assertEqual(detail.xpath('.//tr/@data-observation-id'), ['D1'])
-                    self.assertIn('20260630', detail.text_content())
+                    self.assertIn('2026-06-30', detail.text_content())
                     self.assertIn('iFinD', detail.text_content())
 
                 # Even a re-hashed report cannot attach an altered cell as an original.
@@ -726,11 +776,11 @@ class DraftClientCopyTests(unittest.TestCase):
                     self.assertEqual(logic.xpath('.//a[@class="quantity-link"]/@href'),targets)
                     projection = tree.get_element_by_id('logic-2')
                     self.assertEqual(projection.xpath('.//a[@class="quantity-link"]'),[])
-                    self.assertIn(forecast,projection.text_content())
-                    if profile == 'detailed':
-                        self.assertIn('缺少可核对的读数',projection.text_content())
-                    else:
-                        self.assertNotIn('缺少可核对的读数',projection.text_content())
+                    self.assertEqual(projection.xpath('./p/text()'), [forecast+'。'])
+                    self.assertNotIn('缺少可核对的读数',projection.text_content())
+                    adjustments = content['draft']['copy_adjustments']
+                    self.assertTrue(any(fact_from_forecast in edit['original'] and
+                                        edit['reason'] == 'draft_quantity_unsubstantiated' for edit in adjustments))
 
                 for change in ('text','location','owner','ref','duplicate','clipped_clause'):
                     with self.subTest(change=change):

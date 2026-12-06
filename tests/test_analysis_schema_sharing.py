@@ -1,10 +1,5 @@
-"""Lossless schema sharing for the actual retained 31-evidence analysis.
-
-No network or model is used. The failed study remains immutable; only detached
-copies exercise the same payload and the existing exact-reference factoring.
-"""
+"""Lossless schema sharing for a synthetic 31-evidence analysis."""
 import copy
-import hashlib
 import json
 import tempfile
 from types import SimpleNamespace
@@ -12,7 +7,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tests import ROOT, test_shared_schema_transport as shared
-from researchhelper.contracts import ContractError, canonical
+from tests.legacy_replay_fixtures import financial_task
+from researchhelper.contracts import ContractError, canonical, fingerprint
 from researchhelper.engine import ResearchAgent
 from researchhelper.archive import ResearchArchive
 from researchhelper.reports import compose
@@ -21,14 +17,22 @@ from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import model_object, analysis_fields, MAX_CONTEXT_CHARACTERS
 
 POLICY = 'analysis_schema_sharing_version'
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-nnrx4a9v/task.json'
+
+
+def _receivable_notes():
+    topics = ('信用审批','前五大客户集中度','账龄与坏账准备变动','期后回款说明',
+              '延迟结算与争议','分类与会计估计','预期信用损失','关联方应收款','应收款转让安排')
+    return [f'第{group}组交易对手。'+''.join(
+        f'{topic}采用分组说明，组内发生额与期末余额分别披露。报告期末部分账款延迟结算，'
+        '原因涉及验收时间和票据处理。未披露对应客户身份、期后实收时间或现金流实际变动。'
+        for topic in topics) for group in range(1,27)]
 
 
 class AnalysisSchemaSharingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original_hash = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.task = json.loads(RETAINED.read_text())
+        cls.task = financial_task(supplemental_notes=_receivable_notes())
+        cls.original_hash = fingerprint(cls.task['materials'])
         agent = ResearchAgent.__new__(ResearchAgent)
         agent.model = None
         payloads = []
@@ -41,16 +45,15 @@ class AnalysisSchemaSharingTests(unittest.TestCase):
             except RuntimeError as error:
                 assert str(error) == 'payload_capture_only'
         cls.payload = payloads[0]
-        # Only the detached transport probe opts in after the original payload
-        # has passed its unchanged provenance validation. Never reapprove old
-        # evidence under a different task hash or submit this copy to a model.
+        # Change only the transport profile after deriving the original
+        # payload. Capture at the model boundary without dispatch.
         cls.task[POLICY] = 1
         cls.schema = analysis_output_schema(cls.task)
         cls.protocol = analysis_protocol(cls.task)[0]
 
     @classmethod
     def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest() == cls.original_hash
+        assert fingerprint(cls.task['materials']) == cls.original_hash
 
     def test_all_constraints_expand_exactly_and_input_is_not_mutated(self):
         before = canonical(self.schema)
@@ -59,7 +62,7 @@ class AnalysisSchemaSharingTests(unittest.TestCase):
         self.assertEqual(shared.expanded(compact), provider_output_schema(self.schema))
         self.assertEqual(canonical(self.schema), before)
 
-    def test_actual_complete_material_and_contract_fit_without_trimming_or_more_budget(self):
+    def test_complete_material_and_contract_fit_without_trimming_or_more_budget(self):
         body = canonical(self.payload)
         compact = provider_request_schema(self.task, self.schema, self.protocol)
         self.assertGreater(len(body) + len(canonical(self.schema)), MAX_CONTEXT_CHARACTERS)

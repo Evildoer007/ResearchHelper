@@ -19,6 +19,7 @@ from tests import ROOT
 sys.path.insert(0, str(ROOT / 'packaging'))
 from accept_current import AppClient
 from build_current import verify_current_build
+from researchhelper.draft_sources import SCOPE_VERSION
 from tests.accept_native_workbench_render import RenderRuntime
 
 QUESTION = '来源隔离验收，使用已提供的测试行情记录生成简短报告，不另行查询。'
@@ -67,9 +68,12 @@ def seed_sources(archive, task):
         parameters=params, snapshot=snapshot, hash=fingerprint(snapshot),
         request_hash=fingerprint(dict(source='ifind', operation='cmd_history_quotation', parameters=params)),
         status='成功待核验'))
-    params=dict(codes='600519.SH',report_period='20251231',statement_type='1')
+    fields=('ths_ncf_from_oa_stock','ths_np_atoopc_stock')
+    params=dict(codes='600519.SH',indipara=[dict(indicator=field,indiparams=['20251231','1']) for field in fields])
     snapshot=dict(errorcode=0,tables=[dict(thscode='600519.SH',
-        table=dict(ths_np_atoopc_stock=[500],ths_ncf_from_oa_stock=[400]))])
+        table=dict(ths_np_atoopc_stock=[500],ths_ncf_from_oa_stock=[400]))],
+        inputParams=dict(params=[dict(function=field,params=[dict(name='FDREPORT',value='20251231'),
+            dict(name='FL',value='1')]) for field in fields]))
     records.append(dict(id='financial-scope',task_id=task['id'],research_version=task['version'],
         kind='api',source='ifind',operation='basic_data_service',parameters=params,snapshot=snapshot,
         hash=fingerprint(snapshot),request_hash=fingerprint(dict(source='ifind',operation='basic_data_service',parameters=params)),
@@ -97,7 +101,7 @@ def seed_linked_source(archive, task):
     return archive.save(task)
 
 
-def check_task(task):
+def check_task(task, *, historical=False):
     from researchhelper.contracts import fingerprint
     assert task.get('delivery'), task.get('error')
     assert task['ledger']['used']['model_calls'] == task['ledger']['used']['data_requests'] == 0
@@ -107,12 +111,20 @@ def check_task(task):
     assert submission['payload_hash'] == fingerprint(submission['payload'])
     assert submission['task_id'] == task['id'] and submission['research_version'] == task['version']
     assert submission['batch'] == task['batch'] and submission['input_hash'] == task['input_hash']
-    assert task.get('draft_quote_scope_version') == 2
+    assert task.get('draft_quote_scope_version') == SCOPE_VERSION
     assert len(task['source_records']) == 7
     assert task['source_records'][1]['snapshot']['tables'][0]['table']['close'] == [98765]
     facts = task['draft_report']['facts']
-    assert [(row['artifact_id'], row['raw_value']) for row in facts] == [('good',42),('quote-partial',40),('quote-partial',None),('financial-scope',400),('financial-scope',500),('sequence-partial',20),('sequence-partial',21)]
-    assert {row['artifact_id'] for row in task['draft_source_issues']} == {'failed', 'changed', 'old_input', 'quote-partial','sequence-partial'}
+    expected = [('good',42),('quote-partial',40),('quote-partial',None)]
+    issues = {'failed','changed','old_input','quote-partial','sequence-partial'}
+    if historical:
+        assert task['research_mode']=='historical'
+        issues.add('financial-scope')
+    else:
+        expected.extend([('financial-scope',400),('financial-scope',500)])
+    expected.extend([('sequence-partial',20),('sequence-partial',21)])
+    assert [(row['artifact_id'], row['raw_value']) for row in facts] == expected
+    assert {row['artifact_id'] for row in task['draft_source_issues']} == issues
     assert next(row for row in task['draft_source_issues'] if row['artifact_id']=='quote-partial')['partial']
     partial = next(row for row in task['source_records'] if row['id']=='quote-partial')
     assert partial['snapshot']['tables'][0]['table']['open']==[40,None,94765]
@@ -125,8 +137,11 @@ def check_task(task):
     assert guide['binding']['task_id']==task['id'] and guide['binding']['facts_hash']==fingerprint(facts)
     assert not guide['financial_approval'] and not guide['delivery_blocking']
     rules={row['id']:row for row in guide['rules']}
-    assert rules['parent_profit_scope']['objects']==['600519.SH']
-    assert '不能用归母净利润代替' in rules['parent_profit_scope']['text']
+    if historical:
+        assert 'parent_profit_scope' not in rules
+    else:
+        assert rules['parent_profit_scope']['objects']==['600519.SH']
+        assert '不能用归母净利润代替' in rules['parent_profit_scope']['text']
     assert not task['draft_report']['calculations']
     return dict(observations=len(facts), originals=len(task['source_records']),
         quarantined=sum(not row.get('partial',False) for row in task['draft_source_issues']),
@@ -134,16 +149,19 @@ def check_task(task):
         report_saved=True,interpretation_rules=guide['rules'])
 
 
-def check_report(text, profile):
+def check_report(text, profile, *, historical=False):
     tree = html.document_fromstring(text)
     document = json.loads(tree.get_element_by_id('rh-publication-document').text)
     assert 'draft_submissions' not in text
     assert document['template']['id'] == 'report-' + profile
-    assert len(document['dataset']['rows']) == 7
+    assert len(document['dataset']['rows']) == (5 if historical else 7)
     main = tree.xpath('//main')[0].text_content()
     assert '传导逻辑一' in main and '42' in main
     for rejected in ('98765', '87655', '76543', '94765', '93654', '99999','98766','94444','95854'):
-        assert rejected not in main and rejected not in json.dumps(document['dataset'])
+        dataset = json.dumps(document['dataset'])
+        assert rejected not in main and rejected not in dataset, (rejected, [
+            value[max(0, value.index(rejected)-35):value.index(rejected)+40]
+            for value in (main, dataset) if rejected in value])
     return document['dataset']
 
 
@@ -166,6 +184,7 @@ def seed_legacy(archive,task):
     task.pop('draft_quote_scope_version')
     task.pop('draft_direct_scope_version',None)
     task.pop('draft_question_scope_version',None)
+    task['draft_source_reader_version']=22
     task['input_hash']=input_fingerprint(task)
     task=seed_sources(archive,task)
     # Match actual transport records: only the deliberate wrong-input fixture
@@ -181,11 +200,11 @@ def check_legacy_first(task):
 
 
 def check_legacy_update(archive,task,digest):
-    assert task['version']==2 and task['draft_quote_scope_version']==2
+    assert task['version']==2 and task['draft_quote_scope_version']==SCOPE_VERSION
     assert archive.report(task['id'],1)['digest']==digest
     assert 'draft_quote_scope_version' not in archive.get(task['id'],1)
-    assert archive.report(task['id'],2)['content']['draft_quote_scope_version']==2
-    return dict(result=check_task(task),prior_frozen=True,new_reader_applied=True)
+    assert archive.report(task['id'],2)['content']['draft_quote_scope_version']==SCOPE_VERSION
+    return dict(result=check_task(task,historical=True),prior_frozen=True,new_reader_applied=True)
 
 
 def wait_report(client,ident,version):
@@ -212,7 +231,7 @@ def check_direct_report(text,kind):
     tree=html.document_fromstring(text)
     main=tree.xpath('//main')[0].text_content()
     assert '策略逻辑' not in main
-    assert ('原始观测' if kind=='fact' else '同口径对照') in main
+    assert ('原始观测' if kind=='fact' else '数据对照') in main
     doc=json.loads(tree.get_element_by_id('rh-publication-document').text)
     return len(doc['dataset']['rows'])
 
@@ -238,7 +257,8 @@ SCOPE_CASES = [
 
 def scoped_options(case):
     question = '按原问题组织已取得的资料，仅验收展示范围，不查询外部服务'
-    options = dict(question=question, entry='个股', intent='综合研究',cutoff='2026-10-30T18:00:00+08:00')
+    options = dict(question=question, entry='个股', intent='综合研究', research_mode='historical',
+                   cutoff='2026-10-31T00:00:00+08:00')
     if case.get('linked_data'):options['objects']=['600519.SH']
     if case['kind']:
         options['questions'] = [dict(id='q1', question=question, kind=case['kind'], required=True)]
@@ -339,6 +359,7 @@ from pathlib import Path
 installation,project,wire_path,output=map(Path,sys.argv[1:])
 sys.path.insert(0,str(installation))
 from core.session import Session
+from researchhelper.draft_sources import SCOPE_VERSION
 def denied(*a,**k):raise RuntimeError('No external I/O in source replay')
 socket.socket.connect=denied;socket.socket.connect_ex=denied
 wire=json.loads(wire_path.read_text());session=Session(project)
@@ -357,7 +378,7 @@ try:
  legacy=session.draft(legacy['id'],report=wire['report'],data_requests=[])
  result['legacy_update']=check_legacy_update(session.archive,legacy,prior)
  for profile in ('standard','detailed'):
-  check_report(session.export(legacy['id'],profile=profile).read_text(),profile)
+  check_report(session.export(legacy['id'],profile=profile).read_text(),profile,historical=True)
  from researchhelper.contracts import ENTRIES
  result['outlines']={}
 
@@ -467,7 +488,7 @@ def run(candidate_path=None):
         legacy=wait_report(client,legacy['id'],2)
         legacy_update=check_legacy_update(archive,legacy,prior)
         for profile in ('standard','detailed'):
-            check_report(client.call('/api/tasks/'+legacy['id']+'/report?profile='+profile,text=True),profile)
+            check_report(client.call('/api/tasks/'+legacy['id']+'/report?profile='+profile,text=True),profile,historical=True)
         direct_results={}
         for entry in ENTRIES:
             for kind in ('fact','comparison'):

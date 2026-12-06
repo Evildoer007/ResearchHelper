@@ -1,5 +1,6 @@
 """Build ordering, failed acceptance, isolation and actual offline report flow."""
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -67,10 +68,19 @@ class BuildThenAcceptTests(unittest.TestCase):
             worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
             try:
                 documents=Path(folder)/'html'
-                rows=acceptance.accept_app_reports('http://127.0.0.1:'+str(server.server_port), documents)
+                base = 'http://127.0.0.1:' + str(server.server_port)
+                client = acceptance.AppClient(base)
+                rows=acceptance.accept_app_reports(base, documents, client=client, capture_delivery=True)
                 self.assertEqual([r['case'] for r in rows],list(acceptance.CASES));self.assertTrue(all(len(r['exports'])==10 for r in rows))
                 self.assertTrue(all(set(row['profile_dataset_sha256']) == set(acceptance.PROFILES) for row in rows))
                 acceptance.verify_report_parity(rows, rows)
+                for row in rows:
+                    snapshot = row['delivery_snapshot']
+                    route = f'/api/tasks/{row["task_id"]}'
+                    frozen = client.call(route)['delivery']
+                    original = client.call(f'{route}/report/{snapshot["version"]}', raw=True)
+                    self.assertEqual(snapshot['original_html_sha256'], sha256(original).hexdigest())
+                    self.assertEqual(snapshot['original_html_sha256'], frozen['html_sha256'])
                 source=documents/'etf.html'
                 with patch.object(artifact_exporter, 'sys', SimpleNamespace(platform='win32')):
                     pdf, frozen=artifact_exporter.convert_saved_html(source, 'pdf', expected_sha256=digest(source))
@@ -87,13 +97,27 @@ class BuildThenAcceptTests(unittest.TestCase):
         from source_snapshot import digest
 
         identity = runtime_identity(ROOT)
-        matrix = [dict(case=case, dataset_sha256='a' * 64,
+        matrix = [dict(case=case, task_id='fixture-' + case, dataset_sha256='a' * 64,
             profile_dataset_sha256={'standard':'b' * 64,'detailed':'a' * 64},
             exports=[dict(profile=profile,format=format,bytes=1,sha256='c' * 64)
                      for profile in acceptance.PROFILES for format in acceptance.FORMATS])
             for case in acceptance.CASES]
+        saved = []
+        for index, row in enumerate(matrix):
+            identity_fields = dict(status='已完成', version=1, digest=str(index + 1) * 64,
+                                   used=dict(model_calls=0, data_requests=0, seconds=0.25))
+            row['delivery_snapshot'] = dict(deepcopy(identity_fields), original_html_sha256='f' * 64)
+            html = {item['profile']: item['sha256'] for item in row['exports'] if item['format'] == 'html'}
+            saved.append(dict(case=row['case'], task_id=row['task_id'], **identity_fields,
+                              html_sha256=dict(original='f' * 64, **html)))
         app = dict(runtime=identity,version=identity['version'],platform='windows',architecture='x64',
             installer_sha256='d' * 64,installer_verified=True,webview2_prerequisite_verified=True,
+            installed_launch=dict(runtime_version='135.0.1.2', native_window_opened=False,
+                installed_backend_path_verified=True, isolated_profile_path_verified=True,
+                relative_paths=dict(backend='Resources/backend/researchhelper-server/researchhelper-server.exe',
+                                    store='独立档案 Store', webview_profile='独立档案 Store/webview2')),
+            backend_checks=[dict(cold_restart_verified=True, graceful_shutdown=True,
+                                 saved_reports=deepcopy(saved), reopened_reports=deepcopy(saved))],
             report_acceptance=dict(version=1,status='passed',dataset_parity=True,fixtures_only=True,
                 app_reports=deepcopy(matrix),skill_reports=deepcopy(matrix),skill_sha256='e' * 64))
         with TemporaryDirectory() as folder:
@@ -111,7 +135,8 @@ class BuildThenAcceptTests(unittest.TestCase):
             bind('app',app)
             verify_release_binding(release,payload,'windows',source_root=ROOT)
 
-            for problem in ('missing','other-skill','standard-only-difference','missing-csv'):
+            for problem in ('missing','other-skill','standard-only-difference','missing-csv',
+                            'missing-restart','different-reopened-task'):
                 with self.subTest(problem=problem):
                     modified = deepcopy(app)
                     reports = modified['report_acceptance']
@@ -121,10 +146,51 @@ class BuildThenAcceptTests(unittest.TestCase):
                         reports['skill_sha256'] = 'f' * 64
                     elif problem == 'standard-only-difference':
                         reports['skill_reports'][0]['profile_dataset_sha256']['standard'] = 'f' * 64
-                    else:
+                    elif problem == 'missing-csv':
                         reports['app_reports'][1]['exports'].pop()
+                    elif problem == 'missing-restart':
+                        modified.pop('backend_checks')
+                    else:
+                        modified['backend_checks'][0]['reopened_reports'][0]['task_id'] = 'other-task'
                     bind('app',modified)
                     with self.assertRaises(RuntimeError):
                         verify_release_binding(release,payload,'windows',source_root=ROOT)
+
+            def rejected(modified):
+                bind('app', modified)
+                with self.assertRaises(RuntimeError):
+                    verify_release_binding(release, payload, 'windows', source_root=ROOT)
+
+            for field, value in (('runtime_version', 'unknown'), ('relative_paths', {}), ('native_window_opened', True)):
+                with self.subTest(probe=field):
+                    modified = deepcopy(app)
+                    modified['installed_launch'][field] = value
+                    rejected(modified)
+            modified = deepcopy(app)
+            del modified['installed_launch']
+            rejected(modified)
+
+            for field, value in (('status', '待开始'), ('version', 2), ('digest', '0' * 64),
+                                 ('used', dict(model_calls=0, data_requests=0, seconds=1.25)),
+                                 ('html_sha256', dict(original='f' * 64, standard='a' * 64, detailed='c' * 64))):
+                with self.subTest(report=field):
+                    modified = deepcopy(app)
+                    evidence = modified['backend_checks'][0]
+                    evidence['reopened_reports'][0][field] = value
+                    rejected(modified)
+                    # Even a consistent pair must agree with the independently read export.
+                    evidence['saved_reports'][0][field] = value
+                    rejected(modified)
+            modified = deepcopy(app)
+            del modified['backend_checks'][0]['saved_reports']
+            rejected(modified)
+            modified = deepcopy(app)
+            modified['backend_checks'][0]['reopened_reports'][0]['html_sha256']['original'] = '0' * 64
+            rejected(modified)
+            modified['backend_checks'][0]['saved_reports'][0]['html_sha256']['original'] = '0' * 64
+            rejected(modified)
+            modified = deepcopy(app)
+            del modified['report_acceptance']['app_reports'][0]['delivery_snapshot']['original_html_sha256']
+            rejected(modified)
 
 if __name__=='__main__':unittest.main()

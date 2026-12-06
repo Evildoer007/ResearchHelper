@@ -22,7 +22,7 @@ try{
    if(hold)await new Promise(resolve=>{release=resolve});
    const body=requests.at(-1).body;return json({task_id:body.task_id,version:body.version,filename:'合成研究_v1.'+body.format,mime:'text/html',content_base64:Buffer.from('<html>冻结中文报告</html>').toString('base64')});
   }
-  if(url.pathname.includes('/report/'))return route.fulfill({contentType:'text/html',body:'<html><body>冻结报告<script>window.RHVisuals={profile:()=>({theme:"research",schemes:{profit:"bars"}})}</script></body></html>'});
+  if(url.pathname.includes('/report/'))return route.fulfill({contentType:'text/html',body:'<html><body><main><h1>冻结报告</h1></main><script id="rh-publication-document" type="application/json">{}</script><script>window.RHVisuals={profile:()=>({theme:"research",schemes:{profit:"bars"}})}</script></body></html>'});
   if(url.pathname.startsWith('/api/'))return json({});
   try{const file=path.join(root,'products/app/frontend',url.pathname==='/'?'index.html':url.pathname);const body=await readFile(file);return route.fulfill({body,contentType:({'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml'})[path.extname(file)]||'application/octet-stream'})}catch{return route.fulfill({status:404,body:''})}
  });
@@ -50,8 +50,11 @@ try{
  await page.locator('#view-3').click();await page.frameLocator('#report-frame').locator('body').waitFor();
  await page.evaluate(()=>{window.__saves=[];window.webkit={messageHandlers:{researchhelper:{postMessage(message){window.__saves.push(message);queueMicrotask(()=>window.dispatchEvent(new CustomEvent('researchhelper:artifact-saved',{detail:{operation_id:message.operation_id,status:'saved',name:message.name}})))}}}}});
  for(const format of ['html','pdf','docx','xlsx','csv']){
-  await page.evaluate(format=>{document.querySelector('#report-format').value=format},format);
-  await page.evaluate(()=>exportReport());
+  const response=page.waitForResponse(response=>response.url().endsWith('/api/export'));
+  await page.locator('#content .report-export-toggle').click();
+  await page.locator('#content [data-export-format="'+format+'"]').click();
+  await response;
+  await page.waitForFunction(format=>!document.querySelector('[data-export-format="'+format+'"]').disabled,format);
   const req=requests.at(-1);check(format+'统一POST完整呈现参数',req.method==='POST'&&req.body.format===format&&req.body.visual_profile.theme==='research'&&req.body.visual_profile.schemes.profit==='bars');
  }
  const saves=await page.evaluate(()=>window.__saves.length);hold=true;

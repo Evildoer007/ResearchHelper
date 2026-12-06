@@ -1,14 +1,12 @@
 """Explicit dependency numbers feed registered methods, not unrelated judgments.
 
-All replay is on a memory copy. The retained failed study remains unchanged.
+All amounts and their original question scope come from synthetic financial disclosures.
 """
 import copy
-import hashlib
-import json
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from tests.dependency_financial_fixture import dependency_task
 from researchhelper.contracts import (ContractError, calculation_dependency_questions,
     calculation_input_applies, evidence_applies_to_answer, missing_evidence_requirements)
 from researchhelper.engine import ResearchAgent
@@ -17,14 +15,9 @@ from researchhelper.output_schema import deferred_calculation_output_schema
 from researchhelper.reasoning import analysis_contract
 from researchhelper.numeric_integrity import bind_numeric_statement
 
-ROOT=Path(__file__).resolve().parents[1]
-RETAINED=ROOT/'result/acceptance/one-sentence-research-xny50jzr/task.json'
-
-
 class DependentCalculationInputsTests(unittest.TestCase):
     def setUp(self):
-        self.digest=hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        self.task=json.loads(RETAINED.read_text())
+        self.task=dependency_task()
         self.agent=ResearchAgent.__new__(ResearchAgent);self.agent.knowledge=ResearchKnowledge()
         self.methods=('net_profit_margin_v1','operating_cash_profit_ratio_v1')
         self.original_scopes={item['id']:copy.deepcopy(item['question_ids']) for item in self.task['evidence']}
@@ -34,9 +27,6 @@ class DependentCalculationInputsTests(unittest.TestCase):
         self.task['gaps']=[];self.task['gap_records']=[]
         guard=patch('socket.socket.connect',side_effect=AssertionError('No network'))
         guard.start();self.addCleanup(guard.stop)
-
-    def tearDown(self):
-        self.assertEqual(hashlib.sha256(RETAINED.read_bytes()).hexdigest(),self.digest)
 
     def spec(self,method):
         inputs={'net_profit':self.by_metric['net_profit']['id']}
@@ -57,6 +47,9 @@ class DependentCalculationInputsTests(unittest.TestCase):
     def test_both_registered_methods_execute_on_verified_dependency_numbers(self):
         self.calculate()
         self.assertEqual(len(self.task['calculations']),2)
+        results = {item['method']: item['output']['value'] for item in self.task['calculations']}
+        self.assertEqual(results['net_profit_margin_v1'], 12)
+        self.assertAlmostEqual(results['operating_cash_profit_ratio_v1'], -8 / 12 * 100)
         self.assertFalse(self.task['gaps'])
         self.assertTrue(all(c['question_ids']==['q1'] for c in self.task['calculations']))
         self.assertEqual(self.original_scopes,{item['id']:item['question_ids'] for item in self.task['evidence']})
@@ -93,12 +86,15 @@ class DependentCalculationInputsTests(unittest.TestCase):
         with self.assertRaises(ContractError):calculation_dependency_questions(self.task,'q1')
 
     def test_entity_period_and_unit_checks_still_control_execution(self):
-        for field,value in (('period','2025年半年度'),('currency','USD')):
+        for field,value in (('period','2025年半年度'),('currency','USD'),('entity_id','其他主体')):
             original=copy.deepcopy(self.by_metric['revenue']['calculation_context'])
             self.by_metric['revenue']['calculation_context'][field]=value
             self.agent._calculate_spec(self.task,self.spec(self.methods[0]))
             self.assertFalse(self.task['calculations'])
             self.by_metric['revenue']['calculation_context']=original
+        self.by_metric['revenue']['unit']='股'
+        self.agent._calculate_spec(self.task,self.spec(self.methods[0]))
+        self.assertFalse(self.task['calculations'])
 
     def test_analysis_contract_exposes_only_actual_calculation_inputs(self):
         self.calculate()

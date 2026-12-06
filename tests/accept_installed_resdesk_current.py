@@ -9,6 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 import hashlib,importlib.util,json,os,sqlite3,subprocess,time
 from core.bootstrap import configure_imports
+from core.tests.acceptance_safety import require_foreground_consent
 configure_imports()
 from researchhelper.archive_codec import decode_body
 
@@ -23,6 +24,7 @@ def task_rows():
 
 
 def run():
+    require_foreground_consent()
     candidate=Path(os.environ['RESEARCHHELPER_CURRENT_RECEIPT']).resolve()
     output=ROOT/'result/acceptance'/('installed-resdesk-'+candidate.parent.name);output.mkdir(parents=True,exist_ok=True)
     receipt=output/'receipt.json'
@@ -35,25 +37,8 @@ def run():
     spec=importlib.util.spec_from_file_location('rh_builder',ROOT/'packaging/app/build_app.py');builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder);builder.OUTPUT=output/'compile';builder.OUTPUT.mkdir(exist_ok=True)
     helper=output/'native-accessibility'
     source=(ROOT/'packaging/tests/native_app_accessibility.swift').read_text()
-    # Scope reads to non-secret research controls and support a native path field.
-    anchor='let all = nodes(application)'
-    extra='''
-let all = nodes(application)
-if command == "value" {
-    let safe = ["研究对象", "模型调用上限", "数据请求上限", "执行秒数上限", "任务要求"]
-    guard arguments.count == 4, safe.contains(arguments[3]), let item = all.first(where: { matches($0, arguments[3]) }) else { emit(["error":"unsafe read selector"]); exit(1) }
-    emit(["value":string(item,kAXValueAttribute)]);exit(0)
-}
-'''
-    assert source.count(anchor)==1;source=source.replace(anchor,extra)
-    source=source.replace('["AXTextField", "AXTextArea"].contains(string($0, kAXRoleAttribute))','["AXTextField", "AXTextArea", "AXComboBox"].contains(string($0, kAXRoleAttribute))')
-    source=source.replace('print(String(data: value, encoding: .utf8)!)','print(String(data: value, encoding: .utf8)!)\n    RunLoop.main.run(until: Date().addingTimeInterval(0.25))')
-    # Keep AX handles and command-local bindings in a lexical function scope.
-    # Top-level Swift bindings in the generated executable produced recursive
-    # application aliases instead of independent child handles on this toolchain.
-    boundary='NSApplication.shared.setActivationPolicy(.prohibited)'
-    head,body=source.split(boundary,1)
-    source=head+'func runController() {\n'+boundary+body+'\n}\nrunController()\n'
+    # The shared controller owns safe value reads, native path fields and
+    # lexical AX handle scope; do not rewrite a private variant here.
     swift=output/'native-accessibility.swift';swift.write_text(source)
     compiled=subprocess.run(['xcrun','swiftc',*builder.swift_options(),str(swift),'-framework','AppKit','-framework','ApplicationServices','-o',str(helper)],capture_output=True,text=True,timeout=150)
     if compiled.returncode:raise RuntimeError(compiled.stderr[:3000])
@@ -62,10 +47,10 @@ if command == "value" {
         prepopulated_research=False,financial_quality_accepted=False,all_prd_accepted=False)
     def save():receipt.write_text(json.dumps(record,ensure_ascii=False,indent=2))
     def control(action,*args):
-        result=subprocess.run([str(helper),action,str(pid),*args],capture_output=True,text=True,timeout=20)
+        result=subprocess.run([str(helper),action,*([] if action in ('session','trusted','frontmost') else [str(pid)]),*args],capture_output=True,text=True,timeout=20)
         if result.returncode:raise RuntimeError('Native '+action+' failed: '+result.stdout[:400])
         value=json.loads(result.stdout)
-        if action not in ('snapshot','value'):record['actions'].append(dict(action=action,target=args[0] if args else ''));save()
+        if action not in ('snapshot','value','session','trusted','frontmost'):record['actions'].append(dict(action=action,target=args[0] if args else ''));save()
         return value
     def items():return control('snapshot')['items']
     def visible(label):return any(label in (row.get('id'),row.get('title'),row.get('description')) for row in items())
@@ -90,6 +75,9 @@ if command == "value" {
     previous=None
     save()
     try:
+        record['desktop_session']=control('session')
+        if record['desktop_session'].get('interactive_console') is not True:
+            record.update(status='not_run_desktop_unavailable',error='macOS交互桌面不可用；未派发研究。');save();return record
         check('application-local Accessibility available',bool(items()))
         before=task_rows();check('no other research is running',not any(row['status']=='运行中' for row in before));old_ids={row['id'] for row in before}
         open_budget()
@@ -128,7 +116,7 @@ if command == "value" {
         check('stored HTML hash matches delivery',hashlib.sha256(raw.encode()).hexdigest()==task['delivery']['html_sha256'])
         (output/'actual-frozen-report.html').write_text(raw)
         wait('ResDesk');press('ResDesk')
-        for label in ['研究概览','数据来源','研究底稿','研究报告','跟踪复核']:
+        for label in ['研究概览','数据来源','研究底稿','研究报告']:
             wait(label);press(label);check(label+' is accessible in installed App',len(items())>10)
         press('研究报告');wait('导出')
         press('导出');wait('OKButton',timeout=10)
@@ -220,4 +208,5 @@ def resume_saved_report_export():
         print(json.dumps(record,ensure_ascii=False),flush=True)
     return record
 
-if __name__=='__main__':run()
+if __name__=='__main__':
+    raise SystemExit(0 if run().get('status')=='scoped_passed' else 2)

@@ -53,6 +53,7 @@ class ProgressiveFinancialBatchExecutionTests(unittest.TestCase):
         self.assertEqual(self.calendars.call_args.args[1], self.prepared[:1])
         self.assertEqual(self.task['ledger'], before)
         self.assertNotIn('evidence', self.task)
+        self.assertTrue(all('permission_scope' not in attempt for attempt in self.task['source_attempts'].values()))
 
     def test_default_batch_keeps_existing_execution_order(self):
         result = self.agent._acquire_sources(self.task, self.needs)

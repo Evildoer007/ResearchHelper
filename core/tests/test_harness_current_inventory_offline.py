@@ -15,11 +15,12 @@ from researchhelper.evidence import (
     IDENTITY_REQUEST_REGISTRY, active_source_capabilities, data_request_contract,
     validate_ifind_report_request,
 )
-from researchhelper import evidence as adapters
 from researchhelper.economic_sources import ECONOMIC_REQUEST_REGISTRY
 from researchhelper.financial_sources import FINANCIAL_REQUEST_REGISTRY
 from researchhelper.knowledge import ENTRIES, RETAINED_VERSIONS, ResearchKnowledge
 from tests import test_knowledge_market_interfaces_offline as app_fixture
+from tests.test_current_catalog_boundaries_offline import assert_publication_scope
+from tests.test_source_capability_inventory_offline import TASK_BOUND_FIELD_TOOLS, registered_operations
 
 
 class CurrentHarnessInventoryTests(unittest.TestCase):
@@ -41,12 +42,8 @@ class CurrentHarnessInventoryTests(unittest.TestCase):
                 'input_hash': fingerprint(question), 'questions': [{'id': 'q1'}],
                 'ledger': budget(), 'source_records': [], 'materials': []}
 
-    def test_public_and_planning_operations_equal_all_five_registries(self):
-        expected = set().union(*(getattr(adapters, name) for name in (
-            'FIELD_REGISTRY', 'IDENTITY_REQUEST_REGISTRY', 'FILING_REQUEST_REGISTRY',
-            'FINANCIAL_REQUEST_REGISTRY', 'ECONOMIC_REQUEST_REGISTRY', 'SERIES_REQUEST_REGISTRY',
-            'INDEX_REQUEST_REGISTRY', 'FINANCIAL_QUERY_REGISTRY', 'IFIND_METADATA_REGISTRY',
-            'CALENDAR_REQUEST_REGISTRY', 'OFFICIAL_REQUEST_REGISTRY')))
+    def test_public_operations_match_registries_and_the_task_limits_planning(self):
+        expected = registered_operations()
         task = self.task()
         before = fingerprint(task)
         public = [source + '.' + operation['operation']
@@ -57,8 +54,8 @@ class CurrentHarnessInventoryTests(unittest.TestCase):
         self.assertEqual(set(public), expected)
         required = set().union(FIELD_REGISTRY, IDENTITY_REQUEST_REGISTRY,
                                FILING_REQUEST_REGISTRY, FINANCIAL_REQUEST_REGISTRY,
-                               ECONOMIC_REQUEST_REGISTRY) - {'official.index_file', 'official.etf_pcf'}
-        self.assertTrue(required.issubset(planned))
+                               ECONOMIC_REQUEST_REGISTRY) - TASK_BOUND_FIELD_TOOLS
+        self.assertFalse(required.difference(planned), required.difference(planned))
         self.assertTrue(set(planned).issubset(expected))
         self.assertEqual(len(public), len(expected))
         self.assertEqual(len(planned), len(set(planned)))
@@ -135,14 +132,12 @@ class CurrentHarnessInventoryTests(unittest.TestCase):
                          'rh_k_etf_exposure'}.issubset({entry['id'] for entry in principles}))
         for entry in principles:
             with self.subTest(identifier=entry['id']):
-                self.assertIsNone(entry['publication_date'])
-                self.assertIn('未知', entry['publication_date_status'])
+                assert_publication_scope(self, entry)
                 self.assertEqual(entry['access'], 'public')
                 self.assertTrue(entry['source_reference']['sections'])
                 self.assertTrue(entry['source_reference']['url'].startswith('https://'))
                 self.assertTrue(entry['conditions'] and entry['counterexample']
                                 and entry['verification_indicators'] and entry['dependencies'])
-                self.assertIn('不是历史当时规则', entry['temporal_scope'])
 
     def test_required_financial_methods_retain_their_mechanism_dependencies(self):
         knowledge = ResearchKnowledge()

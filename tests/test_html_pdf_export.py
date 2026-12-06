@@ -1,11 +1,11 @@
 """The exact saved HTML is printed in an isolated, invisible worker."""
 from pathlib import Path
-import hashlib,json,subprocess,tempfile,unittest
+import hashlib,io,json,subprocess,tempfile,unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 from tests import ROOT
 from researchhelper.contracts import ContractError
-from researchhelper.html_pdf import render_saved_html
+from researchhelper.html_pdf import _normalize_quartz_xref, render_saved_html
 
 
 class HTMLPDFExportTests(unittest.TestCase):
@@ -21,7 +21,10 @@ class HTMLPDFExportTests(unittest.TestCase):
 
     def success(self,arguments,**options):
         self.arguments=arguments
-        self.assertEqual(Path(arguments[1]),self.source)
+        print_source = Path(arguments[1])
+        self.assertEqual(print_source.parent, Path(arguments[0]).parent)
+        self.assertNotEqual(print_source, self.source)
+        self.assertEqual(print_source.read_bytes(), self.raw)
         self.assertEqual(options['timeout'],40)
         self.assertNotEqual(Path(arguments[0]),self.worker)
         Path(arguments[2]).write_bytes(b'%PDF-'+b'x'*1200)
@@ -44,6 +47,28 @@ class HTMLPDFExportTests(unittest.TestCase):
             result=self.success(arguments,**options);self.source.write_text('changed during conversion');return result
         with patch('researchhelper.html_pdf.subprocess.run',side_effect=changed),self.assertRaises(ContractError):self.render()
         self.assertFalse(Path(self.arguments[0]).parent.exists())
+
+    def test_worker_input_remains_verified_while_the_saved_source_changes(self):
+        def read_copy(arguments, **options):
+            self.source.write_bytes(b'Content of a different report')
+            try:
+                return self.success(arguments, **options)
+            finally:
+                self.source.write_bytes(self.raw)
+
+        with patch('researchhelper.html_pdf.subprocess.run', side_effect=read_copy):
+            self.assertTrue(self.render().startswith(b'%PDF-'))
+        self.assertFalse(Path(self.arguments[1]).exists())
+
+    def test_non_object_worker_receipt_is_a_report_conversion_failure(self):
+        def empty_receipt(arguments, **options):
+            result = self.success(arguments, **options)
+            result.stdout = '[]'
+            return result
+
+        with patch('researchhelper.html_pdf.subprocess.run', side_effect=empty_receipt):
+            with self.assertRaisesRegex(ContractError, '可导出同一报告的HTML'):
+                self.render()
 
     def test_worker_failure_or_unrequested_ui_does_not_produce_a_success(self):
         for change in ('failure','foreground_opened','system_panels_shown','physical_job_sent','engine'):
@@ -121,6 +146,35 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 
 @unittest.skipUnless(os.environ.get('RESEARCHHELPER_NATIVE_PDF')=='1','Requires the explicitly built macOS worker')
 class NativeHTMLPDFTests(unittest.TestCase):
+    def test_risk_heading_keeps_opening_lines_while_long_risk_can_split(self):
+        from researchhelper.report_designer import RISK_PRINT_STYLE
+        from pypdf import PdfReader
+
+        for profile in ('standard', 'detailed'):
+            for old_html, height in ((True, 1035), (False, 400)):
+                with self.subTest(profile=profile, old_html=old_html), tempfile.TemporaryDirectory() as temp:
+                    style = '' if old_html else RISK_PRINT_STYLE
+                    text = 'RISKOPEN ' + 'An observation may change. ' * 490 + 'RISKEND'
+                    path = Path(temp)/'report.html'
+                    path.write_text(f"""<!doctype html><html><head><style>
+                        body {{ margin:0;font:14px/1.4 sans-serif }} main {{ width:196mm }}
+                        h2 {{ display:flex;font-size:16px;line-height:1.4;margin:0 0 5px }}
+                        #risk ul {{ margin:5px 0 }} #risk li {{ break-inside:avoid }}
+                        {style}</style></head><body class="rh-publication" data-report-variant="{profile}">
+                        <main><div style="height:{height}px">PRIOR</div><section id="risk"><h2>RISKTITLE</h2>
+                        <ul><li>{text}</li></ul></section></main>
+                        <script id="rh-publication-document" type="application/json">{{}}</script></body></html>""")
+                    frozen = path.read_bytes()
+                    pdf = render_saved_html(path, expected_sha256=hashlib.sha256(frozen).hexdigest(), resources=ROOT)
+                    self.assertEqual(frozen, path.read_bytes())
+                    pages = [p.extract_text() for p in PdfReader(io.BytesIO(pdf), strict=True).pages]
+                    title = [i for i,p in enumerate(pages) if 'RISKTITLE' in p]
+                    self.assertEqual(title, [i for i,p in enumerate(pages) if 'RISKOPEN' in p])
+                    self.assertEqual(title, [1 if old_html else 0])
+                    self.assertLess(title[0], len(pages)-1)
+                    self.assertIn('RISKEND', pages[-1])
+                    self.assertIn(''.join(text.split()), ''.join(''.join(pages).split()))
+
     def test_detailed_observations_leave_room_for_risk_and_source(self):
         from lxml import html
         from pypdf import PdfReader
@@ -213,5 +267,80 @@ class NativeHTMLPDFTests(unittest.TestCase):
                 self.assertEqual(list(root.glob('.pdf-render-*')),[])
         finally:server.shutdown();server.server_close();thread.join(timeout=3)
         self.assertFalse(thread.is_alive())
+
+class QuartzReferenceTableTests(unittest.TestCase):
+    """Synthetic fixed-width table with a real, reachable URI annotation."""
+
+    @staticmethod
+    def example(*, missing=True, referred=False, occupied=False, invalid_stream=False):
+        bodies = [
+            b'<< /Type /Catalog /Pages 2 0 R >>',
+            b'<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+            b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Annots [6 0 R] >>',
+            b'(existing object)' if occupied else None,
+            b'<< /Producer (macOS Version 15.7.8 Quartz PDFContext) >>',
+            b'<< /Type /Annot /Subtype /Link /Rect [1 1 15 15] /A << /S /URI /URI (https://example.invalid/) >> >>']
+        if invalid_stream:
+            bodies.append(b'<< /Length 3 /Filter /FlateDecode >>\nstream\nabc\nendstream')
+        if referred:
+            bodies[0] = b'<< /Type /Catalog /Pages 2 0 R /Extra 4 % PDF comment\n0 R >>'
+        data = bytearray(b'%PDF-1.3\n')
+        entries = [b'0000000000 65535 f \n']
+        for number, body in enumerate(bodies, 1):
+            offset = len(data)
+            if body is not None:
+                header = (b'004 % alternative header\n00 obj\n' if number == 4 and occupied == 'alternative'
+                          else f'{number} 0 obj\n'.encode())
+                data.extend(header + body + b'\nendobj\n')
+            if number == 4:
+                entries.append(b'0000000000 00000 n \n' if missing else b'0000000000 00001 f \n')
+            else:
+                entries.append(f'{offset:010d} 00000 n \n'.encode())
+        if not missing:
+            entries[0] = b'0000000004 65535 f \n'
+        start = len(data)
+        return (bytes(data) + f'xref\n0 {len(entries)}\n'.encode() + b''.join(entries)
+                + f'trailer\n<< /Size {len(entries)} '.encode() + b'/Root 1 0 R /Info 5 0 R /ID [<01><02>] >>\n'
+                + f'startxref\n{start}\n%%EOF\n'.encode())
+
+    def test_verified_worker_repairs_only_the_free_chain_and_preserves_the_link(self):
+        from pypdf import PdfReader
+        raw = self.example()
+        with patch('researchhelper.html_pdf.sys.platform', 'darwin'), patch('researchhelper.html_pdf.subprocess.run') as verify:
+            normalized = _normalize_quartz_xref(raw, Path('/private/worker'))
+            verify.assert_called_once_with(['/usr/bin/codesign', '--verify', '--strict', '/private/worker'],
+                                           check=True, capture_output=True, timeout=5)
+            self.assertEqual(normalized, self.example(missing=False))
+            self.assertIs(_normalize_quartz_xref(normalized, Path('/private/worker')), normalized)
+            self.assertEqual(verify.call_count, 1)
+        for data in (raw, normalized):
+            page = PdfReader(io.BytesIO(data), strict=True).pages[0]
+            self.assertEqual(list(page.mediabox), [0, 0, 595, 842])
+            self.assertEqual(page['/Annots'][0].get_object()['/A']['/URI'], 'https://example.invalid/')
+
+    def test_damage_and_unsupported_layouts_stay_unchanged(self):
+        raw = self.example()
+        start = raw.index(b'xref\n0 7\n')
+        offset = start + len(b'xref\n0 7\n') + 20
+        cases = [self.example(referred=True), self.example(occupied=True), raw[:-7],
+                 raw[:offset] + b'0000000001' + raw[offset+10:],
+                 raw.replace(b'/Root 1 0 R', b'/Prev 0 /Root 1 0 R'),
+                 raw.replace(b'/ID [', b'/ByteRange [0 1 2 3] /ID ['),
+                 raw.replace(b'Quartz PDFContext', b'Other  PDFContext'),
+                 raw.replace(b'65535 f ', b'00001 f '),
+                 # Even a disconnected object with an unusual header rules out repair.
+                 self.example(occupied='alternative'), self.example(invalid_stream=True)]
+        with patch('researchhelper.html_pdf.sys.platform', 'darwin'), patch('researchhelper.html_pdf.subprocess.run') as check:
+            for data in cases:
+                with self.subTest(sha256=hashlib.sha256(data).hexdigest()):
+                    self.assertIs(_normalize_quartz_xref(data, Path('/private/worker')), data)
+            check.assert_not_called()
+        with patch('researchhelper.html_pdf.sys.platform', 'darwin'), patch('researchhelper.html_pdf.subprocess.run',
+                side_effect=subprocess.CalledProcessError(1, 'codesign')):
+            self.assertIs(_normalize_quartz_xref(raw, Path('/private/worker')), raw)
+        with patch('researchhelper.html_pdf.sys.platform', 'win32'), patch('researchhelper.html_pdf.subprocess.run') as check:
+            self.assertIs(_normalize_quartz_xref(raw, Path('/private/worker')), raw)
+            check.assert_not_called()
+
 
 if __name__=='__main__':unittest.main()

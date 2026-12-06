@@ -1,40 +1,46 @@
 """Task-state evidence never becomes proof that a document omits information."""
 import copy
-import hashlib
 import json
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from tests import ROOT
+from tests.financial_presentation_fixture import load_review_task
 from researchhelper import argument_support as review
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import canonical
 from researchhelper.engine import ResearchAgent
+from researchhelper.model_presentation import restore
 from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import analysis_contract
 from researchhelper.reports import compose
 
 POLICY = 'negative_claim_scope_version'
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-f0zv6cul/task.json'
+UNSUPPORTED_ABSENCE = '报告未明确分项金额，未提供将财务公司存款业务与酒类销售收现拆分核算的调节表。'
+
+
+def proposal_with_unsupported_absence(task):
+    """Insert a synthetic unsupported sentence into a detached retained draft."""
+    proposal = copy.deepcopy(task['host_result'])
+    answer, = proposal['answers'].values()
+    answer['numeric_segments']['answer'].append(dict(text=UNSUPPORTED_ABSENCE))
+    return proposal
 
 
 class NegativeClaimReviewScopeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original_hash = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.old = json.loads(RETAINED.read_text())
+        cls.old = load_review_task()
+        cls.old.pop(POLICY)
+        cls.old['input_hash'] = input_fingerprint(cls.old)
         cls.task = copy.deepcopy(cls.old)
         cls.task[POLICY] = 1
         cls.task['input_hash'] = input_fingerprint(cls.task)
-        cls.proposal = cls.task['host_result']
+        cls.proposal = proposal_with_unsupported_absence(cls.task)
         with patch('socket.socket.connect', side_effect=AssertionError('Offline negative-claim review')):
-            cls.original = review.review_request(cls.old, cls.old['host_result'])
+            cls.original = review.review_request(cls.old, cls.proposal)
             cls.request = review.review_request(cls.task, cls.proposal)
-
-    @classmethod
-    def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest() == cls.original_hash
 
     def test_scope_separates_task_processing_state_from_document_omission(self):
         rule = self.request['scope']['absence_claim_scope']
@@ -45,11 +51,11 @@ class NegativeClaimReviewScopeTests(unittest.TestCase):
         self.assertTrue(any(row['omitted_characters'] > 0 for row in self.request['reading_coverage']))
         self.assertEqual(self.request['reading_coverage'], self.original['reading_coverage'])
 
-    def test_every_actual_field_and_source_remains_verbatim_in_the_review(self):
+    def test_every_field_and_actual_source_remains_verbatim_in_the_review(self):
         for key in ('targets','evidence','calculations','knowledge','proposal'):
             self.assertEqual(self.request[key], self.original[key], key)
         text = ''.join(target['text'] for target in self.request['targets'])
-        self.assertIn('未提供将财务公司存款业务与酒类销售收现拆分核算的调节', text)
+        self.assertIn(UNSUPPORTED_ABSENCE, text)
         self.assertEqual(self.task['questions'], self.old['questions'])
         self.assertEqual(self.task['ledger'], self.old['ledger'])
 
@@ -57,12 +63,12 @@ class NegativeClaimReviewScopeTests(unittest.TestCase):
         for short in (False, True):
             messages = review.review_messages(self.request, use_reference_units=short)
             system = messages[0]['content']
-            shown = json.loads(messages[1]['content'])
+            shown = restore(json.loads(messages[1]['content']))
             self.assertIn('即使该句在limitation中也不能放行', system)
             self.assertIn('否则标insufficient', system)
             self.assertEqual(shown['scope']['absence_claim_scope'], self.request['scope']['absence_claim_scope'])
             self.assertEqual(shown['reading_coverage'], self.request['reading_coverage'])
-            for original, target in zip(self.request['targets'], shown['targets']):
+            for original, target in zip(self.request['targets'], shown['targets'], strict=True):
                 if short:
                     self.assertEqual(''.join(unit['text'] for unit in target['units']), original['text'])
                 else:
@@ -76,7 +82,7 @@ class NegativeClaimReviewScopeTests(unittest.TestCase):
             task = copy.deepcopy(self.old)
             if value is not None: task[POLICY] = value
             task['input_hash'] = input_fingerprint(task)
-            request = review.review_request(task, task['host_result'])
+            request = review.review_request(task, self.proposal)
             self.assertNotIn('absence_claim_scope', request['scope'])
             self.assertNotIn('即使该句在limitation中也不能放行', review.review_messages(request)[0]['content'])
 
@@ -93,8 +99,11 @@ class NegativeClaimReviewScopeTests(unittest.TestCase):
                 self.assertFalse(rule['automatic_approval'])
                 self.assertIn('不等于公司未提供或报告未披露', rule['rule'])
                 self.assertEqual(canonical(task), before)
+                legacy = copy.deepcopy(task)
+                legacy.pop(POLICY)
+                legacy['input_hash'] = input_fingerprint(legacy)
+                self.assertNotIn('absence_review_boundary', analysis_contract(legacy)['client_writing'])
             finally: agent.close_runtime()
-        self.assertNotIn('absence_review_boundary', analysis_contract(self.old)['client_writing'])
 
     def test_formal_policy_is_input_bound_and_frozen_without_model_calls(self):
         with tempfile.TemporaryDirectory(prefix='negative-claim-policy-') as folder:

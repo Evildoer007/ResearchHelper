@@ -1,5 +1,6 @@
 """Registered navigation saves a call, not source or financial verification."""
 import copy
+import gzip
 import hashlib
 import json
 from types import SimpleNamespace
@@ -15,14 +16,19 @@ from researchhelper.source_reader import (CONTEXT_LIMIT, MAX_REQUESTS, binding, 
     read, registered_reading_requests, validate_reading)
 
 POLICY = 'registered_source_reading_version'
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-9bcz84uu/task.json'
+RETAINED = ROOT / 'tests/fixtures/financial-original.json.gz'
+RETAINED_SHA256 = '64e6a11743e89d97445d48792b0f883f8fadf6abcf87d70ffc7b8401261ad9dc'
 
 
 class RegisteredSourceReadingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original_hash = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.old = json.loads(RETAINED.read_text())
+        original = RETAINED.read_bytes()
+        assert hashlib.sha256(original).hexdigest() == RETAINED_SHA256
+        cls.old = json.loads(gzip.decompress(original))['task']
+        # Exercise the legacy and registered pathways from the same report bytes.
+        cls.old.pop(POLICY, None)
+        cls.old['input_hash'] = input_fingerprint(cls.old)
         cls.task = copy.deepcopy(cls.old)
         cls.task[POLICY] = 1
         cls.task['input_hash'] = input_fingerprint(cls.task)
@@ -35,7 +41,7 @@ class RegisteredSourceReadingTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest() == cls.original_hash
+        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest() == RETAINED_SHA256
 
     def test_registered_requests_keep_actual_source_hashes_and_question_scope(self):
         items = {i['id']: i for i in self.context['catalog']['items']}
@@ -98,7 +104,8 @@ class RegisteredSourceReadingTests(unittest.TestCase):
 
     def test_engine_uses_one_extraction_call_and_keeps_the_delivery_reserve(self):
         task = copy.deepcopy(self.task)
-        task.update(status='运行中', run_mode='model', reasoning_state={})
+        task.update(status='运行中', run_mode='model', reasoning_state={}, host_result={})
+        task['input_hash'] = input_fingerprint(task)
         task['ledger']['used']['model_calls'] = 6
         task['ledger']['dispatches'] = []
         protected = copy.deepcopy((task['evidence'], task['questions'], task['source_records'], task['calculations']))

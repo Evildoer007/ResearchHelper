@@ -109,6 +109,10 @@ class OfficialReleaseChannelTests(unittest.TestCase):
     def test_old_tasks_are_not_silently_upgraded(self):
         self.assertEqual(acquisition_channels()['version'],2)
         self.task.pop('official_channels_version')
+        from researchhelper.event_market import POLICY as event_policy, OPERATION as event_history
+        remaining = [t['operation'] for t in data_request_contract(self.task)['tools'] if t['source']=='official']
+        self.assertEqual(remaining, [event_history])
+        self.task.pop(event_policy)
         contract=data_request_contract(self.task)
         self.assertFalse(any(t['source']=='official' for t in contract['tools']))
         self.assertEqual(contract['acquisition_channels']['version'],1)

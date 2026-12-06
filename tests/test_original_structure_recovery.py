@@ -1,31 +1,35 @@
-"""One existing correction slot for exact original-field structure errors."""
+"""One correction slot for original-field errors from a simulated provider."""
 import copy
-import json
 import socket
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from tests import ROOT
+from tests.original_reading_fixture import original_task
 from researchhelper.contracts import ContractError, charge, fingerprint
 from researchhelper.engine import ResearchAgent
 from researchhelper.output_schema import original_span_output_schema
 from researchhelper.reasoning import extractable_source_views
 
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-ve7xgdlc/task.json'
-
 
 class OriginalStructureRecoveryTests(unittest.TestCase):
     def setUp(self):
-        self.original = RETAINED.read_bytes()
-        self.task = json.loads(self.original)
-        self.task['original_span_diagnostics_version'] = 1
+        self.task = original_task()
+        self.task.update(batch=1, original_span_diagnostics_version=1, extraction_submission_recovery_version=1)
+        self.original = fingerprint(self.task['source_records'])
         self.payload = dict(untrusted_sources=extractable_source_views(self.task))
         self.schema = original_span_output_schema(self.task, self.payload['untrusted_sources'])
-        self.event = self.task['ledger']['dispatches'][-1]
-        self.event.update(output_schema_hash=fingerprint(self.schema), structured_output_diagnostic=dict(
-            version=1, automatic_repair=False, submitted_values_retained=False,
-            schema_issues=[dict(path='$.selections[*]', code='unknown_fields')]))
+        self.assertIsNotNone(self.schema)
+        # Simulate a complete format rejection against the actual selector schema.
+        self.event = dict(kind='model_calls', research_phase='extract', status='失败',
+            batch=self.task['batch'], failure_code='structured_output_rejected',
+            structured_failure_category='invalid_original_spans', provider_completion_status='completed',
+            response_body_complete=True, finish_reason='stop', output_protocol='strict_original_spans_v1',
+            output_schema_hash=fingerprint(self.schema), structured_output_diagnostic=dict(
+                version=1, automatic_repair=False, submitted_values_retained=False,
+                schema_issues=[dict(path='$.selections[*]', code='unknown_fields')]))
+        self.task['ledger']['used']['model_calls'] = 4
+        self.task['ledger']['dispatches'].append(self.event)
         self.index = len(self.task['ledger']['dispatches']) - 1
         self.agent = ResearchAgent.__new__(ResearchAgent)
         self.agent.model = SimpleNamespace()
@@ -37,7 +41,7 @@ class OriginalStructureRecoveryTests(unittest.TestCase):
         self.addCleanup(guard.stop)
 
     def tearDown(self):
-        self.assertEqual(RETAINED.read_bytes(), self.original)
+        self.assertEqual(fingerprint(self.task['source_records']), self.original)
         self.assertEqual(self.task['ledger']['limits'], self.before['limits'])
 
     def recover(self):

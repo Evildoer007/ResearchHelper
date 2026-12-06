@@ -25,7 +25,7 @@ global.RHDeskViews.sources=function(task,ctx){
    const title=[group.object,collections.some(item=>item.kind!==group.kind)?states[group.kind]:'',
     group.composition?'指数成分':''].filter(Boolean).join(' · ');
    const compact=D.recentReadings(group,task,ctx);
-   const data=D.grid(group,task,ctx,{results:true,calculations});
+   const data=D.grid(group,task,compact?ctx:{...ctx,rawValues:true},{results:true,calculations});
    return '<section class="source-comparison" data-source-group>'
     +(title?'<header><h4>'+esc(title)+'</h4></header>':'')+compact
     +(compact?'<details class="desk-disclosure source-observations" data-reading-key="'+esc('source-data:'+id+':'+group.object+':'+group.kind)+'">'
@@ -42,9 +42,11 @@ global.RHDeskViews.sources=function(task,ctx){
  }).filter(Boolean);
  const nav=sections.length>1?'<nav class="source-category-nav" aria-label="数据分类">'+sections.map(entry=>
   '<a href="#research-data-'+entry.id+'">'+entry.label+'</a>').join('')+'</nav>':'';
- const empty=sections.length?'':'<div class="empty"><p>取得的数据和材料会显示在这里。</p></div>';
- return '<div class="desk-view desk-sources desk-sources--matrix"><header class="desk-view-heading desk-data-heading"><h2>研究数据</h2>'
-  +files+'</header>'+failure+nav+sections.map(entry=>entry.html).join('')+empty
+ const emptyMessage=task.status==='失败'?'本次研究未取得数据或资料。':'取得的数据和材料会显示在这里。';
+ const empty=sections.length?'':'<div class="empty"><p>'+emptyMessage+'</p></div>';
+ const heading=sections.length===1&&!files?'<h2 class="sr-only">研究数据</h2>':
+  '<header class="desk-view-heading desk-data-heading"><h2>研究数据</h2>'+files+'</header>';
+ return '<div class="desk-view desk-sources desk-sources--matrix">'+heading+failure+nav+sections.map(entry=>entry.html).join('')+empty
   +'<details class="source-process desk-disclosure" data-reading-key="source-process"><summary>运行记录</summary>'
   +catalog.diagnostics+ctx.processDetails(task)+'</details></div>';
 };

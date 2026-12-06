@@ -63,16 +63,18 @@ class ReportLedgerAccessibilityTests(unittest.TestCase):
                 if profile == 'standard':
                     self.assertEqual(figure.get('data-presentation'),'inline')
                     self.assertEqual(figure.xpath('.//span[@data-raw-value]/@data-raw-value'),['100','60'])
+                    self.assertIn('营业收入为1.00亿元，营业成本为6,000.00万元。',figure.text_content())
+                    self.assertNotIn('单位百万元',figure.text_content())
                     target = figure.xpath('./figcaption/a/@href')[0][1:]
                     table = tree.get_element_by_id(target).find('.//table')
                 else:
                     self.assertEqual(figure.get('data-presentation'),'table')
                     table = figure.find('.//table')
+                    self.assertIn('单位百万元',figure.text_content())
                 self.assertIn('单位百万元',table.get('aria-label'))
                 self.assertNotIn('图示单位亿元',table.get('aria-label'))
                 self.assertEqual(table.xpath('./tbody/tr/td[@data-raw-value]/@data-raw-value'),['100','60'])
                 self.assertEqual(table.xpath('./tbody/tr/td[@data-raw-value]/text()'),['100百万元','60百万元'])
-                self.assertIn('单位百万元',figure.text_content())
         self.assertEqual(content,before)
         self.assertEqual(self.fixture.agent.export(task['id']),saved)
 

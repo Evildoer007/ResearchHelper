@@ -58,10 +58,12 @@ class Session:
         self.project = Path(project).resolve()
         self.archive = project_store(self.project, INSTALLATION)
         credentials = source_credentials
+        ifind_credential_revisions = {}
         if allow_network and credentials is None:
-            credentials = DataSettings(self.archive.root).read(private=True)
+            credentials, ifind_credential_revisions, _ = DataSettings(self.archive.root).available_credentials()
         self.agent = ResearchAgent(self.archive, INSTALLATION, offline=not allow_network, source_credentials=credentials,
-            isolate_sources=allow_network, isolate_materials=True, require_argument_support=True, draft_first=True)
+            isolate_sources=allow_network, isolate_materials=True, require_argument_support=True, draft_first=True,
+            ifind_credential_revisions=ifind_credential_revisions)
 
     @contextmanager
     def _executing(self, task_id):

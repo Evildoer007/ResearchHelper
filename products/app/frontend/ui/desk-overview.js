@@ -16,7 +16,6 @@ views.overview=function(task,ctx){
   {stage:1,title:'数据来源',value:summary.observations.length?summary.observations.length+'条记录':summary.sources?'已取得'+summary.sources+'份来源':'尚未取得数据'},
   {stage:2,title:'研究底稿',value:summary.logics?summary.logics+'条逻辑':summary.answers?summary.answers+'项分析':'尚未形成分析'},
   {stage:3,title:'研究报告',value:report},
-  {stage:4,title:'跟踪复核',value:summary.conditions?summary.conditions+'项条件':'尚未登记条件'},
  ];
  const pipeline='<nav class="desk-pipeline" aria-label="研究产物进度">'+stages.map(item=>'<button type="button" class="desk-flow-step" data-stage="'+item.stage+'" aria-label="查看'+item.title+'，'+text(item.value)+'"><span><strong>'+item.title+'</strong><span>'+text(item.value)+'</span></span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg></button>').join('')+'</nav>';
  const questionRow=q=>'<li data-question-id="'+text(q.id)+'" tabindex="-1">'+text(q.question)+'</li>';

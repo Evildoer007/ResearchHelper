@@ -1,12 +1,11 @@
 """Finite literal addresses exclude impossible shorthand, not source numbers."""
 import copy
-import hashlib
-import json
 import unittest
 
-from tests import ROOT
+from tests.original_reading_fixture import original_task
 from tests.probe_etf_extraction_context import payload_for
-from researchhelper.contracts import canonical
+from tests.test_original_interval_context import prepare_interval_fixture
+from researchhelper.contracts import canonical,fingerprint
 from researchhelper.output_schema import (_original_span_choices,_adjacent_quantity_units,
     original_span_output_schema,original_span_prompt,provider_request_schema,ORIGINAL_SPAN_PROTOCOL)
 from researchhelper.planning import input_fingerprint
@@ -18,16 +17,14 @@ POLICY='method_literal_address_version'
 class MethodLiteralAddressTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.retained=ROOT/'result/acceptance/autonomous-data-phase-9xcpusbz/task.json'
-        cls.digest=hashlib.sha256(cls.retained.read_bytes()).hexdigest()
-        cls.task=json.loads(cls.retained.read_text());cls.task[POLICY]=1
-        cls.task['input_hash']=input_fingerprint(cls.task)
+        cls.task = prepare_interval_fixture(policies=(POLICY, 'method_excerpt_selection_version'))
+        cls.digest = fingerprint(cls.task['source_records'])
         cls.views=cls.task['reasoning_state']['reading']['bundle']['views']
         cls.schema=original_span_output_schema(cls.task,cls.views)
 
     @classmethod
     def tearDownClass(cls):
-        assert hashlib.sha256(cls.retained.read_bytes()).hexdigest()==cls.digest
+        assert fingerprint(cls.task['source_records']) == cls.digest
 
     def test_short_form_enumerates_only_actual_same_source_unit_addresses(self):
         choices={c['source_ref']:c for c in _original_span_choices(self.task,self.views)}
@@ -63,9 +60,7 @@ class MethodLiteralAddressTests(unittest.TestCase):
             self.assertEqual(expected,original_span_output_schema(task,self.views)['properties']['selections'])
 
     def test_all_four_originals_and_obligations_fit_the_same_budget(self):
-        task=json.loads((ROOT/'result/acceptance/autonomous-data-phase-yr9yq5lu/task.json').read_text())
-        task.update({POLICY:1,'method_excerpt_selection_version':1,'structured_schema_sharing_version':1})
-        task['input_hash']=input_fingerprint(task)
+        task=original_task(dense=True)
         payload=payload_for(task);projected=original_span_prompt(payload,task)
         schema=original_span_output_schema(task,payload['untrusted_sources'])
         self.assertEqual(len(projected['untrusted_sources']),4)

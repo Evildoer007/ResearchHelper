@@ -20,7 +20,8 @@ class NativeShellContractTests(unittest.TestCase):
         self.assertNotIn('kill(process.processIdentifier', SOURCE)
         self.assertIn('process.standardInput = lifetime', SOURCE)
         self.assertIn('try? lifetime?.close()', SOURCE)
-        self.assertIn('DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: deadline)', SOURCE)
+        self.assertIn('backendQuitDeadline = quitTimer(after: 5)', SOURCE)
+        self.assertIn('RunLoop.main.add(timer, forMode: .modalPanel)', SOURCE)
         self.assertIn('NSApp.reply(toApplicationShouldTerminate: true)', SOURCE)
         self.assertIn('errors.fileHandleForReading.readabilityHandler', SOURCE)
         self.assertIn('withTimeInterval: 25', SOURCE)
@@ -41,7 +42,8 @@ class NativeShellContractTests(unittest.TestCase):
     def test_artifact_save_requires_the_current_workspace_and_preserves_its_owner(self):
         saving = SOURCE.split('func receiveArtifactSave(', 1)[1].split('func canPrint(', 1)[0]
         self.assertIn('sourceView === webView, mainFrame, allowed(sourceURL), sourceURL.path == "/"', saving)
-        self.assertIn('panel.beginSheetModal(for: window)', saving)
+        self.assertIn('owner === window, owner.isVisible, owner.attachedSheet == nil', saving)
+        self.assertIn('panel.beginSheetModal(for: owner)', saving)
         self.assertIn('self.activeSavePanel === panel', saving)
         self.assertIn('token == self.navigationState.generation', saving)
 

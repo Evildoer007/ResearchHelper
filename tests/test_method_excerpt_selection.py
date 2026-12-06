@@ -1,12 +1,10 @@
 """Explicit multi-line numeric excerpts, with unchanged financial checks."""
 import copy
-import hashlib
-import json
 import unittest
 
-from tests import ROOT
 from tests import test_original_interval_context as interval
-from researchhelper.contracts import ContractError,canonical
+from tests.original_reading_fixture import original_task
+from researchhelper.contracts import ContractError,canonical,fingerprint
 from researchhelper.evidence import candidate_evidence,validate_calculation_context_basis
 from researchhelper.output_schema import (_original_span_choices,original_span_output_schema,
     decode_original_spans,original_span_prompt,provider_request_schema,ORIGINAL_SPAN_PROTOCOL)
@@ -20,18 +18,15 @@ POLICY='method_excerpt_selection_version'
 class MethodExcerptSelectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.retained=ROOT/'result/acceptance/autonomous-data-phase-h7v8ptz5/task.json'
-        cls.digest=hashlib.sha256(cls.retained.read_bytes()).hexdigest()
-        cls.task=json.loads(cls.retained.read_text())
-        cls.task[POLICY]=1
-        cls.task['input_hash']=input_fingerprint(cls.task)
+        cls.task = interval.prepare_interval_fixture(split_management_label=True, policies=(POLICY,))
+        cls.digest = fingerprint(cls.task['source_records'])
         cls.views=cls.task['reasoning_state']['reading']['bundle']['views']
         cls.choices=_original_span_choices(cls.task,cls.views)
         cls.schema=original_span_output_schema(cls.task,cls.views)
 
     @classmethod
     def tearDownClass(cls):
-        assert hashlib.sha256(cls.retained.read_bytes()).hexdigest()==cls.digest
+        assert fingerprint(cls.task['source_records']) == cls.digest
 
     def wire(self,index=0):
         wire=interval.OriginalIntervalContextTests.wire(self,index)
@@ -39,8 +34,8 @@ class MethodExcerptSelectionTests(unittest.TestCase):
         item=wire['selections'][0]
         line=next(row['line'] for row in choice['number_tokens']
                   if row['ref']==item['number_reference']['literal_ref'])
-        span=dict(start=line,end=line+1)
-        self.assertEqual(choice['lines'][line]['part'],choice['lines'][line+1]['part'])
+        span=dict(start=line-1,end=line)
+        self.assertEqual(choice['lines'][line-1]['part'],choice['lines'][line]['part'])
         item['number_reference']['text_span']=span
         for entry in item['contexts']:
             if entry['field'] in ('metric','rate_period'):
@@ -63,14 +58,14 @@ class MethodExcerptSelectionTests(unittest.TestCase):
             self.assertEqual((item['value'],item['unit']),(0.15,'%'))
 
     def test_truncated_excerpt_does_not_borrow_context_from_another_line(self):
-        wire=self.wire();span=wire['selections'][0]['number_reference']['text_span'];span['end']=span['start']
+        wire=self.wire();span=wire['selections'][0]['number_reference']['text_span'];span['start']=span['end']
         spec=self.decode(wire)
         source=next(row for row in self.task['source_records'] if row['id']==spec['artifact_id'])
         with self.assertRaisesRegex(ContractError,'费用类别依据须位于'):
             candidate_evidence(self.task,source,spec)
 
     def test_number_outside_explicit_excerpt_is_not_moved_into_it(self):
-        wire=self.wire();span=wire['selections'][0]['number_reference']['text_span'];span['start']+=1
+        wire=self.wire();span=wire['selections'][0]['number_reference']['text_span'];span['end']=span['start']
         with self.assertRaises(ContractError):self.decode(wire)
 
     def test_omitted_or_invalid_excerpt_is_not_repaired(self):
@@ -91,10 +86,8 @@ class MethodExcerptSelectionTests(unittest.TestCase):
             # complete selection grammar, not another input's binding hash.
             self.assertEqual(schema['properties']['selections'],actual['properties']['selections'])
 
-    def test_four_actual_originals_still_fit_without_trimming_or_extra_budget(self):
-        task=json.loads((ROOT/'result/acceptance/autonomous-data-phase-yr9yq5lu/task.json').read_text())
-        task.update({POLICY:1,'structured_schema_sharing_version':1})
-        task['input_hash']=input_fingerprint(task)
+    def test_four_originals_still_fit_without_trimming_or_extra_budget(self):
+        task=original_task(dense=True)
         payload=payload_for(task);schema=original_span_output_schema(task,payload['untrusted_sources'])
         projected=original_span_prompt(payload,task)
         wire=provider_request_schema(task,schema,ORIGINAL_SPAN_PROTOCOL)

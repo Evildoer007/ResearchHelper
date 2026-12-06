@@ -181,5 +181,27 @@ class AutomaticReportVisualTests(unittest.TestCase):
         self.assertIn('&lt;A&gt;',html);self.assertIn('href="#source-1"',html)
         self.assertNotIn('>\u003cA\u003e<',html)
 
+    def test_change_ledger_claims_only_input_cells_in_the_declared_periods(self):
+        from lxml.html import fromstring
+
+        before, after = '20250630', '20260630'
+        calculation = dict(id='A1', method='raw_change_v1', data_refs=['D1', 'D2'],
+                           value=-7.128167265937923, display='-7.13', unit='%')
+        content = dict(draft=dict(calculations=[calculation], facts=[
+            dict(id='D1', period=before, value=371280948000),
+            dict(id='D2', period=after, value=344815421000)]))
+        spec = dict(kind='changes', name='经营指标变化', dates=['营业收入'], values=[calculation['value']],
+                    comparison=before, period=after, unit='%', data_refs=['D1', 'D2'], calculation_refs=['A1'])
+        chosen, = select_figures(content, [spec])
+        ledger = fromstring(ledger_html(chosen, '<div></div>', 'source-1'))
+        self.assertEqual(ledger.xpath('.//td/@data-observation-id'), ['D1', 'D2'])
+        self.assertEqual(ledger.xpath('.//td/text()'), ['371,280,948,000', '344,815,421,000', '-7.13%'])
+        self.assertEqual(ledger.xpath('.//a/@href'), ['#source-1'])
+
+        calculation['data_refs'].reverse()
+        reversed_choice, = select_figures(content, [spec])
+        invalid_ledger = fromstring(ledger_html(reversed_choice, '<div></div>', 'source-1'))
+        self.assertFalse(invalid_ledger.xpath('.//*[@data-observation-id]'))
+
 
 if __name__=='__main__':unittest.main()

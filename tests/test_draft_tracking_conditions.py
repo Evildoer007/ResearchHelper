@@ -157,6 +157,22 @@ class DraftTrackingConditionsTests(unittest.TestCase):
         self.assertIn(RULE['condition'], render(saved['content'], ROOT, report_profile='detailed'))
         self.assertTrue(task['delivery'])
 
+    def test_detailed_window_and_source_remain_when_the_condition_moves_to_risk(self):
+        from lxml.html import fromstring
+
+        condition = '若现金回收再次弱于利润，原判断失效。'
+        self.rule = dict(RULE, condition=condition)
+        _, saved = self.control.run_task()
+        detailed = fromstring(render(saved['content'], ROOT, report_profile='detailed'))
+        tracking, = detailed.xpath('//main//div[@class="draft-tracking-rule"]')
+        self.assertIn(RULE['window'], tracking.text_content())
+        self.assertIn(RULE['source'], tracking.text_content())
+        self.assertNotIn(condition, tracking.text_content())
+        for profile in ('standard', 'detailed'):
+            page = fromstring(render(saved['content'], ROOT, report_profile=profile))
+            self.assertIn(condition, page.get_element_by_id('risk').text_content())
+            self.assertNotIn(condition, page.get_element_by_id('logic-1').text_content())
+
     def test_new_version_preserves_old_conditions_and_compares_without_matching_by_position(self):
         first, saved = self.control.run_task()
         self.rule = dict(RULE, window='下一次完整年度报告发布后', condition='若全年现金兑现未改善，重新评估经营解释。')

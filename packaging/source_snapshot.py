@@ -13,8 +13,16 @@ def source_files(root):
     root = Path(root).resolve()
     record = json.loads((root / 'packaging/package-source-map.json').read_text())
     names = record['files']
-    if not isinstance(names, list) or len(names) != len(set(names)):
+    local_examples = record.get('local_demo_examples', [])
+    if (not isinstance(names, list) or not isinstance(local_examples, list)
+            or not all(isinstance(name, str) for name in [*names, *local_examples])
+            or len(set(names + local_examples)) != len(names) + len(local_examples)):
         raise RuntimeError('Build source map must contain unique paths')
+    if any(PurePosixPath(name).parent != PurePosixPath('packaging/demo/examples') for name in local_examples):
+        raise RuntimeError('Local Demo examples must stay in the registered example directory')
+    local_paths = [root / name for name in local_examples]
+    if any(path.exists() or path.is_symlink() for path in local_paths):
+        names = names + local_examples  # An installed showcase must be present as a complete set.
     files = []
     for name in names:
         if not isinstance(name, str) or '\\' in name or ':' in name:

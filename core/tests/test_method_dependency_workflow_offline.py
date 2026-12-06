@@ -6,9 +6,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from lxml import html
+
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import METHOD_REGISTRY
 from researchhelper.engine import ResearchAgent
+from researchhelper.report_designer import design
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -106,6 +109,19 @@ class MethodDependencyWorkflowTests(unittest.TestCase):
                 self.assertTrue(calculation["dependency_hash"])
                 self.assertEqual(result["questions"][0]["status"], "已回答")
                 self.assert_saved(result)
+                answer = result["questions"][0]
+                self.assertEqual(answer["answer"], host["answers"]["q1"]["answer"])
+                binding, = answer["numeric_integrity"]["fields"]["answer"]["bindings"]
+                self.assertEqual((binding["ref"], binding["path"], binding["unit"]), ("calc_main", "value", "%"))
+                self.assertTrue(binding["supplied_without_unit"])
+                content = self.archive.report(task["id"], 1)["content"]
+                for profile in ("standard", "detailed"):
+                    page = html.document_fromstring(design(content, ROOT, profile=profile)["html"])
+                    reading, = page.xpath('//article[@data-question-ref="q1"]//p[@data-answer-part]/a[@class="quantity-link"]')
+                    self.assertEqual(reading.get("href"), "#calc_main")
+                    shown = reading.text_content()
+                    self.assertTrue(shown.endswith("%"))
+                    self.assertEqual(Decimal(shown.removesuffix("%")), Decimal(str(expected)))
 
     def test_fee_different_periods_reject_calculation(self):
         task, host, _ = self.prepare("fee_difference_v1")

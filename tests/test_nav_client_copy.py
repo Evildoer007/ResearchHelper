@@ -70,7 +70,9 @@ class NavClientCopyTests(unittest.TestCase):
         figure = next(iter(figures.values()))
         self.assertIn('listed_etf_unit:510300.SH', figure['basis'])
         self.assertIn('CNY', figure['basis'])
-        self.assertEqual(figure['presentation'], 'chart')
+        self.assertEqual(figure['presentation'], 'table')
+        self.assertIn("data-presentation='inline'",self.page)
+        self.assertEqual([row['value'] for row in figure['rows']], [4.185,4.1856])
         context = self.page.split("<p class='figure-context'>", 1)[1].split('</p>', 1)[0]
         self.assertEqual(context.count('2026-10-21'), 1)
 

@@ -34,7 +34,7 @@ try{
  record.viewportChecks=[];
  for(const width of [390,1024,1440]){
  await page.setViewportSize({width,height:844});
- for(const n of [0,1,2,3,4]){await page.locator('#view-'+n).click();const overflow=await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth);record.viewportChecks.push({width,stage:n,overflow});check(width+' stage '+n+' no overflow',!overflow);}
+ for(const n of [0,1,2,3]){await page.locator('#view-'+n).click();const overflow=await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth);record.viewportChecks.push({width,stage:n,overflow});check(width+' stage '+n+' no overflow',!overflow);}
  }
  await page.locator('#view-2').click();
  const nav=page.locator('.paper-navigation button').first();

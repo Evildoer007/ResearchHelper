@@ -12,8 +12,10 @@ import json
 import tempfile
 import threading
 import unittest
+import sys
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 from lxml import html
 from tests import ROOT
 from tests.test_client_report_audience import fixture
@@ -127,10 +129,16 @@ class ArtifactExportAPICurrent(unittest.TestCase):
 
     def test_prose_and_figure_columns_survive_html_first_conversion(self):
         from researchhelper.artifact_exporter import _layout_segments
-        document=design(self.content,ROOT)['document']
+        from tests.test_repeated_time_visuals import sample
+        report = design(sample(), ROOT)
+        document = report['document']
+        tree = html.document_fromstring(report['html'])
+        html_targets = tree.xpath('//main//div[@class="logic-reading-grid"]//figure//*[@id]/@id')
+        self.assertEqual(html_targets, [f'logic-{index}-chart-1' for index in range(1, 5)])
         grouped=list(_layout_segments(document['blocks']))
         reading=[block for block in grouped if block['kind']=='reading_columns']
-        self.assertEqual(len(reading),2)
+        self.assertEqual([row['spec']['target'] for block in reading
+                          for row in block['panels'][1] if row['kind'] == 'chart'], html_targets)
         self.assertTrue(all(block['columns']==2 for block in reading))
         for block in reading:
             self.assertTrue(any(row['kind']=='paragraph' for row in block['panels'][0]))
@@ -161,6 +169,29 @@ class ArtifactExportAPICurrent(unittest.TestCase):
             self.export(dict(task_id=self.task['id'],profile='standard',format='pdf',visual_profile={'schemes':{'foreign-task-figure':'line'}}))
         self.assertEqual(failure.exception.code,400)
         self.assertEqual(self.server.agent.export(self.task['id']),before)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses the macOS HTML renderer')
+    def test_pdf_renderer_unavailable_leaves_the_same_report_ready_for_html_export(self):
+        from researchhelper.html_pdf import renderer_path
+
+        before = self.server.agent.archive.get(self.task['id'])
+        selection = dict(task_id=self.task['id'], version=1, profile='detailed')
+        with tempfile.TemporaryDirectory() as missing, patch(
+            'researchhelper.html_pdf.renderer_path', side_effect=lambda _: renderer_path(missing)
+        ), self.assertRaises(urllib.error.HTTPError) as failure:
+            self.export(dict(selection, format='pdf'))
+        self.assertEqual(failure.exception.code, 400)
+        with failure.exception as response:
+            error = json.load(response)['error']
+        self.assertIn('可导出同一报告的HTML', error)
+        self.assertNotIn('HTML已保留', error)
+
+        recovered = self.export(dict(selection, format='html'))
+        document = html.document_fromstring(base64.b64decode(recovered['content_base64'], validate=True))
+        proof = json.loads(document.get_element_by_id('rh-publication-document').text)
+        self.assertEqual((recovered['version'], proof['profile']), (1, 'detailed'))
+        self.assertEqual(recovered['report_digest'], proof['content_hash'])
+        self.assertEqual(self.server.agent.archive.get(self.task['id']), before)
 
     def test_repeated_prepared_downloads_leave_no_copies_in_the_archive(self):
         from unittest.mock import patch
@@ -210,6 +241,57 @@ class ArtifactExportAPICurrent(unittest.TestCase):
         self.assertEqual(len(staging), 1)
         self.assertFalse(staging[0].exists())
         self.assertEqual(self.server.agent.export(self.task['id']), before)
+
+class WordEvidenceTableTests(unittest.TestCase):
+    def test_detailed_word_carries_only_an_unambiguous_source_for_the_same_row(self):
+        from docx import Document
+        from researchhelper.artifact_exporter import _docx
+
+        model = dict(profile='detailed', blocks=[dict(kind='table',
+            rows=[['项目', '数值', '依据'], ['收入', '125千元', '证据1']], observation_rows=[[], ['D1']])])
+        main = '<main><table><tr data-observation-id="D1"><td>收入</td><td>125千元</td><td><a href="#ev-D1">证据1</a></td></tr></table></main>'
+        evidence = '<article id="ev-D1"><dl><dt>来源</dt><dd>半年报，第77页表2</dd></dl></article>'
+        for table, articles, profile, expected in (
+            (main, evidence, 'detailed', '证据1\n来源：半年报，第77页表2'),
+            (main, evidence * 2, 'detailed', '证据1'),
+            (main.replace('#ev-D1', '#ev-D2'), evidence, 'detailed', '证据1'),
+            (main.replace('125千元', '125元'), evidence, 'detailed', '证据1'),
+            (main, evidence, 'standard', '证据1'),
+        ):
+            with self.subTest(profile=profile, expected=expected):
+                tree = html.document_fromstring(table + articles)
+                data = _docx(dict(model, profile=profile), main=tree.find('.//main'))
+                self.assertEqual(Document(BytesIO(data)).tables[0].cell(1, 2).text, expected)
+
+
+class WordReportLayoutTests(unittest.TestCase):
+    def test_a4_report_keeps_readable_table_and_formula_without_full_spacer_lines(self):
+        from docx import Document
+        from docx.shared import Mm, Pt
+        from researchhelper.artifact_exporter import _docx
+
+        model = dict(profile='detailed', blocks=[
+            dict(kind='heading', level=2, text='数据依据'),
+            dict(kind='table', rows=[['标的', '收盘点位'], ['HSI.HI', '22958.65']]),
+            dict(kind='formula', mathml='<math><mfrac><mtext>本期收盘</mtext><mtext>基期收盘</mtext></mfrac></math>'),
+            dict(kind='heading', level=2, text='风险提示'),
+            dict(kind='paragraph', text='风险提示仍随正文交付。'),
+        ])
+        paper = Document(BytesIO(_docx(model)))
+        section = paper.sections[0]
+        self.assertEqual((section.page_width.twips, section.page_height.twips), (Mm(210).twips, Mm(297).twips))
+        self.assertEqual(paper.tables[0].cell(1, 1).text, '22958.65')
+        math = paper.paragraphs[2]._p
+        self.assertEqual(math.xpath('.//m:t/text()'), ['本期收盘', '基期收盘'])
+        self.assertEqual(len(math.xpath('.//m:rPr/m:nor')), 2)
+        styles = paper.styles.element
+        self.assertEqual(styles.xpath('./w:docDefaults/w:rPrDefault/w:rPr/w:rFonts/@w:eastAsia'), ['SimSun'])
+        self.assertEqual(styles.xpath('./w:docDefaults/w:rPrDefault/w:rPr/w:lang/@w:eastAsia'), ['zh-CN'])
+        self.assertFalse(styles.xpath('./w:style[@w:styleId="Normal"]/w:rPr/w:rFonts/@w:eastAsiaTheme'))
+        self.assertEqual(paper.paragraphs[1].paragraph_format.line_spacing, Pt(3))
+        self.assertEqual(paper.styles['Heading 1'].paragraph_format.space_before, Pt(7))
+        self.assertEqual([p.text for p in paper.paragraphs[-2:]], ['风险提示', '风险提示仍随正文交付。'])
+
 
 class WorkbookTextLimitTests(unittest.TestCase):
     def test_text_fragments_keep_full_values_and_link_to_their_own_cells(self):

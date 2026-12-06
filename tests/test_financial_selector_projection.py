@@ -1,13 +1,12 @@
 """The selector sees one wire grammar, while full local evidence gates remain."""
 import copy
-import hashlib
-import json
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from tests import ROOT
+from tests.original_reading_fixture import extraction_gateway_payload, retained_financial_task
 from tests.probe_etf_extraction_context import payload_for
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import canonical
@@ -19,24 +18,16 @@ from researchhelper.reasoning import evidence_contract, model_object, MAX_CONTEX
 from researchhelper.reports import compose
 
 POLICY = 'financial_selector_projection_version'
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-k020e_gn/task.json'
 
 
 class FinancialSelectorProjectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.digest = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.old = json.loads(RETAINED.read_text())
-        cls.task = copy.deepcopy(cls.old)
-        cls.task[POLICY] = 1
-        cls.task['input_hash'] = input_fingerprint(cls.task)
+        cls.old = retained_financial_task(**{POLICY: None})
+        cls.task = retained_financial_task(**{POLICY: 1})
         cls.payload = payload_for(cls.task)
         cls.direct = financial_reference_prompt(cls.payload,cls.task)
         cls.batch = original_batch_prompt(cls.payload,cls.task)
-
-    @classmethod
-    def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest() == cls.digest
 
     def test_only_alternative_format_instructions_are_removed_from_the_wire_prompt(self):
         for body in (self.direct,self.batch):
@@ -92,7 +83,7 @@ class FinancialSelectorProjectionTests(unittest.TestCase):
         def capture(task,messages,views):
             captured.append(messages)
             system = messages[0]['content']
-            body = json.loads(messages[-1]['content'])
+            body = extraction_gateway_payload(messages)
             self.assertIn('selector_submission_contract',body['evidence_contract'])
             self.assertIn('Schema是唯一提交格式',system)
             for obsolete in ('record_locator另填','publication选择完整basis_ref','review含question_ids、allowed_natures',

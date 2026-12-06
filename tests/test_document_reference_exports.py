@@ -6,15 +6,18 @@ import json
 from pathlib import Path
 import socket
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
 
 from lxml import etree, html
 from pypdf import PdfReader
+from researchhelper import artifact_exporter
 from researchhelper.artifact_exporter import _docx, _pdf, convert_saved_html, export_report
 from researchhelper.contracts import ContractError, canonical, fingerprint
 from researchhelper.report_designer import design, document_reference_blocks
+from researchhelper.treasury_rates import source_url
 from tests import test_document_content_offline as fixtures
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -122,6 +125,53 @@ class DocumentReferenceExportTests(unittest.TestCase):
         self.assertIn('/Dest',links[0])
         self.assertNotIn('/A',links[0])
         self.assertIn(self.content['evidence'][0]['text'],''.join(page.extract_text() for page in reader.pages))
+
+    def test_verified_source_footer_links_survive_word_and_portable_pdf(self):
+        official = 'https://www.stats.gov.cn/sj/zxfbhjd/202610/t20261019_1965614.html'
+        rates = source_url(dict(series=['DGS2', 'DGS10'], start='2026-10-19', end='2026-10-20'))
+        expected = {official, rates}
+        publication = design(self.content, ROOT)
+        tree = html.document_fromstring(publication['html'])
+        main, node = tree.find('.//main'), tree.get_element_by_id('rh-publication-document')
+        document = json.loads(node.text)
+        for stale_footer in main.xpath('./footer'):
+            main.remove(stale_footer)
+        footer = etree.SubElement(main, 'footer', {'class': 'report-source-line'})
+        paragraph = etree.SubElement(footer, 'p')
+        paragraph.text = '来源：'
+        links = [
+            ('统计公报', official, 'noopener noreferrer'),
+            ('美债收益率', rates, 'noopener noreferrer'),
+            ('非官方地址', 'https://www.stats.gov.cn.example/sj/zxfbhjd/202610/t20261019_1965614.html', 'noopener noreferrer'),
+            ('非规范查询', rates + '&extra=1', 'noopener noreferrer'),
+            ('未声明链接', official.replace('t20261019_1965614', 't20261116_1965839'), 'noopener'),
+        ]
+        for index, (name, address, rel) in enumerate(links):
+            anchor = etree.SubElement(paragraph, 'a', href=address, rel=rel)
+            anchor.text, anchor.tail = name, '、' if index < len(links) - 1 else '。'
+        footer_text = ''.join(paragraph.itertext())
+        document['blocks'].append(dict(kind='paragraph', text=footer_text))
+        node.text = json.dumps(document, ensure_ascii=False).replace('<','\\u003c')
+        source = self.output / 'source-links.html'
+        raw = html.tostring(tree, encoding='utf-8')
+        source.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        with patch.object(artifact_exporter, 'sys', SimpleNamespace(platform='win32')):
+            word, word_document = convert_saved_html(source, 'docx', expected_sha256=digest)
+            pdf, pdf_document = convert_saved_html(source, 'pdf', expected_sha256=digest)
+        with zipfile.ZipFile(BytesIO(word)) as package:
+            relationships = etree.fromstring(package.read('word/_rels/document.xml.rels'))
+        self.assertEqual(set(relationships.xpath('/*/*[@TargetMode="External"]/@Target')), expected)
+        self.assertIn(footer_text, ''.join(word_tree(word).xpath('//w:t/text()', namespaces=NS)))
+        pages = PdfReader(BytesIO(pdf)).pages
+        annotations = [ref.get_object() for page in pages for ref in page.get('/Annots', [])]
+        self.assertEqual({link['/A']['/URI'] for link in annotations if '/A' in link}, expected)
+        self.assertTrue(any('/Dest' in link for link in annotations))
+        pdf_text = ''.join(''.join(page.extract_text().split()) for page in pages)
+        self.assertIn(footer_text, pdf_text)
+        self.assertEqual(word_document['dataset'], document['dataset'])
+        self.assertEqual(pdf_document['dataset'], document['dataset'])
+        self.assertEqual(source.read_bytes(), raw)
 
     def test_missing_or_duplicate_destinations_preserve_text_without_bad_links(self):
         publication=design(self.content,ROOT);document=publication['document']

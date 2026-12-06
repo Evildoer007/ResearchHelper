@@ -70,7 +70,7 @@ def request_shapes(task):
     return [dict(source='official', operation=OPERATION, qualified_id_for_lookup_only=QUALIFIED,
         parameter_keys=['ts_code'], available_parameter_sets=[dict(ts_code=code) for code in codes],
         credential_required=False, raw_only=False, numeric_fields=['unit_nav'],
-        selection_rule='iFinD优先。可按问题选用上交所清单核对净值所属日、份额与单位。当前沪市ETF的最新净值遇到iFinD限额时，报告注明公开清单来源。',
+        selection_rule='iFinD优先。当前沪市ETF最新净值遇到iFinD限额或鉴权不可用时，可用上交所公开清单核对净值、所属日和单位。',
         limitation='仅取得站点实际返回的最近一份清单；不能请求历史日期。NAV属于PRE_TRADING_DAY，不能用TRADING_DAY代替，也不证明历史当时可得。')]
 
 

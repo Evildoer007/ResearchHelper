@@ -37,30 +37,30 @@ def research_library_guides(root):
         asset = resource_directory(root, 'report_design') / 'library-guides.json'
         return json.loads(asset.read_text(encoding='utf-8')) if asset.is_file() else {}
 
-    def section(path, title):
-        lines = (root / path).read_text(encoding='utf-8').splitlines()
-        start = lines.index('## ' + title) + 1
-        result = []
+    def sections(path):
+        entries = {}
+        body = None
         fenced = False
-        for line in lines[start:]:
+        for line in (root / path).read_text(encoding='utf-8').splitlines():
             if not fenced and line.startswith('## '):
-                break
-            result.append(line)
+                title = line[3:].strip()
+                if title in entries:
+                    raise ValueError(f'{path}包含重复章节：{title}')
+                body = entries[title] = []
+                continue
+            if body is not None:
+                body.append(line)
             if line.startswith('```'):
                 fenced = not fenced
-        return result
+        return {title: '\n'.join(body).strip() for title, body in entries.items()}
 
-    methods = section('references/knowledge.md', '三、从问题选择方法')
-    starts = [index for index, line in enumerate(methods) if line.startswith('### ')]
-    ends = starts[1:] + [len(methods)]
-    questions = [[methods[start][4:], '\n'.join(methods[start + 1:end]).strip()]
-                 for start, end in zip(starts, ends)]
-    if not questions or any(not body for _, body in questions):
+    methods = sections('references/research-methods.md')
+    if not methods or any(not title or not body for title, body in methods.items()):
         raise ValueError('研究方法指南缺少问题或操作步骤')
-    report_guide = 'modules/reportcomposer/module.md'
-    return {'questions': questions,
-            'report': '\n'.join(section(report_guide, '对客策略简报')).strip(),
-            'workpaper': '\n'.join(section(report_guide, '内部详细报告')).strip()}
+    report_guide = sections('modules/reportcomposer/module.md')
+    return {'questions': [[title, body] for title, body in methods.items()],
+            'report': report_guide['对客策略简报'],
+            'workpaper': report_guide['内部详细报告']}
 
 
 _REPORT_RESOURCES = {

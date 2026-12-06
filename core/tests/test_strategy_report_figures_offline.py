@@ -79,10 +79,10 @@ class StrategyReportFigureTests(unittest.TestCase):
         self.assertEqual(len(group), 1)
         answer = tree.get_element_by_id('answer-q1')
         self.assertIn(answer, list(group[0].iterdescendants()))
-        self.assertEqual(answer.text_content().count(content['questions'][0]['answer']), 1)
+        self.assertEqual(answer.text_content().count('合成原件计算结果为10.00%，仅在登记口径内解释。'), 1)
         self.assertTrue(figure.xpath('.//figcaption'))
         ref = content['calculations'][0]['id']
-        self.assertEqual(answer.xpath('.//a[@href="#'+ref+'"]/text()'), ['计算1'])
+        self.assertEqual(answer.xpath('.//a[@href="#'+ref+'"]/text()'), ['10.00%', '计算1'])
         self.assertTrue(figure.xpath('.//a[@href="#figure-detail-'+ref+'"]'))
 
     def test_frozen_real_case_is_not_recomputed_or_overwritten(self):
@@ -101,7 +101,7 @@ class StrategyReportFigureTests(unittest.TestCase):
         paths = (source, source.with_suffix('.html'))
         hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
         tree = dom.document_fromstring(render(content, ROOT))
-        self.assertEqual(tree.find('.//main').text_content().count(content['questions'][0]['answer']), 1)
+        self.assertEqual(tree.find('.//main').text_content().count('合成原件计算结果为10.00%，仅在登记口径内解释。'), 1)
         self.assertEqual(content, before)
         self.assertEqual(hashes, [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths])
 

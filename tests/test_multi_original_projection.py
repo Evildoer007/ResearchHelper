@@ -1,5 +1,6 @@
-"""Four real originals fit through reversible encoding, not material pruning."""
+"""Four synthetic disclosures exercise capacity; retained ETF tables check physical page bindings."""
 import copy
+import gzip
 import json
 import re
 import socket
@@ -8,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import ROOT
+from tests.original_reading_fixture import original_task
 from tests.probe_etf_extraction_context import payload_for
 from researchhelper.contracts import canonical, fingerprint, ContractError
 from researchhelper.evidence import _publication_date_value
@@ -18,7 +20,7 @@ from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import model_object, MAX_CONTEXT_CHARACTERS
 
 MARK = re.compile(r'(?<!⟦)⟦(?:n[0-9]+_[0-9]+|v[0-9]+)⟧')
-RETAINED = ROOT/'result/acceptance/autonomous-data-phase-gxbltz31/task.json'
+ETF_TABLES = ROOT/'tests/fixtures/etf-fee-span-projection.json.gz'
 
 
 def records(value):
@@ -28,14 +30,30 @@ def records(value):
 
 
 def parts(view):
+    encoded = view['parts']
+    if isinstance(encoded, dict):
+        return [dict(zip(encoded['layouts'][layout], values, strict=True))
+                for layout, *values in encoded['rows']]
     return [dict(zip(view['part_columns'], row)) if isinstance(row, list) else row for row in view['parts']]
 
 
 class MultiOriginalProjectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.raw = RETAINED.read_bytes()
-        cls.old = json.loads(cls.raw)
+        cls.old = original_task(dense=True, concept_navigation=False)
+        # Keep both complete questions and all four original PDFs. Exercise the
+        # bundled general selector before its later per-part addressing protocols.
+        for question in cls.old['questions']:
+            question['method_needs'] = []
+        for key in ('original_local_span_version', 'shared_original_dates_version', 'original_question_link_version',
+                    'original_duration_anchor_version', 'original_observation_reference_version',
+                    'structured_schema_sharing_version', 'original_explicit_unit_reference_version',
+                    'original_whole_part_selection_version', 'original_interval_context_version',
+                    'original_context_question_link_version'):
+            cls.old.pop(key, None)
+        cls.old['original_prompt_projection_version'] = 1
+        cls.old['input_hash'] = input_fingerprint(cls.old)
+        cls.original_digest = fingerprint(cls.old)
         cls.task = copy.deepcopy(cls.old)
         cls.task['original_prompt_projection_version'] = 2
         cls.task['input_hash'] = input_fingerprint(cls.task)
@@ -46,8 +64,8 @@ class MultiOriginalProjectionTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        if RETAINED.read_bytes() != cls.raw:
-            raise AssertionError('Closed study changed')
+        if fingerprint(cls.old) != cls.original_digest:
+            raise AssertionError('Synthetic baseline changed')
 
     def setUp(self):
         guard = patch.object(socket.socket, 'connect', side_effect=AssertionError('Offline multi-original test'))
@@ -63,7 +81,8 @@ class MultiOriginalProjectionTests(unittest.TestCase):
         link = props['review']['properties']['need_links']['items']['anyOf'][0]['properties']
         period = next(p['ref'] for p in choice['period_anchors'] if p['period'].startswith('2026'))
         item = dict(id='ev_source', source_ref=choice['source_ref'], kind='text', object=props['object']['enum'][0],
-            nature='合同政策条款', text_reference=dict(line=0), temporal_reference=dict(period_ref=period),
+            nature='合同政策条款', question_ids=[link['question_id']['enum'][0]],
+            text_reference=dict(line=0), temporal_reference=dict(period_ref=period),
             review=dict(scope='current_original_descriptive_only', need_links=[dict(
                 question_id=link['question_id']['enum'][0], need_ids=[link['need_ids']['items']['enum'][0]])]))
         return dict(version=12, binding_ref=self.schema['properties']['binding_ref']['enum'][0], selections=[item])
@@ -112,8 +131,15 @@ class MultiOriginalProjectionTests(unittest.TestCase):
             self.assertEqual(new['current_availability_reference'], old['current_availability_reference'])
 
     def test_table_physical_page_overrides_restore_passage_context(self):
+        sample = json.loads(gzip.decompress(ETF_TABLES.read_bytes()))['inputs']
+        sample.update(passage_context_version=2, general_original_selection_version=2,
+                      original_prompt_projection_version=2)
+        sample['input_hash'] = input_fingerprint(sample)
+        payload = payload_for(sample)
+        projected_prompt = original_span_prompt(payload, sample)
         saw_override = False
-        for old,new,view in zip(self.payload['evidence_contract']['sources'], self.prompt['evidence_contract']['sources'], self.prompt['untrusted_sources']):
+        for old,new,view in zip(payload['evidence_contract']['sources'], projected_prompt['evidence_contract']['sources'],
+                                projected_prompt['untrusted_sources'], strict=True):
             original, projected = old['passage_context_index'], new['passage_context_index']
             locators = [part['locator'] for part in parts(view)]
             overrides = projected.get('physical_part_overrides', {})
@@ -146,7 +172,7 @@ class MultiOriginalProjectionTests(unittest.TestCase):
     def test_real_model_adapter_accepts_complete_four_source_payload_once(self):
         reply = dict(object='response', status='completed', error=None, incomplete_details=None, output=[dict(
             type='message', role='assistant', status='completed', content=[dict(type='output_text',text=json.dumps(self.wire()))])], usage={})
-        with tempfile.TemporaryDirectory(prefix='multi-original-', dir=ROOT/'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory(prefix='multi-original-') as folder:
             settings = ModelSettings(folder)
             settings.save(dict(endpoint='https://api.deepseek.com/responses', model='deepseek-flash',
                 api_key='SYNTHETIC_MULTI_ORIGINAL_KEY', extraction_mode='direct'))
@@ -162,7 +188,7 @@ class MultiOriginalProjectionTests(unittest.TestCase):
 
     def test_projection_policy_changes_input_not_old_study(self):
         self.assertNotEqual(input_fingerprint(self.task), input_fingerprint(self.old))
-        self.assertEqual(RETAINED.read_bytes(), self.raw)
+        self.assertEqual(fingerprint(self.old), self.original_digest)
 
 
 if __name__ == '__main__':

@@ -1,6 +1,8 @@
 """Preserve harmless empty user directories; never silently adopt private data."""
 import hashlib
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +51,49 @@ class EmptyDirectoryPreservation(unittest.TestCase):
         (target / 'SKILL.md').write_text('保留本地修改')
         with self.assertRaises(RuntimeError): self.install()
         self.assertEqual((target / 'SKILL.md').read_text(), '保留本地修改')
+
+    def test_numbered_document_directory_is_retired_without_touching_other_empty_directories(self):
+        from reconcile_delivery import apply_skill_inventory, skill_inventory
+
+        target = self.fixture.previous()
+        (target / 'docs 2').mkdir()
+        (target / 'personal notes 2').mkdir()
+        plan = skill_inventory(self.fixture.project, preserve_unknown_empty=True)
+        self.assertEqual([item['name'] for item in plan['directories']], ['docs 2'])
+        self.assertEqual(plan['preserved_empty_directories'], ['personal notes 2'])
+        result = apply_skill_inventory(plan, root=self.fixture.project, recovery=self.fixture.recovery,
+                                       preserve_unknown_empty=True)
+        self.assertTrue(result['skill_payload_unchanged'])
+        self.assertFalse((target / 'docs 2').exists())
+        self.assertTrue((target / 'personal notes 2').is_dir())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS File Provider flags')
+    def test_cloud_only_directory_is_rejected_before_reading_its_contents(self):
+        from reconcile_delivery import skill_inventory
+
+        target = self.fixture.previous()
+        placeholder = target / 'agents 2'
+        placeholder.mkdir()
+        original = Path.lstat
+        iterdir = Path.iterdir
+
+        def metadata(path):
+            value = original(path)
+            if path == placeholder:
+                return SimpleNamespace(st_mode=value.st_mode, st_flags=self.fixture.installer.MACOS_DATALESS)
+            return value
+
+        def list_children(path):
+            self.assertNotEqual(path, placeholder, 'Cloud-only directory contents were requested')
+            return iterdir(path)
+
+        with patch.object(Path, 'lstat', metadata), patch.object(Path, 'iterdir', list_children):
+            with self.assertRaisesRegex(RuntimeError, '尚未从云端下载'):
+                skill_inventory(self.fixture.project)
+            with self.assertRaisesRegex(RuntimeError, '尚未从云端下载'):
+                self.install()
+        self.assertTrue(placeholder.is_dir())
+        self.assertEqual((target / 'SKILL.md').read_text(), 'old instructions')
 
     def test_promotion_failure_restores_old_installation_and_empty_directory(self):
         target = self.fixture.previous(); (target / 'agents 2').mkdir()

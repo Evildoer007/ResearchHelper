@@ -1,6 +1,6 @@
 """One explicit need owner even when a method needs financial context.
 
-Actual retained text is replayed read-only. Decoding is not evidence approval.
+Two synthetic filing PDFs supply the original text. Decoding is not evidence approval.
 """
 import copy
 import json

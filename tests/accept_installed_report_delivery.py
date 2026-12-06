@@ -26,7 +26,7 @@ def enter_report(app,current):
     if len(names)!=1:raise RuntimeError('Saved task history is not unique')
     app.press(names.pop());app.press('ResDesk');app.press('研究报告')
     app.wait_control('完整研究报告');time.sleep(.7)
-    app.press('标准报告');app.press('导出格式');app.press('HTML')
+    app.press('标准报告')
 
 
 def probe_save_panel():
@@ -39,7 +39,7 @@ def probe_save_panel():
                 model_calls=0,data_requests=0,scope='same_saved_report_only',native_panel_input='foreground_guarded_keyboard',system_clipboard_touched=False)
     app=InstalledApp(OUTPUT,record,None)
     try:
-        enter_report(app,current);app.press('导出');time.sleep(1)
+        enter_report(app,current);app.press('导出');app.press('HTML');time.sleep(1)
         # Observe the real window without traversing a remote file-panel tree.
         windows=json.loads(subprocess.check_output([str(OPERATOR),'windows',str(app.process.pid)],text=True))
         window=max(windows,key=lambda item:item['bounds']['Width'])
@@ -77,11 +77,11 @@ def run_exports(*, pdf_operation_registered=False, app_factory=InstalledApp):
     def check(label,condition):
         if not condition:raise AssertionError(label)
         record['checks'].append(label);save()
-    def native_save(name):
+    def native_save(name, format_label='HTML'):
         target=REPORTS/name
         if target.exists():raise RuntimeError('Do not overwrite a prior native export: '+name)
         record['stage']='saving '+name;save()
-        app.press('导出');time.sleep(.7)
+        app.press('导出');app.press(format_label);time.sleep(.7)
         # The native panel initially focuses its selected filename. Send
         # The XPC save panel needs HID routing; every event checks App focus.
         app.control('save-key','select-all');app.control('save-text',Path(name).stem);time.sleep(.4)
@@ -119,11 +119,11 @@ def run_exports(*, pdf_operation_registered=False, app_factory=InstalledApp):
         check('detailed profile expands the same logic',len(detailed_doc['blocks'])>len(standard_doc['blocks']))
         check('all forty observations exported',len(standard_doc['dataset']['rows'])==40)
         check('compact prose and figures retain their HTML layout',len({b['reading_group'] for b in standard_doc['blocks'] if b.get('reading_group')})==2)
-        app.press('标准报告');app.press('导出格式');app.press('PDF')
+        app.press('标准报告')
         marker=Path('/Users/haoranxu/.codex/plugins/cache/openai-primary-runtime/pdf/26.1017.22136/skills/pdf/container_tools/mark_artifact_operation_started.mjs')
         if not pdf_operation_registered:
             subprocess.run(['/usr/local/bin/node',str(marker),'--operation-kind','create','--expected-output-count','1','--output-format','pdf'],check=True,capture_output=True)
-        pdf=native_save('600519-report-standard.pdf')
+        pdf=native_save('600519-report-standard.pdf','PDF')
         check('native PDF is a real document',pdf.startswith(b'%PDF-'))
         from io import BytesIO
         from pypdf import PdfReader

@@ -8,9 +8,9 @@ const {test}=require('node:test');
 const {functionSource}=require('./function_source.cjs');
 const source=readFileSync(path.join(__dirname,'../frontend/workspace.js'),'utf8');
 const reportCode=['sameReport','latestReport','shownReport','validReportCorrection','validSavedVersion',
-  'reportProfile','savedReportURL','reportURL','reportView','recoveryAction','taskActionButton',
+  'reportProfile','savedReportURL','historicalReportURL','reportURL','reportView','recoveryAction','taskActionButton',
   'reportVisuals','reportStyleKey','savedReportStyles','reportPresentation','sameReportPresentation',
-  'download','exportReport']
+  'download','readReportHTML','exportReport']
   .map(name=>functionSource(source,name)).join('\n');
 const printBridge=source.slice(source.indexOf('function currentPrintFrame('),source.indexOf('function openReportCorrections('));
 const digest='a'.repeat(64);
@@ -39,7 +39,9 @@ function harness(extra={}){
     task_id:body.task_id,version:body.version,profile:body.profile,report_digest:digest,
     filename:'研究报告_v'+body.version+'.'+body.format,
     visual_profile:body.visual_profile,...htmlFile('<html>saved version</html>')};};
-  context.fetch=async url=>{context.requests.push(url);return {ok:true,status:200,text:async()=>'<html>saved version</html>'}};
+  context.fetch=async url=>{context.requests.push(url);return new Response('<html>saved version</html>',{
+    headers:{'Content-Type':'text/html; charset=utf-8'},status:200
+  });};
   vm.createContext(context);vm.runInContext(modules,context);
   context.artifactExport=context.window.RHArtifactExport.create({notify:message=>context.notices.push(message)});
   vm.runInContext(reportCode+'\n'+printBridge,context);
@@ -100,13 +102,13 @@ test('Offline reading and export use saved HTML rather than pending content',asy
 });
 test('Historical report filename does not inherit another task version',async()=>{
   const h=harness({historical:{key:'consumer',shortTitle:'消费轮动研究'}});
-  await h.exportReport(true);
+  await h.exportReport({history:true});
   assert.deepEqual(h.requests,['/reports/consumer.html']);
   assert.equal(h.downloads[0].name,'消费轮动研究.html');
 });
 test('Failed reads cannot download a report',async()=>{
   const h=harness({historical:{key:'consumer'}});h.fetch=async()=>({ok:false,status:500});
-  await assert.rejects(h.exportReport(true),/报告读取失败/);assert.equal(h.downloads.length,0);
+  await assert.rejects(h.exportReport({history:true}),/报告读取失败/);assert.equal(h.downloads.length,0);
 });
 test('A conversion timeout releases the control for a fresh request',async()=>{
   const h=harness(),working=h.api;
@@ -154,7 +156,8 @@ test('Offline export follows the visible standard fallback for an older saved ta
   const h=harness({apiMode:false,draft:{reportProfiles:{'a:1':'detailed'}}});
   h.selected.report_html='<html>standard</html>';
   const view=h.reportView(h.selected);
-  assert.ok(view.includes('data-report-profile="standard" aria-pressed="true"'));
+  assert.match(view,/data-report-profile="standard"[^>]*aria-pressed="true"/);
+  assert.match(view,/data-report-profile="detailed"[^>]*aria-pressed="false"[^>]*disabled/);
   assert.ok(view.includes('srcdoc="&lt;html&gt;standard&lt;/html&gt;"'));
   await h.exportReport();assert.equal(await h.downloads[0].blob.text(),'<html>standard</html>');
 });

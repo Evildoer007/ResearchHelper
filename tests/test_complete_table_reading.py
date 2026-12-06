@@ -4,13 +4,12 @@ The retained real study is immutable. Geometry-only synthetic tests isolate
 routing; separate real-PDF tests exercise actual extraction and replay.
 """
 import copy
-import hashlib
-import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests.original_reading_fixture import load_retained_financial_original
 from researchhelper import source_reader as reader
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import ContractError,canonical,charge,fingerprint
@@ -18,24 +17,26 @@ from researchhelper.engine import ResearchAgent
 from researchhelper.reasoning import extractable_source_views
 
 ROOT=Path(__file__).resolve().parents[1]
-RETAINED=ROOT/'result/acceptance/default-app-investment-zl8a989j/task.json'
+LEGACY_REPLAY_SHA256 = 'dc78c25bd7c68c87fa8afb9e867fd4d832c7c3ddbcbc5af63f95e032c3cf3c88'
 
 
 class RetainedTableReadingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original_sha=hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.task=json.loads(RETAINED.read_text())
-        cls.old=cls.task['reasoning_state']['reading']['bundle']
-        cls.new=reader.read(cls.task,cls.old['selection'],cls.old['binding'],cls.old['artifact_ids'])
-
-    @classmethod
-    def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest()==cls.original_sha
+        fixture = load_retained_financial_original()
+        cls.task = fixture['task']
+        selected = fixture['reading']
+        selection = copy.deepcopy(selected['selection'])
+        # Keep a literal negative query inside the eight-term reading budget.
+        selection[0]['queries'].remove('合并资产负债表')
+        selection[0]['queries'].append('报表净利润')
+        cls.old = reader.read(cls.task, selection, selected['binding'], selected['artifact_ids'], reader_version=1)
+        cls.new = reader.read(cls.task, selection, selected['binding'], selected['artifact_ids'], reader_version=2)
 
     def test_old_reading_replays_byte_for_byte_instead_of_silent_upgrade(self):
-        replay=reader.read(self.task,self.old['selection'],self.old['binding'],self.old['artifact_ids'],reader_version=1)
-        self.assertEqual(replay,self.old);reader.validate_reading(self.task,self.old)
+        self.assertEqual(fingerprint(self.old), LEGACY_REPLAY_SHA256)
+        reader.validate_reading(self.task, self.old)
+        self.assertNotIn('第31页表1', {part['locator'] for view in self.old['views'] for part in view['parts']})
 
     def test_real_consolidated_statements_and_continuations_are_fully_exposed(self):
         parts={p['locator']:p for view in self.new['views'] for p in view['parts']}
@@ -66,7 +67,7 @@ class RetainedTableReadingTests(unittest.TestCase):
         self.assertEqual(coverage['报表净利润']['hit_count'],0)
 
     def test_unknown_or_noninteger_reading_versions_are_rejected(self):
-        for version in (3,True,'2',2.0):
+        for version in (99,True,'2',2.0):
             with self.assertRaises(ContractError):
                 reader.read(self.task,self.old['selection'],self.old['binding'],self.old['artifact_ids'],reader_version=version)
 

@@ -1,29 +1,31 @@
 """One automatic review per completed analysis, not per changing envelope."""
 import copy
-import json
-from pathlib import Path
 import socket
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock,patch
 
+from tests.financial_presentation_fixture import load_review_task
 from researchhelper import argument_support
 from researchhelper.contracts import ContractError,charge
 from researchhelper.engine import ResearchAgent
 from researchhelper.model import ModelCompletionError
 
-ROOT=Path(__file__).resolve().parents[1]
-RETAINED=ROOT/'result/acceptance/one-sentence-research-s89qizr5/task.json'
-
-
 class ReviewSubmissionDispatchTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.retained = load_review_task()
+
     def setUp(self):
-        self.original=RETAINED.read_bytes()
-        self.task=json.loads(self.original)
+        self.task = copy.deepcopy(self.retained)
         self.task.update(status='运行中',run_mode='model')
+        # Model submission is simulated on a detached copy of the saved analysis.
+        self.task['argument_support_reviews'] = []
         self.task['ledger']['used'].update(model_calls=6,seconds=100)
         self.task['reasoning_state']['argument_support_attempts']={}
         self.task['reasoning_state'].pop('final_delivery',None)
+        analysis = self.task['reasoning_state']['analysis']
+        self.assertTrue(analysis['input_digest'] and analysis['output_hash'])
         self.proposal=copy.deepcopy(self.task['host_result'])
         self.agent=ResearchAgent.__new__(ResearchAgent)
         self.agent._save_model_checkpoint=Mock()
@@ -35,8 +37,6 @@ class ReviewSubmissionDispatchTests(unittest.TestCase):
         self.agent.model=SimpleNamespace(reason_argument_support=self.method)
         guard=patch.object(socket.socket,'connect',side_effect=AssertionError('No network'))
         guard.start();self.addCleanup(guard.stop)
-
-    def tearDown(self):self.assertEqual(RETAINED.read_bytes(),self.original)
 
     def prepare(self):
         self.agent._prepare_argument_review(self.task,self.proposal,[q['id'] for q in self.task['questions']])

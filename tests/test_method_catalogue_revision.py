@@ -1,6 +1,5 @@
 """New methods cannot rewrite the vocabulary of retained planning attempts."""
 import copy
-import json
 import tempfile
 import unittest
 
@@ -15,20 +14,22 @@ from researchhelper.reports import compose
 
 
 DAILY = 'etf_daily_nav_premium_v1'
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-vm0gp5kr/task.json'
+LEGACY_SCHEMA_HASH = '508f6d5dfcbbba7fda3b85a601d94d6a310c4a0fb474edc99f9940caabeb0a15'
 
 
 class MethodCatalogueRevisionTests(unittest.TestCase):
     def setUp(self):
-        self.original = RETAINED.read_bytes()
-        self.task = json.loads(self.original)
+        question = '核对合成ETF的年度管理费率。'
+        # A fixed legacy protocol example with no catalogue-version field.
+        self.task = dict(id='synthetic_catalogue', version=1, batch=1, input_hash='synthetic',
+                         synthetic=True, question=question, entry='ETF', objects=['510500.SH'],
+                         intent='综合研究', cutoff='2026-10-01T18:00:00+08:00',
+                         questions=[dict(id='q1', kind='fact', question=question, evidence_needs=['管理费率'])])
 
-    def tearDown(self):
-        self.assertEqual(RETAINED.read_bytes(), self.original)
-
-    def test_retained_actual_rejected_planning_schema_hash_is_identical(self):
-        event = self.task['ledger']['dispatches'][-1]
-        self.assertEqual(fingerprint(planning_output_schema(self.task)), event['output_schema_hash'])
+    def test_unversioned_planning_schema_keeps_the_original_catalogue(self):
+        schema = planning_output_schema(self.task)
+        self.assertEqual(fingerprint(schema), LEGACY_SCHEMA_HASH)
+        self.assertEqual(schema, planning_output_schema(dict(self.task, method_catalogue_version=1)))
         self.assertNotIn(DAILY, methods_for_task(self.task))
         self.assertNotIn(DAILY, calculation_plan_contract(self.task)['methods'])
         self.assertNotIn(DAILY, question_contract(self.task)['registered_method_ids'])

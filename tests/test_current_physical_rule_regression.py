@@ -1,9 +1,8 @@
-"""Current parser regression using the retained, independently acquired ruled PDF.
+"""Replay the current parser on the CATL interim filing pinned in the presentation fixture.
 
-The earlier default-App fixture was removed before this run. Its fourteen
-checks are not represented as rerun or passed. Reuse the available eight-test
-physical-rule contract without modifying it, updating only the expected current
-parser version. No closed research task is changed or resumed.
+The separate historical default-App run had fourteen checks and is not rerun
+by this regression. Here the current parser must reproduce the retained filing's
+plain pages and confirm financial table geometry against the original bytes.
 """
 import copy
 import importlib
@@ -17,6 +16,8 @@ prior = importlib.import_module('tests.test_pdf_physical_rules')
 
 
 class CurrentPhysicalRuleRegressionTests(prior.PdfPhysicalRuleTests):
+    parser_version = EXTRACT_VERSION
+
     def test_new_parser_preserves_every_plain_page_and_original_byte_hash(self):
         self.assertEqual(self.material['extract_version'], EXTRACT_VERSION)
         self.assertEqual(self.material['hash'], self.old['hash'])
@@ -27,7 +28,7 @@ class CurrentPhysicalRuleRegressionTests(prior.PdfPhysicalRuleTests):
         changed = copy.deepcopy(self.material)
         table = next(part for part in changed['parts'] if 'pdf_table' in part)
         table['pdf_table']['column_bounds'][0] += 10
-        with self.assertRaises(ContractError):
+        with self.assertRaisesRegex(ContractError, '留存正文与原件提取版本不一致'):
             verified_material(changed, self.payload)
 
     def test_unregistered_parser_version_is_rejected(self):

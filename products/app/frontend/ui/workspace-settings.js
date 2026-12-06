@@ -22,7 +22,7 @@
       retry.type = close.type = 'button';
       retry.className = 'button-quiet';
       retry.textContent = '重试';
-      close.className = 'workspace-settings-dialog__close';
+      close.className = 'workspace-settings-dialog__close close-control';
       close.setAttribute('aria-label','关闭设置');
       close.title = '关闭设置';
       close.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';

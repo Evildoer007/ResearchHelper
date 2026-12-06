@@ -8,6 +8,7 @@ from tests.test_draft_financial_period import sample,rehash
 from tests.test_financial_visual_cohorts import freeze_report
 from researchhelper.contracts import canonical,fingerprint
 from researchhelper.draft_analysis import analyze
+from researchhelper.drafts import compose
 from researchhelper.draft_visuals import logic_figure_plan
 from researchhelper.report_designer import design
 
@@ -68,6 +69,34 @@ class SingleFinancialChangeVisualTests(unittest.TestCase):
                     self.assertIn('相关金额的计量单位尚未核实，跨期比较以单位一致为前提。',risk)
                 self.assertEqual([row[3] for row in output['document']['dataset']['rows']],[10,12])
                 self.assertEqual([row[4] for row in output['document']['dataset']['rows']],['原始单位待核对']*2)
+
+    def test_earlier_logic_keeps_a_conditional_reading_shown_in_a_later_chart(self):
+        task = sample()
+        task.update(questions=[], evidence=[], calculations=[], knowledge={}, gaps=[], tracking=[], theses=[])
+        freeze_report(task)
+        draft = task['draft_report']
+        draft['observed_argument_sections'] = True
+        changes = [row for row in draft['calculations'] if row['method'] == 'raw_change_v1']
+        revenue = changes[0]
+        base = draft['logics'][0]
+        draft['logics'] = [
+            dict(base, title='收入变化', analysis='收入修复需要继续观察。',
+                 data_refs=revenue['data_refs'], calculation_refs=[revenue['id']]),
+            dict(base, title='经营分化', analysis='收入、利润和经营现金流的变动方向分化。',
+                 calculation_refs=[row['id'] for row in changes]),
+        ]
+        content = compose(task)
+        chart, = logic_figure_plan(content)
+        self.assertEqual(chart['paper_logic'], 'logic-2')
+        self.assertIn(revenue['id'], chart['calculation_refs'])
+        standard = design(content, ROOT)
+        detailed = design(content, ROOT, profile='detailed')
+        tree = html.document_fromstring(standard['html'])
+        first = tree.get_element_by_id('logic-1')
+        reading, = first.xpath('.//*[@data-calculation-ref=$ref]', ref=revenue['id'])
+        self.assertEqual(reading.get('data-calculation-inputs').split(), revenue['data_refs'])
+        self.assertEqual(reading.xpath('./a/@aria-describedby'), ['risk'])
+        self.assertEqual(standard['document']['dataset'], detailed['document']['dataset'])
 
     def test_known_units_do_not_create_a_two_reading_figure(self):
         task,content=fixture()

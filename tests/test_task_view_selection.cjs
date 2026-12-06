@@ -30,11 +30,11 @@ test('a queued page choice belongs to the new task rather than the previous one'
  assert.equal(c.selected.id,'b');assert.equal(c.stage,3);assert.equal(f.saved.a,1);assert.equal(f.saved.b,3);
 });
 test('the last mode and page intent wins without another read',async()=>{
- const f=fixture({desk:true}),c=f.context,promise=c.loadSelectedTask('b');c.view(4);c.switchMode('chat');c.switchMode('desk');
- f.resolve(task('b'));await promise;assert.equal(c.selected.id,'b');assert.equal(c.artifactsOpen,true);assert.equal(c.stage,4);assert.equal(f.reads.length,1);
+ const f=fixture({desk:true}),c=f.context,promise=c.loadSelectedTask('b');c.view(3);c.switchMode('chat');c.switchMode('desk');
+ f.resolve(task('b'));await promise;assert.equal(c.selected.id,'b');assert.equal(c.artifactsOpen,true);assert.equal(c.stage,3);assert.equal(f.reads.length,1);
 });
 test('a later explicit task choice discards the earlier queued navigation',async()=>{
- const f=fixture({desk:true}),c=f.context,first=c.loadSelectedTask('b');c.view(4);const resolveFirst=f.resolve;
+ const f=fixture({desk:true}),c=f.context,first=c.loadSelectedTask('b');c.view(3);const resolveFirst=f.resolve;
  // Retain the first actual promise resolver before selecting the other task.
  const firstRead=f.context.api;let completeSecond;
  f.context.api=()=>new Promise(resolve=>completeSecond=resolve);
@@ -54,4 +54,24 @@ test('a sales task change never queues internal Desk navigation',async()=>{
  c.switchMode('desk');c.view(3);assert.equal(c.pendingTaskView,null);
  f.resolve(task('b'));await promise;
  assert.equal(c.selected.id,'b');assert.equal(c.artifactsOpen,false);assert.deepEqual(f.writes,[]);
+});
+
+test('the report library edition survives a Desk click during either read',async()=>{
+ for(const when of ['task','history']){
+  const f=fixture(),c=f.context,chosen=[];
+  let releaseHistory,started;
+  const historyStarted=new Promise(resolve=>started=resolve);
+  c.readReportEdition=(_,version)=>{
+   started();return new Promise(resolve=>releaseHistory=()=>resolve({version}));
+  };
+  c.rememberReportEdition=(_,edition)=>chosen.push(edition.version);
+  const selection=c.loadSelectedTask('b',{mode:'desk',stage:3,reportVersion:1});
+  if(when==='task')c.switchMode('desk');
+  f.resolve({...task('b'),version:2});
+  await Promise.race([historyStarted,selection]);
+  assert.equal(typeof releaseHistory,'function','the advertised edition must be read');
+  if(when==='history'){c.switchMode('chat');c.view(3)}
+  releaseHistory();await selection;
+  assert.deepEqual(chosen,[1]);assert.equal(c.stage,3);assert.equal(c.selected.id,'b');
+ }
 });

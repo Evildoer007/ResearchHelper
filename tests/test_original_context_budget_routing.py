@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tests import ROOT
+from tests.monthly_pmi_fixture import monthly_pmi_task
 from researchhelper.contracts import canonical, ContractError, fingerprint
 from researchhelper.model import ModelSettings, ModelService
 from researchhelper.output_schema import material_extraction_output_schema, original_span_output_schema, original_span_prompt
@@ -15,19 +15,10 @@ from researchhelper.reasoning import (MAX_CONTEXT_CHARACTERS, PHASE_FIELDS,
     evidence_contract, extractable_source_views, model_object, material_prompt_projection)
 
 
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-j2jqn2i2/task.json'
-
-
 class OriginalContextBudgetRoutingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original = RETAINED.read_bytes()
-        cls.saved = json.loads(cls.original)
-
-    @classmethod
-    def tearDownClass(cls):
-        if RETAINED.read_bytes() != cls.original:
-            raise AssertionError('Closed macro study changed')
+        cls.saved = monthly_pmi_task()
 
     def setUp(self):
         self.task = copy.deepcopy(self.saved)
@@ -64,7 +55,7 @@ class OriginalContextBudgetRoutingTests(unittest.TestCase):
                     self.assertEqual(original[key], part[key])
 
     def test_model_entry_chooses_fitting_existing_container_before_rejecting(self):
-        with tempfile.TemporaryDirectory(prefix='context-routing-', dir=ROOT / 'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory(prefix='context-routing-') as folder:
             settings = ModelSettings(folder)
             settings.save(dict(endpoint='https://api.deepseek.com/responses', model='deepseek-flash', api_key='FAKE_OFFLINE_KEY'))
             model = ModelService(settings, offline=False)
@@ -87,7 +78,7 @@ class OriginalContextBudgetRoutingTests(unittest.TestCase):
 
     def test_oversized_compact_input_still_stops_without_a_request(self):
         self.payload['necessary_context'] = 'x' * MAX_CONTEXT_CHARACTERS
-        with tempfile.TemporaryDirectory(prefix='context-guard-', dir=ROOT / 'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory(prefix='context-guard-') as folder:
             settings = ModelSettings(folder)
             settings.save(dict(endpoint='https://api.deepseek.com/responses', model='deepseek-flash', api_key='FAKE_OFFLINE_KEY'))
             model = ModelService(settings, offline=False)

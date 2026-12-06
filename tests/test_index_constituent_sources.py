@@ -1,5 +1,6 @@
 """Real response shapes, scoped fixture receipts and no financial promotion."""
 import copy
+import gzip
 import json
 import tempfile
 import unittest
@@ -17,16 +18,16 @@ from researchhelper.output_schema import planning_output_schema, _matches
 from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import evidence_contract, source_views, extractable_source_views
 
-RETAINED = ROOT/'result/acceptance/ifind-index-pool-rd68mv8i/receipt.json'
+RETAINED = ROOT/'tests/fixtures/ifind-index-members-and-quotes.json.gz'
 
 
 class IndexConstituentSourceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.raw = RETAINED.read_bytes()
-        receipt = json.loads(cls.raw)
-        row = next(row for row in receipt['results'] if row['parameters']['reportname'] == 'p03291')
-        cls.params, cls.payload = row['parameters'], row['business_snapshot']
+        row = json.loads(gzip.decompress(cls.raw))['members']
+        cls.params, cls.payload = row['parameters'], row['snapshot']
+        assert fingerprint(cls.payload) == row['response_sha256']
 
     @classmethod
     def tearDownClass(cls):
@@ -38,7 +39,7 @@ class IndexConstituentSourceTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.agent = ResearchAgent(ResearchArchive(folder.name),ROOT,offline=True,require_argument_support=True)
         self.addCleanup(self.agent.close_runtime)
-        self.task = self.agent.create('核对上证50指数000016.SH在2026年9月30日的成分证券名单，不要求权重。',
+        self.task = self.agent.create('核对上证50指数000016.SH在2026年10月16日的成分证券名单，不要求权重。',
             entry='指数',objects=['000016.SH'],research_mode='current')
 
     def source(self, *, receipt=False):
@@ -59,7 +60,7 @@ class IndexConstituentSourceTests(unittest.TestCase):
         self.assertFalse(result['complete_set_verified'])
         self.assertFalse(result['weights_available'])
         self.assertFalse(result['numeric_evidence_registered'])
-        self.assertEqual(result['members'][0],dict(row=0,code='600028.SH',name='中国石化',name_in_time='XD中国石',date='2026-09-30'))
+        self.assertEqual(result['members'][0],dict(row=0,code='600028.SH',name='中国石化',name_in_time='中国石化',date='2026-10-16'))
 
     def test_request_schema_and_dispatch_share_one_exact_shape(self):
         self.assertEqual(validate_source_request(self.task,'ifind','data_pool',self.params),self.params)
@@ -77,10 +78,10 @@ class IndexConstituentSourceTests(unittest.TestCase):
         self.assertEqual(index_request_shapes(task)[0]['index_profiles'][0]['blockname'],'001005260')
         self.assertEqual(validate_index_request(task,self.params)[0],'000016.SH')
 
-    def test_unknown_index_never_guesses_or_scans_a_block(self):
+    def test_unregistered_ifind_index_never_guesses_a_block(self):
         task = copy.deepcopy(self.task)
         task.update(question='核对沪深300指数000300.SH成分',objects=['000300.SH'])
-        self.assertEqual(index_request_shapes(task),[])
+        self.assertFalse(any(row['operation']=='data_pool' for row in index_request_shapes(task)))
         with self.assertRaises(ContractError):
             validate_index_request(task,self.params)
 

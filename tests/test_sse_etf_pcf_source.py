@@ -16,7 +16,7 @@ from researchhelper.etf_sources import (POLICY, OPERATION, parse_snapshot, valid
     request_shapes, request_url, calculation_context)
 from researchhelper.evidence import (EvidenceCollector, api_calculation_context_contract,
     api_cell_candidates, candidate_evidence, current_snapshot_reference, data_request_contract,
-    direct_code_reference, validate_source_request, _source_extract)
+    direct_code_reference, snapshot_record, validate_source_request, _source_extract)
 from researchhelper.analyzer import ResearchAnalyzer
 from researchhelper.contracts import validate_evidence
 from researchhelper.output_schema import planning_output_schema
@@ -27,7 +27,7 @@ from researchhelper import argument_support
 
 
 def prepare_fixture():
-    payload = (ROOT/'result/acceptance/sse-etf-nav-definition-fc8tyqoa/public-response.json').read_bytes()
+    payload = (ROOT / 'tests/fixtures/sse-510300-pcf-20261021.json').read_bytes()
     return dict(original_base64=base64.b64encode(payload).decode('ascii'))
 
 
@@ -51,15 +51,17 @@ class SSEETFPcfSourceTests(unittest.TestCase):
             questions=[dict(id='q1', kind='fact', question='核对本次清单的净值和所属日。')])
         self.parameters = dict(ts_code='510300.SH')
 
-    def collect(self):
+    def collect(self, task=None):
+        task = self.task if task is None else task
+
         def retained_payload(task, code, started, timeout, event, **kwargs):
             event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
             return self.payload
         collector = EvidenceCollector(offline=False)
         collector.original_keeper = self.agent.archive.retain_original
         with patch('researchhelper.source_transport.official_etf', side_effect=retained_payload):
-            record = collector.external(self.task, 'official', OPERATION, self.parameters, {})
-        self.task['source_records'].append(record)
+            record = collector.external(task, 'official', OPERATION, self.parameters, {})
+        task['source_records'].append(record)
         return record
 
     def test_actual_retained_exchange_record_keeps_both_date_roles_and_raw_bytes(self):
@@ -74,6 +76,62 @@ class SSEETFPcfSourceTests(unittest.TestCase):
         self.assertEqual(request_shapes(self.task)[0]['available_parameter_sets'], [self.parameters])
         self.assertIn('official.etf_pcf', json.dumps(data_request_contract(self.task)))
         self.assertIn('etf_pcf', json.dumps(planning_output_schema(self.task)))
+
+    def test_named_source_uses_valuation_day_and_excludes_unrequested_vendor_rows(self):
+        from lxml import html
+        from researchhelper.draft_sources import observations
+        from researchhelper.report_designer import render_html
+
+        self.agent.draft_first = True
+        from tests.market_observation_fixtures import retained_etf_nav
+
+        retained = retained_etf_nav()
+        for day, provider, sources in (
+            ('2026-10-21', '只用iFinD。', ['ifind']),
+            ('2026-10-21', '用上交所申赎清单', ['official']),
+            ('2026-10-22', '只用上交所申赎清单。', []),
+        ):
+            with self.subTest(day=day, provider=provider):
+                task = self.agent.create(f'本轮不联网，{provider}核对510300.SH在{day}的单位净值。',
+                                         research_mode='current')
+                vendor = snapshot_record(task, retained['source'], retained['operation'],
+                                         retained['parameters'], retained['snapshot'])
+                task['source_records'].append(vendor)
+                exchange = self.collect(task)
+                for record in (vendor, exchange):
+                    record['question_ids'] = [task['questions'][0]['id']]
+                self.assertEqual([(row['source'], row['period']) for row in observations(task)],
+                                 [(source, day) for source in sources])
+                self.agent.archive.save(task)
+                self.agent.start(task['id'])
+                saved = self.agent.export(task['id'])
+                page = html.document_fromstring(render_html(saved['content'], ROOT))
+                links = page.get_element_by_id('summary').xpath('.//a[@class="quantity-link"]')
+                self.assertEqual(len(links), len(sources))
+                if links:
+                    self.assertEqual(links[0].text_content(), '4.1856')
+                else:
+                    self.assertIn('未从上交所申赎清单取得510300.SH在2026-10-22的单位净值',
+                                  page.get_element_by_id('summary').text_content())
+                    self.assertEqual(page.xpath('string(//main//h1)'), '510300.SH单位净值核对')
+                    self.assertNotIn('策略逻辑', page.find('.//main').text_content())
+
+    def test_dated_exchange_request_uses_registered_pcf_shape(self):
+        from researchhelper.draft_sources import stated_window_requests
+        from researchhelper.market_series import NAV_INDICATOR, SERIES_FAMILIES, series_settings
+
+        self.agent.draft_first = True
+        task = self.agent.create('只用上交所申赎清单核对510300.SH在2026-10-21的单位净值。',
+                                 research_mode='current')
+        requests = stated_window_requests(task, include_financial=False)
+        self.assertEqual([(row['source'], row['operation'], row['parameters']) for row in requests],
+                         [('official', OPERATION, self.parameters)])
+        wrong = dict(requests[0], source='ifind', operation='date_sequence',
+                     parameters=dict(codes='510300.SH', startdate='2026-10-21', enddate='2026-10-21',
+                       functionpara=series_settings(task, '510300.SH'),
+                       indipara=[dict(indicator=NAV_INDICATOR, indiparams=SERIES_FAMILIES['ETF'][NAV_INDICATOR])]))
+        with self.assertRaisesRegex(ContractError, '指定上交所申赎清单'):
+            self.agent._validated_data_needs(task, [wrong], first_report=True)
 
     def test_legacy_tasks_do_not_gain_the_channel(self):
         self.task.pop(POLICY)
@@ -228,6 +286,67 @@ class SSEETFPcfSourceTests(unittest.TestCase):
         self.assertEqual(report['content']['evidence'][0]['source'], 'official')
         self.assertEqual(report['content']['calculations'], [])
         self.assertEqual(done['ledger']['used']['model_calls'], 0)
+
+    def test_exact_nav_reports_one_verified_reading_and_preserves_both_originals(self):
+        from lxml import html
+        from researchhelper.report_designer import render_html
+
+        self.agent.draft_first = True
+        day = '2026-10-21'
+        code = '510300.SH'
+        indicator = 'ths_unit_nvnf_fund'
+        days = ['2026-10-19', '2026-10-20', day]
+        base = f'本轮不联网，核对{code}在{day}的单位净值。'
+        cases = [
+            ('equal', base, 4.1856, 'official', ['4.1856']),
+            ('conflicting', base, 4.1956, None, []),
+            ('source restriction', base+'只用iFinD。', 4.1856, 'ifind', ['4.1856']),
+            ('point and interval', base+f'并核对{code}从{days[0]}至{day}的单位净值区间变化。',
+             4.1856, 'official', ['4.1856', '1.45%']),
+        ]
+        for name, question, value, preferred, expected in cases:
+            with self.subTest(case=name):
+                task = self.agent.create(question, research_mode='current')
+                params = dict(codes=code, startdate=days[0], enddate=day, functionpara={'Fill':'Blank'},
+                              indipara=[dict(indicator=indicator, indiparams=[''])])
+                response = dict(errorcode=0, tables=[
+                    dict(thscode=code, time=days, table={indicator:[4.2473, 4.2245, value]})])
+                ifind = snapshot_record(task, 'ifind', 'date_sequence', params, response)
+                task['source_records'].append(ifind)
+                official = self.collect(task)
+                for row in (ifind, official):
+                    row.update(question_ids=['q1'], data_need_ids=['planned_market'])
+                self.agent.archive.save(task)
+                done = self.agent.start(task['id'])
+                draft = done['draft_report']
+                same_day = [row for row in draft['facts'] if row['period']==day]
+                adopted = [('ifind', value, '原始单位待核对')]
+                if name != 'source restriction':
+                    adopted.append(('official', 4.1856, '元'))
+                self.assertEqual([(row['source'], row['value'], row['unit']) for row in same_day], adopted)
+                self.assertEqual([row['hash'] for row in done['source_records']], [ifind['hash'], official['hash']])
+                links = draft.get('quantity_links', {}).get('conclusion', {}).get('links', [])
+                if preferred:
+                    reading = next(row for row in same_day if row['source']==preferred)
+                    self.assertEqual(links[0]['data_refs'], [reading['id']])
+                    self.assertIn('4.1856元' if preferred=='official' else '4.1856，单位待核对', draft['conclusion'])
+                    self.assertNotIn('原值不一致', draft['conclusion'])
+                    if name=='point and interval':
+                        self.assertIn('以两端单位一致为前提', draft['conclusion'])
+                        by_id = {row['id']:row for row in draft['facts']}
+                        inputs = [by_id[ref] for ref in links[1]['data_refs']]
+                        self.assertEqual([row['source'] for row in inputs], ['ifind','ifind'])
+                else:
+                    self.assertFalse(links)
+                    self.assertIn('单位净值原值不一致', draft['conclusion'])
+                exported = self.agent.export(task['id'])['content']
+                for profile in ('standard','detailed'):
+                    page = html.document_fromstring(render_html(exported, ROOT, profile=profile))
+                    citations = page.get_element_by_id('summary').xpath('.//a[@class="quantity-link"]')
+                    self.assertEqual([row.text_content() for row in citations], expected)
+                    if preferred:
+                        panel = page.get_element_by_id(citations[0].get('href')[1:])
+                        self.assertIn('上交所' if preferred=='official' else 'iFinD', panel.text_content())
 
     def test_api_bytes_survive_the_actual_archive_callback_and_restart(self):
         record = self.collect()

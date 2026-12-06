@@ -1,33 +1,22 @@
-"""Fee extraction selects actual original spans; it never approves a fee.
-
-The retained failed ETF study supplies originals only. Every test uses copies,
-and no real model, provider, Store mutation or previous-task restart is allowed.
-"""
+"""Fee extraction selects literal spans of synthetic fund PDFs through the v1 protocol."""
 import copy
-import hashlib
 import json
 from pathlib import Path
 import socket
 import unittest
 from unittest.mock import patch
 
-ROOT=Path(__file__).resolve().parents[1]
+from tests import ROOT
+from tests.fee_disclosure_fixture import fee_task, read_fee_task
 from researchhelper import output_schema as formats
 from researchhelper.contracts import ContractError
 from researchhelper.financial_sources import original_line_index
 
-RETAINED=ROOT/'result/acceptance/one-sentence-research-3s5f7b02/task.json'
-
-
 class FeeOriginalSelectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.before=hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.original=json.loads(RETAINED.read_text())
-
-    @classmethod
-    def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest()==cls.before
+        cls.original = fee_task(legacy_wire_version=1)
+        cls.original['reasoning_state'] = dict(reading=dict(bundle=read_fee_task(cls.original)))
 
     def setUp(self):
         self.task=copy.deepcopy(self.original)
@@ -46,8 +35,8 @@ class FeeOriginalSelectionTests(unittest.TestCase):
     def selection(self):
         prompt=self.prompt();source=prompt['source_choices'][0]
         lines=original_line_index(self.views[0])
-        start=next(item['index'] for item in lines if item['part']=='第30页' and '支付基金管理人' in item['text'])
-        end=next(item['index'] for item in lines if item['index']>start and '日管理人报酬' in item['text'])
+        start=next(item['index'] for item in lines if item['part']=='第3页' and '基金管理费按' in item['text'])
+        end=next(item['index'] for item in lines if item['index']>start and '日累计' in item['text'])
         span=dict(start=start,end=end)
         rate=dict(id='fee_rate_a',object='510300.SH',raw_token='0.15',raw_unit='%',
             span=span,observation_anchor=0,question_ids=['q1'],
@@ -65,14 +54,14 @@ class FeeOriginalSelectionTests(unittest.TestCase):
         return formats.decode_fee_original_output(self.selection() if wire is None else wire,
             self.schema(),(self.task,self.views))
 
-    def test_protocol_exists_for_two_actual_fund_originals(self):
+    def test_protocol_exists_for_two_synthetic_fund_originals(self):
         self.assertIsNotNone(self.schema())
         self.assertEqual(len(self.prompt()['source_choices']),2)
 
     def test_quote_is_selected_with_original_line_break_not_retyped(self):
         item=self.decode()['evidence_specs'][0]
         self.assertIn('逐\n日累计',item['text'])
-        self.assertEqual(item['record_locator']['part'],'第30页')
+        self.assertEqual(item['record_locator']['part'],'第3页')
         self.assertNotIn('source_check',item)
         self.assertEqual(item['raw_token'],'0.15')
         self.assertEqual(item['raw_unit'],'%')
@@ -120,7 +109,11 @@ class FeeOriginalSelectionTests(unittest.TestCase):
                 with self.assertRaises(ContractError):self.decode(wire)
 
     def test_spans_cannot_merge_different_pages_or_fragments(self):
-        wire=self.selection();wire['sources'][0]['rates'][0]['span']=dict(start=0,end=199)
+        lines = original_line_index(self.views[0])
+        first = lines[0]
+        next_page = next(line for line in lines if line['part'] != first['part'])
+        wire = self.selection()
+        wire['sources'][0]['rates'][0]['span'] = dict(start=first['index'], end=next_page['index'])
         with self.assertRaises(ContractError):self.decode(wire)
 
     def test_need_links_are_nonempty_unique_and_question_scoped(self):
@@ -142,7 +135,7 @@ class FeeOriginalSelectionTests(unittest.TestCase):
     def test_native_model_transport_decodes_only_the_registered_fee_container(self):
         import tempfile
         from researchhelper.model import ModelSettings,ModelService
-        temporary=tempfile.TemporaryDirectory(prefix='fee-protocol-model-',dir=ROOT/'result/acceptance')
+        temporary=tempfile.TemporaryDirectory(prefix='fee-protocol-model-')
         self.addCleanup(temporary.cleanup)
         settings=ModelSettings(temporary.name)
         settings.save(dict(endpoint='https://api.deepseek.com/responses',model='deepseek-flash',
@@ -182,7 +175,7 @@ class FeeOriginalSelectionTests(unittest.TestCase):
         import tempfile
         from researchhelper.archive import ResearchArchive
         from researchhelper.engine import ResearchAgent
-        temporary=tempfile.TemporaryDirectory(prefix='fee-protocol-new-task-',dir=ROOT/'result/acceptance')
+        temporary=tempfile.TemporaryDirectory(prefix='fee-protocol-new-task-')
         self.addCleanup(temporary.cleanup)
         agent=ResearchAgent(ResearchArchive(Path(temporary.name)/'store'),ROOT,offline=True,
             require_argument_support=True)
@@ -192,14 +185,14 @@ class FeeOriginalSelectionTests(unittest.TestCase):
         for worker in agent.close_runtime():worker.join(timeout=5)
 
     def period_item(self):
-        item=copy.deepcopy(self.task['reasoning_state']['rejected_extraction']['proposed_specs'][0])
+        item=self.decode()['evidence_specs'][0]
         source=next(record for record in self.task['source_records'] if record['id']==item['artifact_id'])
-        part=next(part for part in self.views[0]['parts'] if part['locator']=='第30页')
+        part=next(part for part in self.views[0]['parts'] if part['locator']=='第3页')
         item['text']=part['text']
         quote='2026年1月1日至2026年6\n月 30日'
         self.assertIn(quote,part['text'])
         period=dict(kind='material',artifact_id=source['id'],snapshot_hash=source['hash'],
-            part='第30页',quote=quote)
+            part='第3页',quote=quote)
         metric=dict(period,quote='基金管理费')
         item.update(task_id=self.task['id'],research_version=self.task['version'],
             period='2026年1月1日至2026年6月30日',

@@ -11,6 +11,76 @@ DELIVERY_KEYS = ('version', 'digest', 'html_sha256', 'created_at', 'saved_at')
 NODE_KEYS = ('id', 'title', 'status')
 
 
+def verified_workbook_cells(task, originals, duplicates):
+    """Expose only public regulator cells re-read from the task's bound XLS."""
+    from .nfra_bank_statistics import FIELD, OPERATION, retained_cells
+
+    workbooks = {}
+    for record in task.get('source_records', []):
+        if (record.get('source'), record.get('operation')) != ('official', OPERATION):
+            continue
+        parameters = record.get('parameters')
+        if not isinstance(parameters, dict) or parameters.get('stage') != 'table':
+            continue
+        ident, details_id = record.get('id'), parameters.get('details_id')
+        if not isinstance(ident, str) or not isinstance(details_id, str):
+            continue
+        details = originals.get(details_id)
+        if not isinstance(details, dict) or not isinstance(details.get('parameters'), dict):
+            continue
+        directory_id = details['parameters'].get('directory_id')
+        if not isinstance(directory_id, str) or duplicates.intersection((ident, details_id, directory_id)):
+            continue
+        # The source reader rechecks the acquisition ledger, snapshot hashes,
+        # catalogue, linked attachment and the XLS title, unit and quarter cells.
+        try:
+            rows = retained_cells(task, record)
+        except Exception:
+            # Third-party workbook decoders can raise on damaged binary files.
+            # The task and original metadata stay readable without a cell claim.
+            continue
+        if rows:
+            workbooks[ident] = dict(original_sha256=record['snapshot']['original_sha256'], cells=[
+                dict(field=FIELD, sheet=row['locator']['sheet'], row=row['locator']['row'],
+                     column=row['locator']['column'], period=row['period'], raw_ratio=row['locator']['raw_ratio'],
+                     raw_value=row['raw'], unit='%') for row in rows])
+    return workbooks
+
+
+def verified_exchange_quote_hashes(task, originals, duplicates):
+    """Confirm quote rows against task-bound originals before browser projection."""
+    from .evidence import current_query_reference
+    from .hkex_quotes import OPERATION as HKEX_CLOSE, validated_snapshot
+    from .mainland_quotes import STOCK_DAILY, parse_daily_snapshot, verified_quote_rows
+
+    proof_keys = {STOCK_DAILY: 'verified_stock_quote_hashes', HKEX_CLOSE: 'verified_hkex_quote_hashes'}
+    proofs = {}
+    for record in task.get('source_records', []):
+        operation = record.get('operation')
+        if record.get('source') != 'official' or not isinstance(operation, str) or operation not in proof_keys:
+            continue
+        ident, parameters = record.get('id'), record.get('parameters')
+        if (not isinstance(ident, str) or ident in duplicates or originals.get(ident) is not record
+                or not isinstance(parameters, dict) or not current_query_reference(task, record)):
+            continue
+        dispatch = task['ledger']['dispatches'][record['acquisition']['dispatch_index']]
+        if (dispatch.get('source'), dispatch.get('operation')) != ('official', operation):
+            continue
+        if operation == STOCK_DAILY:
+            if set(parameters) != {'ts_code'} or not verified_quote_rows(
+                    record, STOCK_DAILY, parameters['ts_code'], parse_daily_snapshot):
+                continue
+            digest = record['snapshot']['response_sha256']
+        else:
+            try:
+                validated_snapshot(record['snapshot'], parameters)
+            except ContractError:
+                continue
+            digest = record['snapshot']['original_sha256']
+        proofs.setdefault(proof_keys[operation], {})[ident] = digest
+    return proofs
+
+
 def workspace_task_summary(task):
     """Saved list metadata only, never a substitute for research validation."""
     summary = {key: task[key] for key in SUMMARY_KEYS if key in task}

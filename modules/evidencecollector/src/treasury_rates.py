@@ -15,6 +15,10 @@ from .contracts import ContractError, fingerprint, timepoint
 from .https_transport import open_verified_https
 
 POLICY = 'draft_fomc_treasury_yields_version'
+CURVE_WRITING_POLICY = 'draft_treasury_curve_writing_version'
+CURVE_WRITING_GUIDANCE = ('10年期减2年期是名义期限利差。两端变化相减，长端变动大于短端时利差走阔，反之收窄。'
+                          '长端上行快于短端会使曲线走陡，也会压低长久期债券价格。分开写久期方向和曲线策略的失效条件。'
+                          '期限利差包含未来短端利率预期及期限溢价，不能仅凭该读数判断期限溢价或债券总收益。')
 OPERATION = 'fed_h15_treasury_yields'
 PUBLISHER = '美联储H.15（FRED）'
 URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv'
@@ -30,6 +34,7 @@ _SHORT_TENOR = re.compile(r'(?:\d+|[一二两三四五六七八九十]+)个月(?
 _BASIS_OUTSIDE_SCOPE = re.compile(r'通胀保值|实际收益率|真实利率|TIPS|盘中|分时|分钟|即时|期货|'
                                   r'(?:第二|第三|第[2-9]|[2-9]个?)交易日|(?:一周|一月|一个月)后', re.I)
 _UNRESOLVED_QUESTION = re.compile(r'归因|因果|为何|为什么|是不是.{0,12}导致|有多大影响|'
+                                  r'(?:能否|是否|能不能)(?:完全|单独)?解释|(?:期限|久期|利率)敞口|'
                                   r'预测|未来|接下来|能否持续|买入|卖出|推荐|持仓|收益策略|估值|'
                                   r'美元指数|汇率|美股|标普|纳指|大宗|期权|原油|黄金|通胀预期|期限溢价|'
                                   r'前一?次.{0,12}(?:收益率|美债反应|走势)|近两次', re.I)
@@ -76,6 +81,18 @@ def bounded_readout(task):
             and not task.get('materials') and not task.get('pending_materials') and not task.get('calculation_specs')
             and len(task['questions']) == 1
             and not any(task['questions'][0].get(key) for key in ('answer_scope', 'evidence_needs', 'method_needs')))
+
+
+def question_covered(task):
+    """A meeting and its H.15 window do not answer a separate research request."""
+    from .draft_sources import _NO_PDF, without_fed_website_directive
+    from .subject_scope import research_request_clauses
+
+    question = without_fed_website_directive(task, _NO_PDF.sub('', task['question']))
+    return all(re.search(rf'{_TREASURY}|期限利差|长短端利差|美联储|FOMC|议息|联邦基金|H\.15', clause, re.I)
+               or re.fullmatch(r'(?:各|分别)?(?:收益率|利差)?(?:变化|变动|升降|相差)'
+                               r'(?:了)?(?:几个|多少)(?:个)?(?:基点|bps?)', clause, re.I)
+               for clause in research_request_clauses(question))
 
 
 def _window(release, cutoff, series):

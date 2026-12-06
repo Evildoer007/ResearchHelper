@@ -17,7 +17,7 @@ PACKAGE_LIMIT = 128 * 1024 * 1024
 EXPANDED_LIMIT = 384 * 1024 * 1024
 MANIFEST_LIMIT = 64 * 1024 * 1024
 ORIGINAL_LIMIT = 25 * 1024 * 1024
-FILE_INDEX_VERSION = 2
+FILE_INDEX_VERSION = 3
 MANIFEST = "researchhelper.json"
 FORMAT = "ResearchHelperTaskBackup"
 REF = "$researchhelper_file"
@@ -45,6 +45,22 @@ def limited_json(value, limit):
 
 def _version(value):
     return type(value) is int and 0 < value <= 2**53 - 1
+
+
+def _report_corrections(report):
+    """Read annotations from the same saved report entry as its HTML."""
+    notes = report.get("corrections")
+    if not isinstance(notes, list):
+        return []
+    corrections = []
+    for note in notes:
+        if not isinstance(note, list) or len(note) != 2:
+            continue
+        reason, created_at = note
+        if (isinstance(reason, str) and reason.strip() and len(reason) <= 4000
+                and isinstance(created_at, str) and created_at.strip() and len(created_at) <= 64):
+            corrections.append(dict(reason=reason, created_at=created_at))
+    return corrections
 
 
 def _digest(raw):
@@ -303,7 +319,10 @@ def _read_package(payload, *, expand=False, index_only=False):
                 item = object_for(ref, "utf8")
                 if ref[REF] != report.get("html_sha256"):
                     raise ContractError("任务ZIP备份报告指纹不一致")
-                files.append(dict(item, kind="report", version=version, sha256=ref[REF], filename=f"研究报告_v{version}.html"))
+                file = dict(item, kind="report", version=version, sha256=ref[REF], filename=f"研究报告_v{version}.html")
+                if corrections := _report_corrections(report):
+                    file["corrections"] = corrections
+                files.append(file)
             known_originals = set()
             for original in backup["originals"]:
                 version = original.get("research_version") if isinstance(original, dict) else None

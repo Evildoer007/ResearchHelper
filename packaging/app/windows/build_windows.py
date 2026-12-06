@@ -20,14 +20,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core.bootstrap import configure_imports
 configure_imports()
 from release_contract import VERSION, OUTPUT
-from shared_payload import copy_runtime, copy_tree, hashes, runtime_identity
+from shared_payload import copy_report_design, copy_runtime, copy_tree, hashes, runtime_identity
 from check_build_tools import check, verify_icon
 from windows_installer import installer_command, install_for_verification
-from verify_windows import verify_backend, verify_installed_reports
+from verify_windows import verify_backend, verify_installed_launch, verify_installed_reports
 
 
 def run(command, cwd, environment):
     subprocess.run([str(part) for part in command], cwd=cwd, env=environment, check=True, timeout=900)
+
+
+def copy_app_resources(resources):
+    copy_tree(ROOT / 'products/app/frontend', resources / 'app/web')
+    copy_report_design(resources / 'app/web', root=ROOT)
+    copy_tree(ROOT / 'products/app/data', resources / 'app/data')
+    copy_tree(ROOT / 'assets/vendor', resources / 'assets/vendor')
 
 
 def windows(output=None, *, skill_archive=None):
@@ -70,9 +77,7 @@ def windows(output=None, *, skill_archive=None):
     command.append(ROOT / 'products/app/backend/entry.py')
     print('[Windows 1/5] 冻结共享研究内核与Python。', flush=True)
     run(command, ROOT, environment)
-    copy_tree(ROOT / 'products/app/frontend', resources / 'app/web')
-    copy_tree(ROOT / 'products/app/data', resources / 'app/data')
-    copy_tree(ROOT / 'assets/vendor', resources / 'assets/vendor')
+    copy_app_resources(resources)
     common.LICENSE_PACKAGES += ('WMI', 'pywin32', 'pywin32-ctypes')
     common.licenses(resources)
     icon = verify_icon(ROOT)
@@ -115,12 +120,12 @@ def windows(output=None, *, skill_archive=None):
     verification = output / 'windows-install-check'
     verification.mkdir()
     installed = verification / 'installed'
-    print('[Windows 5/5] 隔离安装并核对三类研究、两版报告、五种导出及独立Skill。', flush=True)
+    print('[Windows 5/5] 隔离安装并核对两版报告、五种导出、重启恢复及独立Skill。', flush=True)
     install_for_verification(setup, installed)
     installed_files = hashes(app)
     if installed_files != hashes(installed):
         raise RuntimeError('临时安装物与候选载荷不一致')
-    run([installed / 'ResearchHelper.exe', '--check-webview2'], installed, environment)
+    launch = verify_installed_launch(installed, verification)
     final, reports = verify_installed_reports(
         installed / 'Resources/backend/researchhelper-server/researchhelper-server.exe',
         installed / 'Resources', skill_archive, verification / 'research-check', ROOT)
@@ -130,7 +135,7 @@ def windows(output=None, *, skill_archive=None):
                 'python_embedded': True, 'dotnet_self_contained': True,
                 'webview2_runtime': 'installed prerequisite, not bundled',
                 'signing': 'unsigned', 'installed_to_user': False, 'native_ui_verified': False,
-                'installer_verified': True, 'webview2_prerequisite_verified': True,
+                'installer_verified': True, 'webview2_prerequisite_verified': True, 'installed_launch': launch,
                 'backend_checks': [staged, final], 'report_acceptance': reports,
                 'real_model_verified': False, 'real_provider_verified': False,
                 'sdk_version': sdk, 'files': installed_files,

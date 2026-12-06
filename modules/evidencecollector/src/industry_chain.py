@@ -18,9 +18,22 @@ VEHICLES = 'miit_vehicles'
 
 _CHAIN = re.compile(r'锂(?:离子)?电(?:池)?(?:的)?(?:产业链|供应链|上下游|全链条)')
 _PERIOD = re.compile(r'(?P<year>20\d{2})年(?:的)?上半年|(?P<relative>今|去)年(?:的)?上半年')
-_OUTSIDE = re.compile(r'回测|估值|目标价|预测|个股|股票|推荐|ETF|成交额|装车量|装机量|企业样本|'
-                      r'月度|逐月|分月|近\d+|下半年|未来|库存量|稼动率|开工率|毛利率|百分点|'
-                      r'20\d{2}[-/]\d{1,2}|\d{1,2}月\d{1,2}日|20\d{2}年全年|美国|欧洲', re.I)
+# Only the domestic bulletin's measured concepts may consume a complete clause.
+_CHAIN_TERMS = re.compile(
+    r'请帮我|请|帮我|请问|对|从|角度|进行|做一份|形成|出具|研究报告|分析报告|报告|撰写|生成|写一份|一份|写|梳理|研究|分析|解读|说明|评估|'
+    r'中国境内|中国|我国|国内|全国|工信部|根据|结合|数据|公报|'
+    r'供需(?:情况|格局|变化|关系)?|供给|供应|需求|上游|中游|下游|价格传导|成本传导|'
+    r'主要风险|潜在风险|风险因素|风险|供求(?:情况|格局|变化|关系)?|产销情况|上下游|产量|产出|价格|销量|出口额|结构|运行情况|'
+    r'及其|以及|和|与|及|的|、|[\s，,。；;：:！？?!]')
+_CLAUSE_BREAK = re.compile(r'[，,。；;！？?!]+|同时|另外|并且|并(?=比较|分析|研究|评估|统计|解释)')
+
+
+def _uncovered_clauses(question):
+    parts = [part.strip() for part in _CLAUSE_BREAK.split(question) if part.strip()]
+    return [part for part in parts
+            if _CHAIN_TERMS.sub('', _PERIOD.sub('', _CHAIN.sub('', part)))]
+
+
 _NUMBER = r'(\d+(?:\.\d+)?)'
 _DIRECTION = r'((?:增长|下降|持平))'
 _VEHICLE = dict(sales='新能源汽车销量', exports='新能源汽车出口量', penetration='新能源汽车新车销量占比')
@@ -35,7 +48,7 @@ def study_scope(task):
             or task.get('intent') not in ('综合研究', '解释变化') or historical_original_scope(task)):
         return None
     question = local_scope_text(task['question'])
-    if (not _CHAIN.search(question) or _OUTSIDE.search(question)
+    if (not _CHAIN.search(question)
             or not re.search(r'供需|上游|中游|下游|传导|增长|研究|分析', question)
             or re.search(r'假设|如果|假如|不要用工信部|仅使用我|仅查iFinD', question, re.I)):
         return None
@@ -55,7 +68,12 @@ def study_scope(task):
         validate_stated_source(task, 'official')
     except ContractError:
         return None
-    return dict(year=year, question_id=task['questions'][0]['id'], titles={
+    uncovered = _uncovered_clauses(question)
+    # A foreign-only or otherwise qualified industry is not a domestic study.
+    if any(_CHAIN.search(part) and not any(term in part for term in ('中国', '国内', '我国'))
+           for part in uncovered):
+        return None
+    return dict(year=year, uncovered=uncovered, question_id=task['questions'][0]['id'], titles={
         ELECTRONICS: [f'{year}年上半年全国锂离子电池行业运行情况'],
         VEHICLES: [f'{period}年6月汽车工业经济运行情况' for period in (year, year - 1)],
     })

@@ -1,39 +1,38 @@
 """Full-question completeness and focused-claim support are separate gates."""
 import copy
 import json
-from pathlib import Path
 import unittest
+
+from tests.reviewed_financial_context_fixture import reviewed_checkpoint
 
 from researchhelper import argument_support
 from researchhelper.contracts import ContractError
 from researchhelper.engine import ResearchAgent
 from researchhelper.reports import compose
 
-ROOT=Path(__file__).resolve().parents[1]
-RETAINED=ROOT/'result/acceptance/one-sentence-research-z9drr8h1/task.json'
-
 
 class ThesisQuestionContextTests(unittest.TestCase):
     def setUp(self):
-        self.original=RETAINED.read_bytes()
+        self.original=reviewed_checkpoint()
         self.task=json.loads(self.original)
+        self.answer_only_ref = 'revenue' if self.task.get('synthetic') else 'fin_cost_2026h1'
         self.proposal=copy.deepcopy(self.task['host_result'])
         self.agent=ResearchAgent.__new__(ResearchAgent)
         self.agent._answer_questions(self.task,['q1'],self.proposal,{})
         self.assertEqual(self.task['questions'][0]['status'],'已回答')
 
-    def tearDown(self):self.assertEqual(RETAINED.read_bytes(),self.original)
+    def tearDown(self):self.assertEqual(reviewed_checkpoint(),self.original)
 
     def adopt(self):self.agent._accept_theses(self.task,['q1'],self.proposal,None)
 
     def test_actual_reviewed_answer_provides_context_without_adding_claim_citations(self):
-        self.assertNotIn('fin_cost_2026h1',self.proposal['theses'][0]['support'])
+        self.assertNotIn(self.answer_only_ref,self.proposal['theses'][0]['support'])
         self.adopt()
         self.assertEqual(len(self.task['theses']),1)
         thesis=self.task['theses'][0]
         self.assertEqual(thesis['support'],self.proposal['theses'][0]['support'])
         self.assertEqual(thesis['counter'],self.proposal['theses'][0]['counter'])
-        self.assertIn('fin_cost_2026h1',thesis['question_context_receipt']['q1']['refs'])
+        self.assertIn(self.answer_only_ref,thesis['question_context_receipt']['q1']['refs'])
         self.assertEqual(self.task['questions'][0]['status'],'已回答')
 
     def test_context_and_report_recheck_keep_the_original_research_ledger(self):
@@ -59,7 +58,7 @@ class ThesisQuestionContextTests(unittest.TestCase):
         self.assertFalse(self.task['theses'])
 
     def test_missing_answer_requirement_cannot_be_hidden_in_context(self):
-        self.task['questions'][0]['refs'].remove('fin_cost_2026h1')
+        self.task['questions'][0]['refs'].remove(self.answer_only_ref)
         self.assertEqual(argument_support.thesis_question_contexts(self.task,['q1']),{})
         self.adopt()
         self.assertFalse(self.task['theses'])

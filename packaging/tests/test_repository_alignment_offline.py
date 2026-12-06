@@ -78,6 +78,37 @@ class RepositoryAlignmentTests(unittest.TestCase):
             run_logged([sys.executable, '-B', '-c', 'raise SystemExit(7)'], cwd=ROOT, stdout=io.StringIO())
         self.assertEqual(captured.exception.returncode, 7)
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX compiler child ownership')
+    def test_pdf_compile_deadline_reaps_child_and_preserves_diagnostics(self):
+        from build_progress import run_logged
+        builder = load('packaging/app/build_app.py', 'alignment_pdf_timeout')
+        child = ("import os,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+                 "print(os.getpid(),flush=True);print('compiler detail',end='',flush=True);time.sleep(60)")
+        driver = "import subprocess,sys;subprocess.run([sys.executable,'-u','-c'," + repr(child) + "])"
+
+        def compile_fixture(command, *, cwd, stdout, timeout):
+            self.assertEqual(command[:2], ['xcrun', 'swiftc'])
+            self.assertEqual(timeout, 300)
+            run_logged([sys.executable, '-u', '-c', driver], cwd=cwd, stdout=stdout, timeout=1)
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(builder, 'swift_options', return_value=[]), \
+                patch.object(builder, 'run_logged', side_effect=compile_fixture):
+            with self.assertRaisesRegex(RuntimeError, '300秒') as failure:
+                builder.macos_pdf(Path(folder))
+            self.assertIsInstance(failure.exception.__cause__, subprocess.TimeoutExpired)
+            pid, detail = (Path(folder) / 'pdf-compiler.txt').read_text().splitlines()
+            self.assertEqual(detail, 'compiler detail')
+            self.assertIn(detail, str(failure.exception))
+            status = subprocess.run(['ps', '-p', str(int(pid)), '-o', 'stat='], capture_output=True, text=True).stdout.strip()
+            self.assertTrue(not status or status.startswith('Z'), 'Timed-out compiler child is still running')
+
+    def test_deadline_applies_after_child_closes_its_output(self):
+        from build_progress import run_logged
+        script = 'import os,time;os.close(1);os.close(2);time.sleep(60)'
+        with self.assertRaises(subprocess.TimeoutExpired) as failure:
+            run_logged([sys.executable, '-c', script], cwd=ROOT, stdout=io.StringIO(), timeout=.3)
+        self.assertEqual(failure.exception.timeout, .3)
+
     @unittest.skipIf(os.name == 'nt', 'POSIX process-group acceptance is not Windows acceptance')
     def test_cancellation_closes_term_ignoring_grandchild(self):
         from build_progress import stop_process_tree
@@ -105,7 +136,11 @@ class RepositoryAlignmentTests(unittest.TestCase):
     def test_skill_has_one_runtime_and_guides_not_duplicate_module_sources(self):
         builder = load('packaging/skill/build_skill.py', 'alignment_skill_payload')
         with tempfile.TemporaryDirectory() as folder:
-            archive = builder.skill(output=Path(folder), install=False)
+            # The release pipeline passes its already prepared renderer into the Skill.
+            # This check exercises archive layout. Compilation has a separate regression.
+            renderer = Path(folder) / 'renderer-fixture'
+            renderer.write_bytes(b'offline layout fixture')
+            archive = builder.skill(output=Path(folder), install=False, pdf_renderer=renderer)
             with zipfile.ZipFile(archive) as package:
                 names = package.namelist()
                 guides = {'researchhelper/modules/' + module + '/module.md' for module in (

@@ -256,10 +256,13 @@ def materialize_candidate(root, built, temporary):
     current_sources_match(root, built['source_hashes'])
     original = Path(built['payload'])
     release = json.loads((original / 'release-manifest.json').read_text())
+    if release.get('source_hashes') != built['source_hashes']:
+        raise RuntimeError('发行清单与本次冻结源码不一致')
     platform = built['platform']
     delivery = root / ('dist' if platform == 'macos' else 'result/windows-candidate')
     from reconcile_delivery import reconcile_downloads
     reconcile_downloads(root,delivery)
+    prior = active_macos_candidate(root) if platform == 'macos' else None
     previous = archive_deliveries(delivery, root)
     downloads = Path(temporary) / 'downloads'
     downloads.mkdir()
@@ -282,13 +285,16 @@ def materialize_candidate(root, built, temporary):
         if digest(file) != item['sha256']:
             raise RuntimeError('产品清单复制不一致：' + name)
         components[name] = {'path': str(file), 'sha256': item['sha256']}
-    release.update(artifacts=artifacts, component_manifests=components,
+    predecessor = {}
+    if prior and previous:
+        predecessor['previous_macos_candidate'] = {'path': str(prior[0]), 'manifest_sha256': prior[1]['manifest_sha256']}
+    release.update(**predecessor, artifacts=artifacts, component_manifests=components,
                    directory_artifacts={'demo': directory_record(output / 'demo')})
     write_record(output / 'release-manifest.json', release)
     verify_release_binding(release, output, platform, source_root=root)
     verify_directory(release['directory_artifacts']['demo'], output)
     current_sources_match(root, built['source_hashes'])
-    receipt = {**built, 'schema': 'researchhelper.current-build.v1', 'status': 'prepared_local_candidate',
+    receipt = {**built, **predecessor, 'schema': 'researchhelper.current-build.v1', 'status': 'prepared_local_candidate',
                'payload': str(output), 'snapshot_retained': False, 'dist_updated': False,
                'manifest_sha256': digest(output / 'release-manifest.json'),
                'artifacts': artifacts, 'directory_artifacts': release['directory_artifacts'],
@@ -467,11 +473,10 @@ def verify_current_build(record, root=ROOT, *, check_downloads=True):
     if digest(manifest) != candidate['manifest_sha256']:
         raise RuntimeError('候选清单已变化')
     release = json.loads(manifest.read_text())
-    for key in ('artifacts', 'directory_artifacts', 'source_hashes'):
+    for key in ('artifacts', 'directory_artifacts', 'source_hashes', 'previous_macos_candidate'):
         if release.get(key) != candidate.get(key):
             raise RuntimeError('候选与发行清单不一致：' + key)
-    current_sources_match(root, candidate['source_hashes'])
-    verify_release_binding(release, output, candidate['platform'], source_root=root)
+    verify_release_binding(release, output, candidate['platform'], retained=True)
     for item in candidate['artifacts'].values():
         file = Path(item['path'])
         if not file.resolve().is_relative_to(root / 'versions') or file.parent.name != item['sha256']:
@@ -533,6 +538,7 @@ def verify_or_restore_downloads(selected, root, phase):
         candidate = verify_current_build(selected, root, check_downloads=False)
         if candidate['manifest_sha256'] != active[1]['manifest_sha256']:
             raise RuntimeError('恢复前候选身份已变化')
+        current_sources_match(root, candidate['source_hashes'])
         target, expected = candidate_downloads(candidate, root)
         with tempfile.TemporaryDirectory(prefix='.download-recovery-', dir=target.parent) as directory:
             staged = Path(directory)

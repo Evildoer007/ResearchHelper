@@ -10,7 +10,7 @@
         <p>研究贵州茅台近两年的收入、利润和经营现金流，说明三者变化是否一致。</p>
         <p>核对此次降准的公告和生效日期，分析对银行板块的影响与反证。</p>
       </blockquote><p>点击输入框的加号、拖入或粘贴文件，支持PDF、TXT、Markdown、DOCX和HTML。</p>`},
-    {id:'workspace',title:'ResChat与ResDesk',body:'<p>在ResChat提问、追问和阅读回答。点击报告卡打开该版本。通过左侧的ResDesk查看同一任务。</p><p>研究底稿按投资逻辑组织理论、数据、计算、反证和来源。研究概览和跟踪复核可从ResDesk上方切换。</p>'},
+    {id:'workspace',title:'ResChat与ResDesk',body:'<p>在ResChat提问、追问和阅读回答。点击报告卡打开该版本。通过左侧的ResDesk查看同一任务。</p><p>研究底稿按投资逻辑展示依据和失效条件。报告有新版后，点击版本号查看已保存的复核结果。</p>'},
     {id:'evidence',title:'证据与来源',body:'<p>研究过程保留实际节点、来源、证据、计算和未解决事项。展开证据可查看字段、单位、时点、核验状态及原件位置；解析成功不等于证据核验通过。</p><p>历史时点研究检查首次公开时间，拒绝截止时点之后的信息。缺少公开时点的原件可以另建内容核对任务，回答文件写了什么，但不能据此形成历史时点投资判断。</p><p>知识与模板从账户菜单进入。通用知识用于确定核验问题，不代替本次事实；计算只使用已登记实现。缺失数据、相反证据和方法限制保留在结果中。</p>'},
     {id:'execution',title:'运行、停止与恢复',body:'<p>默认预算为100次数据请求、8次模型调用和600秒，预留1次模型调用与60秒用于交付；补证最多两轮。新任务范围中可调整有限上限。</p><p>停止或恢复不重置已经使用的预算。恢复沿用任务检查点；主动更新形成新的研究版本，不改写旧版报告。遇到保存失败，按页面状态核对结果后再重试，不把未保存内容视为交付完成。</p>'},
     {id:'delivery',title:'报告与判断追踪',body:'<p>客户报告展示与同版研究结果绑定的纸面报告，可导出HTML或打印。正文完整显示论述、图表和风险，不使用折叠依据栏；点击论点标题、证据引用或图题，在独立弹窗中阅读依据。打印不包含弹窗。完整工作底稿保留在ResDesk，旧冻结报告不自动覆盖。</p><p>图表使用已留存数据，缺少数据时展示适用表格，不生成占位曲线。判断追踪保留结论、条件、风险和版本变化；历史报告与新研究分别保留，不转换为新引擎已核验结果。报告不包含衍生品结构或产品推荐。</p>'},
@@ -26,7 +26,7 @@
     const dialog=document.createElement('dialog');
     dialog.className='user-guide';dialog.setAttribute('aria-labelledby','user-guide-title');
     // Same OH component structure; all chapter HTML below is static App-authored.
-    dialog.innerHTML='<header class="user-guide__header"><div><h1 id="user-guide-title">使用说明</h1></div><button class="workspace-modal-close" type="button" data-guide-close aria-label="关闭使用说明"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header><div class="user-guide__layout"><aside class="user-guide__sidebar"><label for="user-guide-search">搜索说明</label><input id="user-guide-search" type="search" placeholder="例如：证据、报告、恢复" autocomplete="off"><nav aria-label="使用说明目录" data-guide-nav></nav></aside><main class="user-guide__body" tabindex="0"><p role="status" data-guide-status hidden></p><div data-guide-content></div></main></div>';
+    dialog.innerHTML='<header class="user-guide__header"><div><h1 id="user-guide-title">使用说明</h1></div><button class="workspace-modal-close close-control" type="button" data-guide-close aria-label="关闭使用说明"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header><div class="user-guide__layout"><aside class="user-guide__sidebar"><label for="user-guide-search">搜索说明</label><input id="user-guide-search" type="search" placeholder="例如：证据、报告、恢复" autocomplete="off"><nav aria-label="使用说明目录" data-guide-nav></nav></aside><main class="user-guide__body" tabindex="0"><p role="status" data-guide-status hidden></p><div data-guide-content></div></main></div>';
     document.body.append(dialog);
     const status=dialog.querySelector('[data-guide-status]'),content=dialog.querySelector('[data-guide-content]');
     const nav=dialog.querySelector('[data-guide-nav]'),search=dialog.querySelector('input'),body=dialog.querySelector('.user-guide__body');

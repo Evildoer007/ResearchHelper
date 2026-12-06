@@ -10,17 +10,14 @@ import json
 import unittest
 from unittest.mock import patch
 
-from tests import ROOT
+from tests.test_csi_official_source import CATALOGUE, catalogue_bytes
 from researchhelper.contracts import ContractError
 from researchhelper.index_sources import csi_catalogue_contents,parse_csi_catalogue
-
-FIXTURE=ROOT/'result/acceptance/csi-official-http-x0_w9mw9/detail.json'
-
 
 class PartialIndexCatalogueTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.raw=FIXTURE.read_bytes();cls.digest=hashlib.sha256(cls.raw).hexdigest()
+        cls.raw=catalogue_bytes();cls.digest=hashlib.sha256(cls.raw).hexdigest()
         cls.original=json.loads(cls.raw)
 
     def setUp(self):
@@ -28,7 +25,7 @@ class PartialIndexCatalogueTests(unittest.TestCase):
         self.offline.start();self.addCleanup(self.offline.stop)
 
     def tearDown(self):
-        self.assertEqual(hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),self.digest)
+        self.assertEqual(hashlib.sha256(CATALOGUE.read_bytes()).hexdigest(),self.digest)
 
     def view(self,role,value):
         payload=copy.deepcopy(self.original)

@@ -1,4 +1,4 @@
-/* Real input and archive APIs; stop before inference, with no fake result. */
+/* Complete a registered offline question and inspect other sends at dispatch. */
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {writeFile} from 'node:fs/promises';
@@ -8,16 +8,18 @@ const {chromium}=createRequire(import.meta.url)('/Users/haoranxu/.cache/codex-ru
 const base=new URL(process.env.RESEARCHHELPER_PACKAGE_URL);
 const output=process.env.RESEARCHHELPER_ACCEPTANCE_DIR;
 const question=process.env.RESEARCHHELPER_SUBMISSION_QUESTION;
+const viewports=JSON.parse(process.env.RESEARCHHELPER_SUBMISSION_VIEWPORTS);
+const offlineQuestion='本轮不联网，什么是制造业PMI？';
 assert.equal(base.hostname,'127.0.0.1');
 assert.ok(question?.includes('不作买卖建议'));
 const record={status:'failed',checks:[],cases:[],errors:[],externalRequests:0,
-  headless:true,modelCalls:0,dataRequests:0,researchAccepted:false};
+  headless:true,modelCalls:0,dataRequests:0,researchAccepted:false,offlineReports:0};
 const check=(name,passed)=>{assert.equal(passed,true,name);record.checks.push(name)};
 let browser;
 
 try{
   browser=await chromium.launch({channel:'chrome',headless:true});
-  for(const [width,height] of [[1440,900],[390,844]]){
+  for(const [width,height] of viewports){
     const context=await browser.newContext({viewport:{width,height},reducedMotion:'reduce'});
     await context.route('**/*',route=>{
       const url=new URL(route.request().url());
@@ -37,7 +39,9 @@ try{
       const request=route.request(),url=new URL(request.url());
       const response=await context.request.get(new URL(url.pathname.replace(/\/start$/,''),base).href);
       assert.equal(response.status(),200);
-      starts.push({input:request.postDataJSON(),task:await response.json(),uploads:uploads.length});
+      const task=await response.json();
+      starts.push({input:request.postDataJSON(),task,uploads:uploads.length});
+      if(task.question===offlineQuestion)return route.continue();
       await route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({error:'离线验收停在派发前，未执行研究。'})});
     });
     await page.goto(base.href);
@@ -54,6 +58,29 @@ try{
       await page.locator('.rail [data-action=new]').click();
       await page.waitForFunction(()=>selected===null);
     };
+    await fresh();
+    const send=page.locator('#chat-form button[type=submit]');
+    const dimensions=await page.locator('#chat-form').evaluate(form=>{
+      const rect=form.getBoundingClientRect(), field=form.querySelector('textarea');
+      const rail=document.querySelector('.workspace-rail').getBoundingClientRect();
+      return {width:rect.width,height:rect.height,input:field.getBoundingClientRect().height,rail:rail.width};
+    });
+    const expectedDimensions=width===1440?[820,106]:[322,152];
+    check(width+' empty composer uses the matched OptionHelper dimensions',
+      dimensions.width===expectedDimensions[0]&&dimensions.height===expectedDimensions[1]&&dimensions.input===30&&
+      (width!==1440||dimensions.rail===260));
+    await page.locator('#chat-input').fill(offlineQuestion);
+    check(width+' a new question has one send arrow',
+      await send.getAttribute('aria-label')==='发送研究问题'&&await send.innerText()==='');
+    await send.click();
+    await page.waitForFunction(text=>selected?.question===text&&selected?.delivery,offlineQuestion);
+    check(width+' a single click starts the new task and saves its report',
+      creates.length===1&&starts.length===1&&
+      await page.evaluate(()=>selected.status==='已完成'&&selected.batch===1&&
+        selected.ledger.used.model_calls===0&&selected.ledger.used.data_requests===0)&&
+      await page.locator('#chat .artifact-card').count()===1&&
+      await page.getByRole('button',{name:'开始研究',exact:true}).count()===0);
+    record.offlineReports++;
     const submit=async(label,attachment=false,explicit=false,reuse=false)=>{
       const count=starts.length,created=creates.length,uploaded=uploads.length;
       if(attachment)await page.locator('#material-file').setInputFiles({name:'研究核对要求.txt',mimeType:'text/plain',
@@ -93,7 +120,10 @@ try{
     await fresh();await submit('pending input retried with a text attachment',true,false,true);
     await fresh();
     await page.locator('.material-remove').click();
-    await page.locator('#chat-form [data-action=scope]').click();
+    const accountMenu=page.locator('[data-account-menu-toggle]');
+    if(await accountMenu.isHidden())await page.locator('.web-control[data-action=tasks]').click();
+    await accountMenu.click();
+    await page.locator('#account-menu [data-action=scope]').click();
     const form=page.locator('#new-form');await form.waitFor();
     const entry=form.locator('[data-choice-root]').filter({has:page.locator('select#entry')});
     await entry.locator('.choice-trigger').click();
@@ -102,6 +132,40 @@ try{
     await form.locator('button[type=submit]').click();
     await form.waitFor({state:'hidden'});
     await submit('scope explicitly selected by the user',false,true);
+
+    // A server refusal must leave the text and queued file in this composer.
+    const readBoot=async()=> (await context.request.get(new URL('/api/bootstrap',base).href)).json();
+    const applyMode=async enabled=>{
+      const reply=await context.request.post(new URL('/api/settings/execution',base).href,{
+        headers:{'X-ResearchHelper-Token':bootstrap.token},
+        data:{enabled,confirm:true},
+      });
+      assert.equal(reply.status(),200);
+    };
+    await applyMode(true);
+    await page.reload();
+    await page.locator('[data-workspace-shell][data-initializing=false]').waitFor();
+    await fresh();
+    const before=await readBoot(),started=starts.length,uploaded=uploads.length;
+    const filename='新研究佐证.txt';
+    await page.locator('#material-file').setInputFiles({name:filename,mimeType:'text/plain',
+      buffer:Buffer.from('验收草稿保留，不包含真实投资数据。')});
+    const needsModel='分析这份材料对应业务的长期竞争力和估值情景，形成投资判断。';
+    await page.locator('#chat-input').fill(needsModel);
+    const refusal=page.waitForResponse(reply=>new URL(reply.url()).pathname==='/api/tasks'&&reply.request().method()==='POST');
+    await page.locator('#chat-form button[type=submit]').click();
+    const rejected=await refusal;
+    assert.equal(rejected.status(),400);
+    assert.equal((await rejected.json()).failure_code,'research_model_required');
+    await page.waitForFunction(()=>!sending);
+    check(width+' unset model preserves the question and original attachment',
+      await page.locator('#chat-input').inputValue()===needsModel&&
+      await page.locator('#queued-materials').getByText(filename,{exact:true}).isVisible()&&
+      (await page.locator('#notice').innerText()).includes('问题和附件已保留'));
+    check(width+' refused study does not create an archive record, upload or start',
+      JSON.stringify((await readBoot()).tasks.map(task=>task.id))===JSON.stringify(before.tasks.map(task=>task.id))&&
+      starts.length===started&&uploads.length===uploaded);
+    await applyMode(false);
     await context.close();
   }
   check('no external network attempt',record.externalRequests===0);

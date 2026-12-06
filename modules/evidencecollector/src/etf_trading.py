@@ -1,19 +1,18 @@
 """Public exchange ETF turnover, unadjusted closes, and published NAV."""
-from base64 import b64decode, b64encode
 from collections import defaultdict
 from datetime import datetime, time as clock, timedelta
-from decimal import Decimal, InvalidOperation
-from hashlib import sha256
-import json
+from decimal import Decimal
 import re
-import time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
-from .contracts import ContractError, market_date, unique_json_object
+from .contracts import ContractError
+from .mainland_quotes import (ETF_DAILY as DAILY, ETF_LATEST_POLICY as LATEST_CLOSE_POLICY,
+                              daily_endpoint, frozen_latest_close_refs, latest_close_scope,
+                              parse_daily_snapshot, positive_quote, quote_day, quote_snapshot,
+                              read_exchange_bytes, verified_quote_rows)
 
 POLICY = 'official_etf_trading_version'
-DAILY = 'etf_daily_quotes'
 NAV_HISTORY = 'etf_nav_history'
 REGISTRY = {
     'official.'+DAILY: dict(version=1, kind='ETF日成交与收盘价', fields={}, raw_only=False),
@@ -34,7 +33,6 @@ _WINDOW = re.compile(r'(?:近|过去|最近|前)\s*(?P<n>[0-9]{1,3}|十|二十|�
 _CALENDAR_WINDOW = re.compile(r'上半年|下半年|上季度|下季度|年初|今年以来|年内|\d{4}年|'
                               r'(?:近|过去|最近|前)[0-9一二三四五六七八九十半]+个?(?:周|个月|月|季|日|天|年)')
 _TICKET = re.compile(r'(?<![0-9.])([0-9]+(?:\.[0-9]{1,4})?)\s*(亿元|万元|元|亿|万)(?=\s*(?:的)?(?:买单|卖单|委托|订单|买入|卖出|交易|下单))')
-_LIMIT = 1024*1024
 _TZ = ZoneInfo('Asia/Shanghai')
 
 
@@ -73,15 +71,8 @@ def endpoint(operation, code):
     if not isinstance(code, str) or _CODE.fullmatch(code) is None:
         raise ContractError('ETF行情须指定沪深上市基金完整代码')
     number, market = code.split('.')
-    sz = 'https://www.szse.cn/market/trend/index.html?code='+number
-    if operation == DAILY and market == 'SH':
-        url = f'https://yunhq.sse.com.cn:32042/v1/sh1/dayk/{number}?'+urlencode(
-            {'select': 'date,close,amount', 'begin': '-100', 'end': '-1'})
-        return url, 'https://www.sse.com.cn/market/price/trends/', 'application/json'
-    if operation == DAILY and market == 'SZ':
-        url = 'https://www.szse.cn/api/market/ssjjhq/getHistoryData?'+urlencode(
-            dict(marketId=1, code=number, cycleType=32))
-        return url, sz, 'application/json'
+    if operation == DAILY:
+        return daily_endpoint(operation, code)
     if operation == NAV_HISTORY and market == 'SZ':
         url = 'https://www.szse.cn/api/report/ShowReport?'+urlencode(
             dict(SHOWTYPE='xls', CATALOGID='1785_child', TABKEY='tab1', txtDm=number))
@@ -92,13 +83,21 @@ def endpoint(operation, code):
 def validate_request(task, operation, parameters):
     from .draft_sources import local_sources_only, validate_stated_source
     from .etf_comparison import comparison_scope
+    from .event_market import event_etf_codes, price_request_scopes
+    from .mainland_quotes import close_windows
 
     if not isinstance(parameters, dict) or set(parameters) != {'ts_code'} or local_sources_only(task):
         raise ContractError('ETF行情请求须指定当前问题中的一只基金')
     scope = comparison_scope(task)
     code = parameters['ts_code']
-    if (not scope or not scope.get('trading') or code not in scope['codes']
-            or operation == NAV_HISTORY and not scope['trading']['premium']):
+    fund_comparison = (scope and scope.get('trading') and code in scope['codes']
+                       and (operation != NAV_HISTORY or scope['trading']['premium']))
+    event_quote = operation == DAILY and any(code in event_etf_codes(scope)
+                                             for scope in price_request_scopes(task, 'mainland'))
+    latest = latest_close_scope(task) if operation == DAILY and not (fund_comparison or event_quote) else None
+    range_quote = operation == DAILY and any(scope['code'] == code and scope['operation'] == DAILY
+                                             for scope in close_windows(task))
+    if not (fund_comparison or event_quote or latest and latest['operations'].get(code) == DAILY or range_quote):
         raise ContractError('本轮未授权该ETF交易资料请求')
     validate_stated_source(task, 'official')
     return endpoint(operation, code)
@@ -130,49 +129,6 @@ def trading_requests(task, scope):
     return requests
 
 
-def _day(value):
-    text = str(value)
-    if re.fullmatch(r'[0-9]{8}', text):
-        text = text[:4]+'-'+text[4:6]+'-'+text[6:]
-    try:
-        if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', text) or market_date(text) != text:
-            raise ValueError
-    except (ContractError, ValueError) as error:
-        raise ContractError('ETF日度资料含无效日期') from error
-    return text
-
-
-def _positive(raw, *, allow_zero=False):
-    try:
-        value = Decimal(str(raw).replace(',', ''))
-        if not value.is_finite() or not 0 <= value <= Decimal('1e14') or not value and not allow_zero:
-            raise ValueError
-        return format(value, 'f')
-    except (InvalidOperation, ValueError) as error:
-        raise ContractError('ETF日度资料数值或单位不符') from error
-
-
-def _daily_records(code, raw):
-    data = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=unique_json_object, parse_float=Decimal)
-    if not isinstance(data, dict):
-        raise ContractError('ETF日行情没有登记的对象结构')
-    if code.endswith('.SH'):
-        if data.get('code') != code[:6] or not isinstance(data.get('kline'), list):
-            raise ContractError('上交所日行情代码或时间序列不符')
-        rows = data['kline']
-        if any(not isinstance(row, list) or len(row) != 3 for row in rows):
-            raise ContractError('上交所日行情未返回请求的三列')
-        return [(day, close, amount) for day, close, amount in rows]
-    table = data.get('data')
-    if (data.get('code') != '0' or not isinstance(table, dict) or table.get('code') != code[:6]
-            or not isinstance(table.get('picupdata'), list)):
-        raise ContractError('深交所日行情代码或时间序列不符')
-    rows = table['picupdata']
-    if any(not isinstance(row, list) or len(row) != 9 for row in rows):
-        raise ContractError('深交所日行情未返回登记的九列')
-    return [(row[0], row[2], row[8]) for row in rows]
-
-
 def _nav_records(code, raw):
     from xlrd import XLRDError, open_workbook
 
@@ -194,63 +150,21 @@ def _nav_records(code, raw):
 
 
 def parse_snapshot(operation, code, raw):
-    url, documentation, _ = endpoint(operation, code)
     if operation == DAILY:
-        records = _daily_records(code, raw)
-        entries = [dict(day=_day(day), close=_positive(close), turnover=_positive(amount, allow_zero=True), row=index)
-                   for index, (day, close, amount) in enumerate(records)]
-    else:
-        entries = [dict(day=_day(day), nav=_positive(nav), row=index)
-                   for index, (day, nav) in enumerate(_nav_records(code, raw), start=1)]
-    if not entries or len(entries) > 300 or len({row['day'] for row in entries}) != len(entries):
-        raise ContractError('ETF日度原表为空、超限或日期重复')
-    return dict(code=code, operation=operation, url=url, documentation=documentation,
-                response_sha256=sha256(raw).hexdigest(), original_base64=b64encode(raw).decode('ascii'), rows=entries)
+        return parse_daily_snapshot(operation, code, raw)
+    url, documentation, _ = endpoint(operation, code)
+    entries = [dict(day=quote_day(day), nav=positive_quote(nav), row=index)
+               for index, (day, nav) in enumerate(_nav_records(code, raw), start=1)]
+    return quote_snapshot(operation, code, raw, url, documentation, entries)
 
 
 def _validated_rows(record, operation, code):
-    snapshot = record['snapshot']
-    try:
-        raw = b64decode(snapshot['original_base64'], validate=True)
-        if len(raw) > _LIMIT or snapshot != parse_snapshot(operation, code, raw):
-            return ()
-    except (ContractError, KeyError, TypeError, ValueError):
-        return ()
-    return snapshot['rows']
+    return verified_quote_rows(record, operation, code, parse_snapshot)
 
 
 def download(operation, code, timeout):
-    from .evidence import _PublicFilingConnection
-
     url, referer, mime = endpoint(operation, code)
-    parsed = urlsplit(url)
-    deadline = time.monotonic()+timeout
-    conn = _PublicFilingConnection(parsed.hostname, port=parsed.port or 443, timeout=timeout, use_local_proxy=True)
-    try:
-        conn.request('GET', parsed.path+'?'+parsed.query, headers={
-            'Accept': mime, 'Referer': referer, 'Accept-Encoding': 'identity'})
-        response = conn.getresponse()
-        received_type = response.getheader('Content-Type', '').partition(';')[0].strip().lower()
-        if response.status != 200 or received_type not in (mime, 'text/plain' if mime == 'application/json' else mime):
-            raise ContractError('交易所ETF行情或净值未返回登记格式')
-        length = response.getheader('Content-Length')
-        if length and (not length.isdigit() or int(length) > _LIMIT):
-            raise ContractError('交易所ETF交易资料响应长度异常')
-        raw = bytearray()
-        while time.monotonic() < deadline:
-            if conn.sock is not None:
-                conn.sock.settimeout(max(0.001, deadline-time.monotonic()))
-            piece = response.read1(min(65536, _LIMIT+1-len(raw)))
-            if not piece:
-                if length and len(raw) != int(length):
-                    raise ContractError('交易所ETF交易资料接收不完整')
-                return parse_snapshot(operation, code, bytes(raw))
-            raw.extend(piece)
-            if len(raw) > _LIMIT:
-                raise ContractError('交易所ETF交易资料超限')
-        raise ContractError('交易所ETF交易资料读取超时')
-    finally:
-        conn.close()
+    return parse_snapshot(operation, code, read_exchange_bytes(url, referer, mime, timeout))
 
 
 def source_cells(task, scope):

@@ -209,13 +209,16 @@ class SkillSourceExecutionTests(unittest.TestCase):
         self.assertTrue(any("预算" in message for message in final["gaps"]))
 
     def test_only_project_source_settings_are_read_not_app_installation_or_environment(self):
-        DataSettings(self.project / "data/researchhelper").save({"ifind": {"refresh_token": REFRESH}})
+        project_settings = DataSettings(self.project / "data/researchhelper")
+        project_settings.save({"ifind": {"refresh_token": REFRESH}, "tinyshare": {"token": OTHER}})
+        project_refs = json.loads(project_settings.path.read_bytes())
+        project_settings.secrets.path(project_refs['tinyshare']['token'], 'tinyshare-token').unlink()
         fake_app = self.root / "legacy-app"
         DataSettings(fake_app).save({"ifind": {"refresh_token": OTHER}})
         DataSettings(self.installation).save({"ifind": {"refresh_token": OTHER}})
         self.before = self.files(self.installation)
         reads = []
-        original = DataSettings.read
+        original = DataSettings.available_credentials
 
         def tracked(settings, *args, **kwargs):
             reads.append(settings.path.resolve())
@@ -223,7 +226,7 @@ class SkillSourceExecutionTests(unittest.TestCase):
             return original(settings, *args, **kwargs)
 
         with patch.dict(os.environ, {"RESEARCHHELPER_STORE": str(fake_app), "IFIND_REFRESH_TOKEN": OTHER,
-                                     "IFIND_ACCESS_TOKEN": OTHER, "TINYSHARE_TOKEN": OTHER}), patch.object(DataSettings, "read", tracked):
+                                     "IFIND_ACCESS_TOKEN": OTHER, "TINYSHARE_TOKEN": OTHER}), patch.object(DataSettings, "available_credentials", tracked):
             session = self.module.Session(self.project, allow_network=True)
             with patch("urllib.request.urlopen", side_effect=self.replies()) as transport:
                 final = self.run_source(session)

@@ -6,7 +6,7 @@ from researchhelper.reports import render, research_figures
 from researchhelper.report_examples import example_figures, render_example
 from lxml import html
 from tests import test_report_visual_selection_offline as fixtures
-from tests.test_report_measurement_accessibility_offline import MeasurementTables, chart_data
+from tests.test_report_measurement_accessibility_offline import MeasurementTables, chart_data, measurement_details
 
 
 class ReferenceReportFigureTests(unittest.TestCase):
@@ -18,23 +18,22 @@ class ReferenceReportFigureTests(unittest.TestCase):
         content = self.fixture.saved_price_report()['content']
         before = copy.deepcopy(content)
         figure = next(iter(research_figures(content).values()))
-        self.assertEqual(figure['presentation'], 'chart')
+        self.assertEqual(figure['presentation'], 'table')
         self.assertEqual(figure['kind'], 'points')
         self.assertEqual([row['value'] for row in figure['rows']], [4.416, 4.432])
         paper = render(content, fixtures.ROOT)
-        chart, = chart_data(paper)
-        self.assertEqual(chart['auto_visual']['scheme'], 'lollipop')
-        self.assertEqual(chart['auto_visual']['data']['values'], [4.416, 4.432])
+        self.assertEqual(chart_data(paper), [])
         tree = html.document_fromstring(paper)
-        plot, = tree.xpath('//main//figure//*[@role="img" and @aria-details]')
-        detail = tree.get_element_by_id(plot.get('aria-details'))
+        reading, = tree.xpath('//main//figure[@data-presentation="inline"]')
+        target, = measurement_details(reading)
+        detail = tree.get_element_by_id(target)
         self.assertEqual(detail.xpath('.//td[@data-raw-value]/text()'), ['4.416元', '4.432元'])
         self.assertEqual(before, content)
 
     def test_financial_comparison_retains_unit_scope_and_negative_value(self):
         content = self.fixture.method('gross_margin_v1')
         figure = next(iter(research_figures(content).values()))
-        self.assertEqual(figure['presentation'], 'chart')
+        self.assertEqual(figure['presentation'], 'table')
         self.assertEqual([row['value'] for row in figure['rows']], [100, 60])
         self.assertEqual([row['unit'] for row in figure['rows']], ['百万元', '百万元'])
         self.assertIn('合并口径，CAS', render(content, fixtures.ROOT))
@@ -45,21 +44,19 @@ class ReferenceReportFigureTests(unittest.TestCase):
         self.assertIn(-8, [row['value'] for row in next(iter(research_figures(content).values()))['rows']])
         self.assertIn('-8百万元', render(content, fixtures.ROOT))
 
-    def test_nav_comparison_uses_original_values_and_cocited_scenarios_share_one_chart(self):
+    def test_sparse_nav_readings_use_original_values_and_scenarios_share_one_chart(self):
         content = self.fixture.method('etf_nav_premium_v1')
         before=copy.deepcopy(content)
         figures=list(research_figures(content).values())
         self.assertEqual(len(figures),1)
-        self.assertEqual(figures[0]['presentation'],'chart')
+        self.assertEqual(figures[0]['presentation'],'table')
         self.assertEqual([row['label'] for row in figures[0]['rows']],['收盘价','官方单位净值'])
         self.assertEqual([row['value'] for row in figures[0]['rows']],[10.5,10])
         page=render(content,fixtures.ROOT)
-        selected=chart_data(page)
-        self.assertEqual(len(selected),1)
-        self.assertEqual(selected[0]['unit_type'],'fund_unit_price')
-        self.assertEqual(selected[0]['display']['divisor'],1)
-        self.assertEqual(selected[0]['auto_visual']['data']['values'],[10.5,10])
-        self.assertNotIn(selected[0]['auto_visual']['scheme'],('line','area','multi_line'))
+        self.assertEqual(chart_data(page), [])
+        tree = html.document_fromstring(page)
+        reading, = tree.xpath('//main//figure[@data-presentation="inline"]')
+        self.assertEqual([float(raw) for raw in reading.xpath('.//*[@data-raw-value]/@data-raw-value')], [10.5, 10])
         self.assertEqual(len(MeasurementTables(page).tables),1)
         self.assertEqual(content,before)
         fixture = self.fixture.fixture(fixtures.documents, 'DocumentContentTests')

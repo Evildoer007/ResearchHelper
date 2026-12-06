@@ -47,7 +47,7 @@ class RepeatedTimeVisualTests(unittest.TestCase):
         content=sample();before=canonical(content);specs=logic_figure_plan(content)
         self.assertEqual(len(specs),4);self.assertEqual(len(last(specs)),1)
         combined=last(specs)[0]
-        self.assertEqual(combined['auto_visual']['scheme'],'dumbbell')
+        self.assertEqual(combined['auto_visual']['scheme'],'grouped_bar')
         self.assertEqual(combined['pairs'],[[1.0,.9],[-1.6,-1.7],[1.1,1.0]])
         self.assertEqual(combined['periods'],['2026-06-30','2026-09-30'])
         self.assertEqual(combined['point_refs'],[['D1','D4'],['D5','D8'],['D9','D12']])
@@ -72,7 +72,10 @@ class RepeatedTimeVisualTests(unittest.TestCase):
         self.assertEqual(line['plot_context']['context_data_refs'], ['D2', 'D3'])
         self.assertEqual(line['reused_context_data_refs']['logic-4'], ['D2'])
         paired, = last(result)
-        self.assertNotIn('CPI:当月同比',paired['dates'])
+        series = paired['auto_visual']['data']['series']
+        self.assertEqual([row['name'] for row in series], ['CPI:食品:当月同比', 'CPI:消费品:当月同比'])
+        self.assertEqual([row['values'] for row in series], [[-1.6,-1.5,-1.4,-1.7],[1.1,.2,.8,1.0]])
+        self.assertEqual(paired['plot_context']['anchor_refs'], ['D5','D8','D9','D12'])
 
     def test_one_repeated_path_is_not_replaced_by_a_sparse_chart(self):
         content=sample();content['draft']['logics'][3]['data_refs']=['D1','D4']
@@ -145,7 +148,7 @@ class RepeatedTimeVisualTests(unittest.TestCase):
             with self.subTest(profile=profile):
                 self.assertEqual(len([block for block in doc['blocks'] if block['kind']=='chart']),4)
                 self.assertEqual(doc['figure_coverage']['logic-4']['figures'],1)
-                self.assertEqual(doc['figure_coverage']['logic-4']['schemes'],['dumbbell'])
+                self.assertEqual(doc['figure_coverage']['logic-4']['schemes'],['grouped_bar'])
                 self.assertEqual(len(doc['dataset']['rows']),12)
                 for logic in content['draft']['logics']:self.assertIn(logic['analysis'],tree.xpath('//main')[0].text_content())
                 self.assertTrue(tree.xpath('//*[@id="draft-figure-basis-logic-4-chart-1"]'))

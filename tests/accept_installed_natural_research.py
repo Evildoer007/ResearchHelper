@@ -12,11 +12,11 @@ import tempfile
 import time
 from unittest.mock import patch
 
+from tests import MACOS_APP_STORE, require_live_ifind_credentials
 from tests.accept_installed_client_research import InstalledRuntime, store_identity
 from tests.accept_current_live_document_reading import PrivateAppClient, eligible_configuration, task_context
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCTION = Path('/Users/haoranxu/Library/Application Support/ResearchHelper')
 CASE = 'saved-endpoint-csi300-etf-investment-research-v1'
 LIMITS = dict(data_requests=12, model_calls=8, seconds=360)
 QUESTION = ('研究沪深300ETF510300.SH在2026年7月13日至10月13日的表现与投资逻辑。'
@@ -40,7 +40,7 @@ class AuthorizedInstalledRuntime(InstalledRuntime):
             return super().start()
 
 
-def run(refresh_token):
+def run(ifind_credentials=None):
     selected = Path(os.environ['RESEARCHHELPER_CURRENT_RECEIPT']).resolve()
     sys.path[:0] = [str(ROOT / 'packaging'), str(ROOT / 'core')]
     from build_current import verify_current_build, write_record
@@ -53,10 +53,9 @@ def run(refresh_token):
         prior = json.loads(path.read_text())
         if prior.get('case') == CASE:
             raise RuntimeError('此案例已登记，禁止自动重复派发或重置账本')
-    if not isinstance(refresh_token, str) or not refresh_token.strip():
-        raise RuntimeError('本次研究缺少明确授权的iFinD凭据')
+    ifind = require_live_ifind_credentials(ifind_credentials, store=MACOS_APP_STORE)
     production_before = store_identity()
-    original = ModelSettings(PRODUCTION).read(private=True)
+    original = ModelSettings(MACOS_APP_STORE).read(private=True)
     eligible_configuration(original)
     # Keep every saved control, including default effort and endpoint.
     configuration = {name: original[name] for name in
@@ -65,7 +64,7 @@ def run(refresh_token):
     target = output / 'receipt.json'
     record = dict(status='executing', case=CASE, candidate=str(selected), question=QUESTION,
         limits=LIMITS, saved_model=configuration['model'], saved_endpoint=configuration['endpoint'],
-        model_settings_overridden=False, supplier='ifind', user_documents_sent=False,
+        model_settings_overridden=False, supplier='ifind', ifind_authentication_route=next(iter(ifind)), user_documents_sent=False,
         supplied_answers=False, supplied_evidence=False, supplied_calculations=False,
         task_retry=False, native_window_opened=False, full_research_accepted=False,
         independent_financial_quality_accepted=False, production_store_touched=False,
@@ -86,7 +85,8 @@ def run(refresh_token):
     write_record(target, record)
     try:
         settings.save(configuration)
-        sources.save({'ifind': {'refresh_token': refresh_token}})
+        sources.save({'ifind': ifind})
+        ifind.clear()
         client = PrivateAppClient(runtime.start())
         bootstrap = client.request('api/bootstrap')
         assert bootstrap['execution']['mode'] == 'offline' and not bootstrap['tasks']

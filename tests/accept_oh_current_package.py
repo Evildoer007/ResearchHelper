@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / 'packaging'))
 sys.path.insert(0, str(ROOT / 'maintenance'))
 from build_current import verify_current_build
 from candidate_acceptance import verify_mounted_bundle
+from tests.accept_native_workbench_render import OFFLINE_APP_SERVER_SANDBOX
 from tests.test_current_candidate_privacy_offline import allowed
 
 
@@ -70,11 +71,10 @@ def run():
                               app_complete_inventory_verified=True,vendor_licenses_verified=True,
                               app_private_files_absent=True,app_inventory_files=len(actual))
                 files = ['index.html','workspace.js','workspace.css','ui/workspace-controls.js']
-                for name in files:
-                    assert (bundle/'Contents/Resources/app/web'/name).read_bytes() == (ROOT/'products/app/frontend'/name).read_bytes(),name
-                policy = ('(version 1)(allow default)(deny network*)'
-                          '(allow network* (local ip "localhost:*"))(allow network* (remote ip "localhost:*"))'
-                          '(allow network* (local unix-socket))(allow network* (remote unix-socket))')
+                frontend = {name: candidate['source_hashes']['products/app/frontend/' + name] for name in files}
+                for name, expected_hash in frontend.items():
+                    assert hashlib.sha256((resources/'app/web'/name).read_bytes()).hexdigest() == expected_hash, name
+                policy = OFFLINE_APP_SERVER_SANDBOX
                 denied = [ROOT/'core',ROOT/'modules',ROOT/'products',Path('/opt/anaconda3'),
                           Path('/Users/haoranxu/Desktop/OptionHelper'),Path('/Users/haoranxu/Desktop/DataFetcher')]
                 for directory in denied:
@@ -106,7 +106,7 @@ def run():
                         assert len(bootstrap['history']) == 6
                         for name in files:
                             route = '/' if name == 'index.html' else '/'+name
-                            assert hashlib.sha256(request(route,cookie)[0]).digest() == hashlib.sha256((ROOT/'products/app/frontend'/name).read_bytes()).digest(),name
+                            assert hashlib.sha256(request(route,cookie)[0]).hexdigest() == frontend[name], name
                         assert b'echarts' in request('/reports/semi.html',cookie)[0]
                         record.update(signature_verified=True,readonly_image_verified=True,
                                       packaged_frontend_files=files,public_reports=6,

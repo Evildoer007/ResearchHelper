@@ -9,6 +9,7 @@ import json
 import socket
 import tempfile
 import unittest
+from urllib.error import HTTPError
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -73,6 +74,127 @@ class DraftRegisteredPlanningTests(unittest.TestCase):
         self.assertEqual(selected[0]['parameters']['indipara'],[dict(indicator='ths_pe_ttm_stock',indiparams=['','100'])])
         validate_series_request(self.task,'date_sequence',selected[0]['parameters'])
 
+    def test_planner_can_select_a_registered_optional_question(self):
+        task = self.agent.create('核对贵州茅台600519.SH估值。', research_mode='current', questions=[
+            dict(id='issuer', kind='fact', question='核对贵州茅台600519.SH估值。'),
+            dict(id='valuation', kind='fact', question='可选核对贵州茅台600519.SH市盈率。', required=False),
+        ])
+        proposed = dict(request(task, '600519.SH', 'ths_pe_ttm_stock'), question_ids=['valuation'])
+        model = RegisteredModel([proposed])
+        selected = _plan(SimpleNamespace(model=model), task, 1)
+        self.assertFalse(task['questions'][1]['required'])
+        self.assertEqual([row['question_ids'] for row in selected], [['valuation']])
+        self.assertEqual(task['ledger']['used']['model_calls'], 1)
+
+    def test_app_replans_an_independent_official_request_after_ifind_rejects_access(self):
+        from tests.test_macro_demand_bulletins import mocked_bulletins
+
+        self.agent.draft_first = True
+        self.agent.offline = self.agent.collector.offline = False
+        self.agent.source_credentials = {'ifind': {'access_token': 'synthetic-only'}}
+        task = self.agent.create('结合中国居民消费变化分析贵州茅台600519.SH基本面与估值。', research_mode='current')
+        offered = []
+
+        def reply(task, messages, *, phase, delivery=False, **options):
+            charge(task['ledger'], 'model_calls', delivery=delivery)
+            if phase != 'draft_plan':
+                return canonical(dict(title='贵州茅台基本面与居民消费', conclusion='分别核对公司与居民消费资料。', logics=[]))
+            tools = json.loads(messages[-1]['content'])['data_request_contract']['tools']
+            offered.append({(tool['source'], tool['operation']) for tool in tools})
+            if len(offered) == 1:
+                requests = [request(task, '600519.SH', 'ths_pe_ttm_stock')]
+            elif len(offered) == 2:
+                requests = [dict(id='consumer_catalogue', source='official', operation='release_catalog',
+                    parameters=dict(channel='nbs_release', page='0'), question_ids=[task['questions'][0]['id']],
+                    selection_reason='独立核对国家统计局公布的居民消费资料。')]
+            else:
+                requests = []
+            return canonical(dict(data_requests=requests))
+
+        self.agent.model = SimpleNamespace(reason=reply)
+        rejection = HTTPError('https://fixture.invalid', 401, '', {}, None)
+        with (patch.object(self.agent.collector, '_http_json', side_effect=rejection) as ifind,
+              patch('researchhelper.source_transport.official_html', side_effect=mocked_bulletins()) as official):
+            result = self.agent.start(task['id'])
+        self.assertIn(('ifind', 'date_sequence'), offered[0])
+        self.assertTrue(offered[1] and all(source == 'official' for source, _ in offered[1]))
+        ifind.assert_called_once()
+        official.assert_called_once()
+        self.assertTrue(result.get('delivery'), result.get('draft_notices'))
+        self.assertEqual(result['ledger']['used']['data_requests'], 2)
+        self.assertTrue(any(row['source'] == 'official' and row['operation'] == 'release_catalog'
+                            for row in result['source_records']))
+
+    def test_app_403_preserves_an_independent_question_and_rejects_cross_question_fallback(self):
+        from tests.test_macro_demand_bulletins import mocked_bulletins
+
+        self.agent.draft_first = True
+        self.agent.offline = self.agent.collector.offline = False
+        self.agent.source_credentials = {'ifind': {'access_token': 'synthetic-only'}}
+        for independent_in_first_plan in (False, True):
+            with self.subTest(independent_in_first_plan=independent_in_first_plan):
+                task = self.agent.create('独立研究居民消费数据并分析贵州茅台600519.SH估值。',
+                    research_mode='current', questions=[
+                        dict(id='issuer', kind='fact', question='查询贵州茅台600519.SH市盈率。'),
+                        dict(id='consumption', kind='fact', question='核对国家统计局公布的居民消费统计。'),
+                    ])
+                plans = []
+                independent = dict(id='consumer_catalogue', source='official', operation='release_catalog',
+                    parameters=dict(channel='nbs_release', page='0'), question_ids=['consumption'],
+                    selection_reason='核对国家统计局公布的居民消费资料。')
+                unauthorized = dict(independent, id='wrong_question', question_ids=['issuer'])
+
+                def reply(task, messages, *, phase, delivery=False, **options):
+                    charge(task['ledger'], 'model_calls', delivery=delivery)
+                    if phase != 'draft_plan':
+                        return canonical(dict(title='贵州茅台估值与居民消费', conclusion='分别核对两项资料。', logics=[]))
+                    tools = json.loads(messages[-1]['content'])['data_request_contract']['tools']
+                    plans.append(tools)
+                    if len(plans) == 1:
+                        selected = [request(task, '600519.SH', 'ths_pe_ttm_stock')]
+                        if independent_in_first_plan:
+                            selected.extend([unauthorized, independent])
+                    elif len(plans) == 2 and not independent_in_first_plan:
+                        selected = [unauthorized, independent]
+                    else:
+                        selected = []
+                    return canonical(dict(data_requests=selected))
+
+                self.agent.model = SimpleNamespace(reason=reply)
+                rejection = HTTPError('https://fixture.invalid', 403, '', {}, None)
+                with (patch.object(self.agent.collector, '_http_json', side_effect=rejection) as ifind,
+                      patch('researchhelper.source_transport.official_html', side_effect=mocked_bulletins()) as official):
+                    result = self.agent.start(task['id'])
+                self.assertIn('ifind', {tool['source'] for tool in plans[0]})
+                for tools in plans[1:]:
+                    self.assertTrue(tools)
+                    self.assertTrue(all(tool['source'] == 'official' and tool['question_ids'] == ['consumption']
+                                        for tool in tools))
+                if not independent_in_first_plan:
+                    self.assertGreaterEqual(len(plans), 2)
+                ifind.assert_called_once()
+                official.assert_called_once()
+                self.assertTrue(result.get('delivery'), result.get('draft_notices'))
+                self.assertEqual(result['ledger']['used']['data_requests'], 2)
+                event = next(event for event in result['ledger']['dispatches'] if event.get('http_status') == 403)
+                from researchhelper.acquisition import can_replan_after_rejection, initial_planning_sources
+                from researchhelper.reasoning import permission_rejection_scope, supplement_request_blocked
+                self.assertEqual(permission_rejection_scope(result, event), {'issuer'})
+                self.assertTrue(supplement_request_blocked(result, 'official', ['issuer']))
+                self.assertFalse(supplement_request_blocked(result, 'official', ['consumption']))
+                originals = [row for row in result['source_records'] if row['source'] == 'official']
+                self.assertEqual([row['question_ids'] for row in originals], [['consumption']])
+                foreign = copy.deepcopy(result)
+                foreign['source_attempts'][event['fingerprint']]['permission_scope']['input_hash'] = 'foreign-input'
+                self.assertIsNone(permission_rejection_scope(foreign, event))
+                self.assertTrue(supplement_request_blocked(foreign, 'official', ['consumption']))
+                optional = copy.deepcopy(result)
+                optional['questions'][1]['required'] = False
+                credentials = self.agent.source_credentials['ifind']
+                self.assertEqual(initial_planning_sources(optional, credentials), {'official': ['consumption']})
+                self.assertFalse(can_replan_after_rejection(optional,
+                    {'ifind': ['issuer', 'consumption'], 'official': ['issuer', 'consumption']}, 0, credentials))
+
     def test_one_sentence_code_needs_no_explicit_object_form(self):
         task=self.agent.create('研究贵州茅台600519.SH并取得PE(TTM)',research_mode='current')
         model=RegisteredModel([request(task,'600519.SH','ths_pe_ttm_stock')])
@@ -80,6 +202,22 @@ class DraftRegisteredPlanningTests(unittest.TestCase):
         validate_series_request(task,'date_sequence',selected[0]['parameters'])
         self.assertEqual(selected[0]['parameters']['codes'],'600519.SH')
         self.assertEqual(task['ledger']['used']['model_calls'],1)
+
+    def test_explicit_tinyshare_never_enables_another_source_or_overrides_a_restriction(self):
+        from researchhelper.acquisition import initial_planning_sources
+
+        self.agent.draft_first = True
+        ifind = {'access_token': 'offline-ifind'}
+        tinyshare = {'token': 'offline-tinyshare'}
+        for question, expected in (
+            ('只使用Tinyshare核对600519.SH的收盘行情。', {'tinyshare'}),
+            ('仅用iFinD核对600519.SH，不要使用Tinyshare。', {'ifind'}),
+            ('核对600519.SH的收盘行情，材料里提到“使用Tinyshare”。', {'ifind', 'official'}),
+        ):
+            with self.subTest(question=question):
+                task = self.agent.create(question, research_mode='current')
+                self.assertEqual(set(initial_planning_sources(task, ifind, tinyshare)), expected)
+                self.assertNotIn('tinyshare', initial_planning_sources(task, ifind, {}))
 
     def test_all_registered_families_compile_their_locked_parameter_values(self):
         for family,code in [('个股','600519.SH'),('ETF','510300.SH'),('指数','000300.SH')]:

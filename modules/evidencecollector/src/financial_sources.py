@@ -53,12 +53,14 @@ IFIND_METADATA_POLICY = 'ifind_metadata_sources_version'
 PARTIAL_FINANCIAL_POLICY = 'partial_financial_response_version'
 STRUCTURED_SOURCE_POLICY = 'structured_source_priority_version'
 FIXED_FINANCIAL_POLICY = 'fixed_financial_catalog_version'
+FINANCIAL_ANSWER_POLICY = 'direct_financial_answer_version'
 STATED_FINANCIAL_POLICY = 'draft_stated_financial_version'
 STATED_FINANCIAL_BATCH_VERSION = 3
 STATED_FINANCIAL_CONSOLIDATION_VERSION = 4
-STATED_FINANCIAL_VERSION = 5
+STATED_FINANCIAL_FISCAL_YEAR_VERSION = 5
+STATED_FINANCIAL_VERSION = 6
 STATED_FINANCIAL_VERSIONS = (1, 2, STATED_FINANCIAL_BATCH_VERSION, STATED_FINANCIAL_CONSOLIDATION_VERSION,
-                            STATED_FINANCIAL_VERSION)
+                            STATED_FINANCIAL_FISCAL_YEAR_VERSION, STATED_FINANCIAL_VERSION)
 IFIND_METADATA_OPERATIONS = ('get_limit_policy', 'get_indicators', 'get_indicator_params', 'search_edb')
 IFIND_POLICY_DEPENDENT_OPERATIONS = frozenset({'get_indicators', 'get_indicator_params', 'search_edb', 'basic_data_service'})
 IFIND_METADATA_BASE = 'https://quantapi.51ifind.com/ds_service_basic/api/v1/'
@@ -499,6 +501,17 @@ def financial_statement_labels(text):
 
 _FIELD_BY_NAME = {label: field for field, names in FINANCIAL_FIELD_NAMES.items() for label in names}
 _FIELD_NAMES = '|'.join(map(re.escape, sorted(_FIELD_BY_NAME, key=len, reverse=True)))
+_EXCLUSION_FIELD = rf'(?:扣除非经常性损益后的净利润|扣非净利润|{_FIELD_NAMES})'
+_FIELD_LIST_JOIN = r'\s*(?:以及|及|与|和|、|，|,)\s*'
+_FIELD_EXCLUSION = re.compile(
+    r'(?:但)?(?:排除|剔除|除去|不含|忽略|跳过|(?:不要|不需要|无需|不用|不必|不得|禁止|不再|不)'
+    r'\s*(?:核对|计算|比较|获取|查询|查看|查|取|看|纳入|包含)?)'
+    rf'\s*(?P<fields>{_EXCLUSION_FIELD}(?:{_FIELD_LIST_JOIN}{_EXCLUSION_FIELD})*)'
+    r'(?=\s*(?:$|[，,。；;！？!?\n]|(?:并|再|但|只|仅)?(?:核对|查询|查看|列出|比较|对比)))')
+_RESUMED_FIELD_LOOKUP = re.compile(
+    r'\s*(?:[，,]\s*)?(?:并|再|但|仅|只)?(?:核对|查询|查看|列出|比较|对比)\s*'
+    rf'(?P<fields>(?:{_FIELD_NAMES})(?:{_FIELD_LIST_JOIN}(?:{_FIELD_NAMES}))*)'
+    r'(?=\s*(?:$|[，,。；;！？!?\n]))')
 _STATED_FIELDS = re.compile(_FIELD_NAMES)
 _FINANCIAL_FIELD_PREFIX = re.compile(
     r'(?:扣非|扣除非经常性损益后的?|扣除非经常性损益|调整前|重述前|主营业务|'
@@ -627,6 +640,34 @@ def named_financial_fields(text):
         yield _FIELD_BY_NAME[match.group()]
 
 
+def financial_field_selection(task, text, *, direct=False):
+    """Remove only bounded field exclusions, retaining other clauses and access directives."""
+    if task.get(STATED_FINANCIAL_POLICY) != STATED_FINANCIAL_VERSION:
+        return text, set()
+    excluded = set()
+    parts = []
+    start = 0
+    for match in _FIELD_EXCLUSION.finditer(text):
+        parts.append(text[start:match.start()])
+        excluded.update(named_financial_fields(match['fields']))
+        start = match.end()
+        resumed = _RESUMED_FIELD_LOOKUP.match(text, start)
+        if resumed:
+            excluded.difference_update(named_financial_fields(resumed['fields']))
+        if direct and resumed:
+            # A new verb ends the negative list and resumes the same lookup.
+            before = parts[-1].rstrip(' ，,')
+            parts[-1] = before + ('、' if any(before.endswith(name) for name in _FIELD_BY_NAME) else '')
+            start = resumed.start('fields')
+    if not parts:
+        return text, excluded
+    parts.append(text[start:])
+    selected = ''.join(parts)
+    if direct:
+        selected = re.sub(r'([，,])\s*[，,]', r'\1', selected).strip(' ，,。；;！？!?\n')
+    return selected, excluded
+
+
 def stated_financial_requests(task, *, clause=None):
     """Read scoped current A-share financial fields and their report periods."""
     from .draft_sources import _unquoted_local_scope
@@ -674,9 +715,21 @@ def stated_financial_requests(task, *, clause=None):
     cutoff = market_date(task['cutoff']).replace('-', '')
     groups = {}
     sentences = re.split(r'[。；;！？?!\n]', text)
+    if version == STATED_FINANCIAL_VERSION:
+        # A standalone exclusion qualifies the preceding request. Keep the next
+        # company's or period's independent request in its original sentence.
+        scoped_sentences = []
+        for sentence in sentences:
+            selected, excluded = financial_field_selection(task, sentence)
+            if scoped_sentences and excluded and not selected.strip(' ，,'):
+                scoped_sentences[-1] += '，' + sentence
+            elif sentence.strip():
+                scoped_sentences.append(sentence)
+        sentences = scoped_sentences
     fragments = (fragment for sentence in sentences for fragment in
                  _financial_subject_fragments(sentence, list(security_code_matches(sentence, encoding=encoding)), version))
     for clause in fragments:
+        clause, excluded = financial_field_selection(task, clause)
         if _OTHER_FINANCIAL_BASIS.search(clause):
             continue
         matches = list(security_code_matches(clause, encoding=encoding))
@@ -706,10 +759,12 @@ def stated_financial_requests(task, *, clause=None):
             label = '合并报表'
         else:
             continue
-        periods = _stated_report_periods(clause, full_fiscal_years=version >= STATED_FINANCIAL_VERSION)
+        periods = _stated_report_periods(clause, full_fiscal_years=version >= STATED_FINANCIAL_FISCAL_YEAR_VERSION)
         if not periods:
             continue
         for field in named_financial_fields(clause):
+            if field in excluded:
+                continue
             template = parameter_template(field)
             binding = template[1]['choice'].get(label) if template else None
             if binding is not None:
@@ -746,6 +801,7 @@ def direct_financial_scope(task, *, clause=None):
     text = _IFIND_ONLY.sub('', _NO_PDF.sub('', question_text)).strip(' ，,。；;！？!?\n')
     if len(text) > 512 or stated_access_restricted(task, text):
         return None
+    text, excluded = financial_field_selection(task, text, direct=True)
     # A writing deliverable over these same observations leaves the registered
     # data scope intact. Other questions still go through research planning.
     analysis = _FINANCIAL_ANALYSIS_DELIVERY.search(text) if clause is None else None
@@ -756,10 +812,10 @@ def direct_financial_scope(task, *, clause=None):
         return None
     previous = bool(_PRIOR_FINANCIAL_PERIOD.search(text))
     periods = _stated_report_periods(match['periods'], complete=True, labelled=bool(match['period_label']), previous=previous,
-                                     full_fiscal_years=version >= STATED_FINANCIAL_VERSION)
+                                     full_fiscal_years=version >= STATED_FINANCIAL_FISCAL_YEAR_VERSION)
     scopes = stated_financial_requests(task, clause=clause)
     subjects = set(re.findall(_DIRECT_CODE, match['subjects']))
-    fields = set(named_financial_fields(match['fields']))
+    fields = set(named_financial_fields(match['fields'])) - excluded
     if (not periods or not fields or len({row['statement_type'] for row in scopes}) != 1
             or {(row['codes'], row['report_period']) for row in scopes} != {(code, period) for code in subjects for period in periods}
             or any(set(row['indicators']) != fields for row in scopes)

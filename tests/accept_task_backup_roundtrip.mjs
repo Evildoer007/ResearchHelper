@@ -44,7 +44,8 @@ async function checkWorkspace(online) {
     await page.waitForFunction(id => selected?.id === id, task.id);
     await page.locator('[data-mode-switch] [data-mode="desk"]').click();
     await page.locator('#view-3').click();
-    await page.locator('#content [data-work-menu-toggle]').click();
+    await rail.hover();
+    await page.locator('#task-list [data-menu-task="' + task.id + '"]').click();
     const getDownload = async control => {
       const pending = page.waitForEvent('download');
       await control();
@@ -52,7 +53,7 @@ async function checkWorkspace(online) {
       assert.equal(download.suggestedFilename(), 'ResearchHelper任务备份.json');
       return readFile(await download.path());
     };
-    const backup = await getDownload(() => page.locator('#report-more-menu [data-action="backup"]').click());
+    const backup = await getDownload(() => page.locator('.task-menu [data-menu-action="backup"]:visible').click());
     assert.ok(backup.length > 2_000_000);
     const payload = JSON.parse(backup);
     assert.equal(payload.tasks[0].id, task.id);

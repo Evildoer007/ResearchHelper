@@ -17,15 +17,17 @@ from .contracts import ContractError, DOCUMENT_CONTENT_INTENT, fingerprint, mark
 POLICY = 'market_calendar_coverage_version'
 BASIS_POLICY = 'market_coverage_basis_version'
 QUOTE_ENDPOINT_POLICY = 'draft_quote_interval_endpoints_version'
+CLOSE_ANSWER_POLICY = 'direct_close_answer_version'
 LIQUIDITY_POLICY = 'ifind_daily_liquidity_version'
 LITERAL_MARKET_SCOPE_VERSION = 12
 SAME_DAY_MARKET_SCOPE_VERSION = 13
-QUOTE_ENDPOINT_VERSION = SAME_DAY_MARKET_SCOPE_VERSION
+HK_DATED_CLOSE_VERSION = 14
+QUOTE_ENDPOINT_VERSION = HK_DATED_CLOSE_VERSION
 NAMED_INDEX_MARKET_POLICY = 'draft_named_index_market_version'
 NAMED_INDEX_MARKET_VERSION = 1
 LATEST_SESSION_CALCULATION_POLICY = 'draft_latest_session_calculation_version'
 LATEST_SESSION_CALCULATION_VERSION = 1
-LITERAL_MARKET_SCOPE_VERSIONS = (LITERAL_MARKET_SCOPE_VERSION, SAME_DAY_MARKET_SCOPE_VERSION)
+LITERAL_MARKET_SCOPE_VERSIONS = (LITERAL_MARKET_SCOPE_VERSION, SAME_DAY_MARKET_SCOPE_VERSION, HK_DATED_CLOSE_VERSION)
 MARKET_DATE_CLAUSE_VERSIONS = (11, *LITERAL_MARKET_SCOPE_VERSIONS)
 EXACT_MARKET_DAY_VERSIONS = (8, 9, 10, *MARKET_DATE_CLAUSE_VERSIONS)
 DAILY_CLOSE_RETURN_VERSIONS = (9, 10, *MARKET_DATE_CLAUSE_VERSIONS)
@@ -68,9 +70,10 @@ _CLOSE_COMPARISON = re.compile(r'收盘(?:价|点位)?|涨跌幅|(?:区间|累�
 _CLOSE_MEASURE = re.compile(r'收盘(?:价|点位|读数|涨跌幅|涨幅|跌幅|收益率|变化|表现)')
 _OTHER_MEASURE = re.compile(r'净值|市值|市盈率|市净率|估值|股息率|成交[额量]|换手率|营收|营业收入|净利润|现金流|'
                             r'(?<![A-Za-z0-9])(?:PE|PB|ROE|ROA)(?![A-Za-z0-9])', re.I)
-_OTHER_QUOTE_BASIS = re.compile(
-    r'(?<!不)(?<!未)复权|港元|港币|美元|(?<![A-Za-z])(?:HKD|USD)(?![A-Za-z])'
+_OTHER_HK_QUOTE_BASIS = re.compile(
+    r'(?<!不)(?<!未)复权|美元|(?<![A-Za-z])USD(?![A-Za-z])'
     r'|分钟(?:线|收盘)|盘中(?:报价|行情)|含分红|再投资|(?:持有(?:人|期))?总回报', re.I)
+_OTHER_QUOTE_BASIS = re.compile(_OTHER_HK_QUOTE_BASIS.pattern + r'|港元|港币|(?<![A-Za-z])HKD(?![A-Za-z])', re.I)
 _CLOSE_NEGATION = re.compile(
     r'(?:不要|不必|不用|无需|不得|禁止|不)\s*(?:查(?:询|看)?|取|计算|比较|核对)?\s*收盘(?:价|点位)?')
 _QUOTE_QUALIFIER = re.compile(r'口径|复权|币种|用(?:港元|港币|美元|HKD|USD)', re.I)
@@ -89,7 +92,10 @@ _MARKET_METRIC = re.compile(r'(?P<close>收盘(?:价|点位))|(?P<unit_nav>单�
 _MARKET_DATE_REFERENCE = re.compile(
     r'(?:按(?:照)?|沿用|继续用|仍用|使用|用|保持)\s*'
     r'(?:(?:上(?:一)?轮|上一条|刚才(?:改过|调整过|选定)?|此前|之前|前面|上面|原先|原来)的?|'
-    r'(?:同一|相同)(?:个|段)?)\s*(?:日期(?:区间|范围)?|观察区间|时间(?:区间|范围)|区间|期间|时段)')
+    r'(?:同一|相同)(?:个|段)?)\s*(?:'
+    r'(?P<event_day>首日(?:收盘)?日期|首个当地交易日的?收盘日期)|'
+    r'(?P<event_window>首日(?:交易|观察)?(?:窗口|区间))|'
+    r'日期(?:区间|范围)?|观察区间|时间(?:区间|范围)|区间|期间|时段)')
 _MARKET_REFERENCE_NEGATION = re.compile(r'(?:不|不要|不必|不再|无需|不得|没|别)(?:再|继续)?\s*$')
 _MARKET_REFERENCE_EXCLUSION = re.compile(
     r'(?:不|不要|不必|不用|无需|不得|禁止|别)\s*(?:看|查看|查询|核对|计算|取|比较|使用)?\s*'
@@ -133,6 +139,8 @@ _DATE_LIST_JOIN = re.compile(r'\s*(?:以及|和|与|及|、|[，,])\s*')
 _DATED_CLAUSE_JOIN = re.compile(
     r'(?:[，,、]\s*(?:以及|和|与|及|并|再)?|以及|和|与|及|并)'
     r'\s*(?:(?:再)?(?:核对|查询|列出|查))?\s*(?:在|于|从|自)?\s*$')
+_ADDITIONAL_MARKET_REQUEST = re.compile(
+    r'[，,]\s*(?:另外|再|同时)\s*(?=(?:请|帮我)?\s*(?:核对|查看|查询|列出|比较|对比|取))')
 _SHORT_DATE_SEPARATOR = r'\s*(?:[，,、]\s*(?:以及|和|与|及)?|以及|和|与|及)\s*'
 _SHORT_DATE_JOIN = re.compile(_SHORT_DATE_SEPARATOR)
 _SHORT_DAY_ITEM = re.compile(_SHORT_DATE_SEPARATOR +
@@ -141,6 +149,15 @@ _SHORT_DAY_TAIL = re.compile(r'\s*(?:[至到—–~～-]|内|外|均线|均值|�
 _POINT_QUERY_WORDS = re.compile(
     r'帮我|麻烦|请|核对|查询|查一下|查看|给出|列出|比较|对比|分别|各日|逐日|各自|两天|当天|当日|'
     r'是多少|是什么|多少|数值|只看|以及|并列示|并列|列示|和|与|及|在|于|的|日|[\s，,、。！？!?；;]')
+_CLOSE_WINDOW_WORDS = re.compile(
+    r'按各自(?:本币|当地币种)|本币计价|(?:按|以)?(?:港元|港币|HKD)(?:计价|计)?|人民币(?:元)?(?:计价)?|'
+    r'按|每个交易日|各交易日|每日|逐日|未复权|区间(?:涨跌幅|涨幅|跌幅|变化)|收盘价|收盘点位|[（）()]|'
+    + _POINT_QUERY_WORDS.pattern, re.I)
+_HK_CLOSE_HEAD = re.compile(r'^\s*(?:请\s*)?(?:帮我\s*)?(?:核对|查(?:询|看|一下)?|列出|给出|比较|对比)\s*')
+_HK_CLOSE_JOIN = re.compile(r'^\s*(?:以及|和|与|及|、|[，,])\s*')
+_HK_CLOSE_NAME = re.compile(r'[\u3400-\u9fffA-Za-z][\u3400-\u9fffA-Za-z0-9· \-]{1,23}')
+_HK_CLOSE_NOT_NAME = re.compile(
+    r'不(?:再|要|需要|必|用|查|看|核对|给出|列出|比较|对比|是|能|准|得)|无需|别|排除|剔除|例如|假设|公告|拆分|复权')
 _POINT_REPORT_TAIL = re.compile(
     r'(?:(?:[，,。；;]\s*(?:并\s*)?|并\s*)(?:请\s*)?'
     r'(?:(?:给出?|生成|输出|写|出)(?:一[份篇])?(?:(?:简短|简要|完整|详细)的?)?(?:研究)?报告'
@@ -220,9 +237,15 @@ def _market_windows(task, text):
     if task.get(QUOTE_ENDPOINT_POLICY) not in EXACT_MARKET_DAY_VERSIONS:
         return stated_day_intervals(text)
     from .draft_sources import _unquoted_local_scope
+    from .event_market import event_close_levels_enabled
     from .numeric_integrity import draft_day_points
 
     text = _unquoted_local_scope(text)
+    if event_close_levels_enabled(task):
+        from .official_sources import fomc_meeting_references
+        from .subject_scope import _blank_spans
+
+        text = _blank_spans(text, {match.span('when') for match in fomc_meeting_references(text)})
     windows = stated_day_intervals(text)
     dated_clauses = task.get(QUOTE_ENDPOINT_POLICY) in MARKET_DATE_CLAUSE_VERSIONS
     for start, end, day in draft_day_points(text, windows, adjacent_security_code=dated_clauses):
@@ -348,7 +371,10 @@ def stated_direct_market_day(task, *, for_report=False, clause=None):
         text = _POINT_REPORT_TAIL.sub('', text.strip(' ，,；;。！？!?\n')).strip()
         return resolve_named_index_points(task, resolve_latest_session_market_text(task, text))[0]
 
-    text = reading_question(scope_question(task) if clause is None else clause)
+    question = scope_question(task) if clause is None else clause
+    if for_report and '收盘原值' in question:
+        question = clause = question.replace('收盘原值', '收盘价')
+    text = reading_question(question)
     if stated_access_restricted(task, text, scoped_market=True, for_local_report=for_report):
         return False
     from .knowledge import GENERAL_DEFINITION_SCOPE, draft_definitions_enabled
@@ -447,13 +473,47 @@ def _market_date_fields(text):
     return {match.lastgroup for match in _MARKET_METRIC.finditer(requested)}
 
 
+def _delivered_content(previous, read_report):
+    delivery = previous.get('delivery') or {}
+    if (read_report is None or delivery.get('version') != previous['version'] or not delivery.get('digest')):
+        return None
+    try:
+        report = read_report(previous['id'], delivery['version'])
+    except ContractError:
+        return None
+    content = report['content']
+    if (report['digest'] == delivery['digest'] and content.get('task_id') == previous['id']
+            and content.get('research_version') == previous['version']
+            and content.get('input_hash') == previous['input_hash']):
+        return content
+    return None
+
+
+def _delivered_event_windows(previous, read_report):
+    """Recover dates only from published close calculations that replay from the originals."""
+    from .event_market import asks_first_event_session, replay_event_market_calculations, requested_markets
+
+    if not asks_first_event_session(previous):
+        return set(), {}
+    subjects = set(chain.from_iterable(requested_markets(previous).values()))
+    if not subjects or (content := _delivered_content(previous, read_report)) is None:
+        return subjects, {}
+    draft = content.get('draft') or {}
+    delivered = {row['id']: row for row in draft.get('calculations', ())
+                 if row.get('comparison_kind') == 'event_close_return'}
+    windows = {}
+    for row in replay_event_market_calculations(content, draft.get('facts', ())):
+        if row.get('code') in subjects and delivered.get(row['id']) == row:
+            windows[row['code']] = (date.fromisoformat(row['window_start']), date.fromisoformat(row['window_end']))
+    return subjects, windows
+
+
 def _delivered_latest_day(previous, subjects, read_report):
     """Read the selected observation date from the delivery the user refers to."""
     from .market_series import NAV_INDICATOR, stated_direct_latest_scopes, stated_mixed_latest_scopes
     from .subject_scope import subject_key
 
-    delivery = previous.get('delivery') or {}
-    if not subjects or delivery.get('version') != previous['version'] or not delivery.get('digest'):
+    if not subjects:
         return None
     scopes = stated_direct_latest_scopes(previous, for_report=True) or stated_mixed_latest_scopes(previous)
     fields = {}
@@ -476,15 +536,11 @@ def _delivered_latest_day(previous, subjects, read_report):
     targets = subjects & fields.keys()
     if not targets:
         return None
-    try:
-        report = read_report(previous['id'], delivery['version'])
-    except ContractError:
-        return None
-    if report['digest'] != delivery['digest']:
+    if (content := _delivered_content(previous, read_report)) is None:
         return None
 
     observed = {}
-    for row in (report['content'].get('draft') or {}).get('facts', ()):
+    for row in (content.get('draft') or {}).get('facts', ()):
         if row.get('previous_close_for') or row.get('value') is None:
             continue
         aliases = {subject_key(row.get(key) or '').upper() for key in ('code', 'object_label')}
@@ -501,26 +557,45 @@ def _delivered_latest_day(previous, subjects, read_report):
 
 
 def resolve_market_date_reference(task, previous, objects, *, read_report=None):
-    """Bind one explicit window or one delivered latest date for the same subject."""
+    """Bind one prior observation period without inheriting prior prices or claims."""
     from .draft_sources import _unquoted_local_scope
+    from .event_market import INDEX_NAMES, event_market_selection, stated_index_mentions
     from .market_series import daily_market_as_of, stated_nav_intervals
     from .subject_scope import scope_question, subject_key
 
     if task.get(QUOTE_ENDPOINT_POLICY) not in (7, *EXACT_MARKET_DAY_VERSIONS) or previous is None:
         return None
     text = _unquoted_local_scope(scope_question(task))
-    if not _market_date_fields(text) or not _market_date_mention(text) or _market_windows(task, text):
+    if not _market_date_fields(text) or not (reference := _market_date_mention(text)) or _market_windows(task, text):
         return None
     current_subjects = {subject_key(code).upper() for code in objects}
-    prior_scopes = (stated_close_intervals(previous), stated_nav_intervals(previous))
-    matching, all_windows = set(), set()
-    for scopes in prior_scopes:
-        for code, bindings in scopes.items():
-            windows = {(first, last) for first, last, _ in bindings}
-            all_windows.update(windows)
-            if subject_key(code).upper() in current_subjects:
-                matching.update(windows)
-    choices = matching or all_windows
+    event_kind = reference.lastgroup
+    windows = {}
+    if event_kind is None:
+        for scopes in (stated_close_intervals(previous), stated_nav_intervals(previous)):
+            for code, bindings in scopes.items():
+                windows.setdefault(subject_key(code).upper(), set()).update((first, last) for first, last, _ in bindings)
+
+    requested_event_codes, event_windows = _delivered_event_windows(previous, read_report)
+    event_subjects = {subject_key(code).upper() for code in requested_event_codes}
+    if event_subjects:
+        selected_text, excluded = event_market_selection(task, text)
+        current_subjects.update(subject_key(code).upper() for _, code in stated_index_mentions(selected_text)
+                                if code not in excluded)
+    for code in requested_event_codes & INDEX_NAMES.keys():
+        name = subject_key(INDEX_NAMES[code]).upper()
+        if name in current_subjects:
+            current_subjects.add(subject_key(code).upper())
+    for code, (first, last) in event_windows.items():
+        windows.setdefault(subject_key(code).upper(), set()).add((last if event_kind == 'event_day' else first, last))
+    prior_subjects = event_subjects | windows.keys()
+    selected = (current_subjects & prior_subjects) or prior_subjects
+    if selected - windows.keys():
+        # A still-unverified subject cannot borrow a different venue's calendar.
+        return {}
+    choices = set(chain.from_iterable(windows[code] for code in selected))
+    if event_kind and not choices:
+        return {}
     if not choices:
         history = previous.get('conversation_context') or {}
         edit = history.get('observation_request')
@@ -689,7 +764,131 @@ def _literal_market_points(task, text):
     return {code[1] for code in codes}, {first for _, _, first, _ in windows}, fields
 
 
+def _hk_close_without_names(task, text):
+    """Recognize labels attached to explicitly supplied codes, without mapping names."""
+    from .evidence import security_code_matches
+    from .market_series import without_market_source_directives
+
+    text = without_market_source_directives(task, text)
+    end = 0
+    codes = []
+    for match in security_code_matches(text, encoding=task.get('security_declaration_encoding', 1)):
+        code = match[1]
+        if not code.endswith('.HK'):
+            return None
+        prefix = text[end:match.start(1)]
+        lead = (_HK_CLOSE_JOIN if codes else _HK_CLOSE_HEAD).match(prefix)
+        if codes and lead is None:
+            return None
+        label = prefix[lead.end():].strip() if lead else prefix.strip()
+        end = match.end(1)
+        if label.endswith(('(', '（')):
+            close = ')' if label[-1] == '(' else '）'
+            if text[end:end + 1] != close:
+                return None
+            label = label[:-1].rstrip()
+            end += 1
+        if label and (not _HK_CLOSE_NAME.fullmatch(label) or label.endswith(('和', '与', '及', '的'))
+                      or _NON_READING_SUBJECT.search(label)
+                      or _HK_CLOSE_NOT_NAME.search(label)):
+            return None
+        codes.append(code)
+    return '核对' + '、'.join(codes) + text[end:] if codes else None
+
+
+def hk_dated_close_scope(task):
+    """One explicit Hong Kong close date, with no extra research fields or inferred codes."""
+    from .draft_sources import stated_source_text
+    from .evidence import declared_security_codes, security_code_mentions
+    from .subject_scope import scope_question, subject_key
+
+    if (task.get(QUOTE_ENDPOINT_POLICY) != HK_DATED_CLOSE_VERSION or '.HK' not in task.get('question', '').upper()
+            or task.get('materials') or task.get('pending_materials')):
+        return None
+    text = _POINT_REPORT_TAIL.sub('', stated_source_text(task, scope_question(task)).strip(' ，,；;。！？!?'))
+    if (reference := _market_date_mention(text)) and reference.lastgroup == 'event_day':
+        window = market_date_reference(task)
+        if not window or window['startdate'] != window['enddate']:
+            return None
+        question = (text[:reference.start()] + text[reference.end():]).strip(' ，,；;。！？!?')
+        text = f"{question}，{window['enddate']}"
+    literal = _literal_market_points(task, text)
+    if literal is None and (code_text := _hk_close_without_names(task, text)):
+        literal = _literal_market_points(task, code_text)
+    if not literal:
+        return None
+    codes, days, fields = literal
+    bound = {(code, day, field) for code, day, field, _ in stated_market_points(task)}
+    if (len(days) != 1 or fields != {'close'} or not all(re.fullmatch(r'(?!00000)\d{5}\.HK', code) for code in codes)
+            or codes != set(declared_security_codes(task))
+            or bound != {(subject_key(code), day, 'close') for code in codes for day in days}):
+        return None
+    day, = days
+    order = dict.fromkeys(security_code_mentions(text, encoding=task.get('security_declaration_encoding', 1)))
+    return dict(codes=list(order), start=day.isoformat(), end=day.isoformat(), currency='HKD', dated_close=True)
+
+
+def stated_close_window_readout(task, *, for_report=False):
+    """Recognize a complete price-only range question without classifying broader research as finished."""
+    from .draft_sources import local_scope_text, stated_access_restricted, stated_source_text
+    from .evidence import declared_security_codes, security_code_matches
+    from .hkex_quotes import close_windows as hk_windows
+    from .mainland_quotes import close_windows as mainland_windows
+    from .market_series import without_market_source_directives
+    from .subject_scope import scope_question, subject_key, without_security_display_labels
+
+    questions = task.get('questions', ())
+    if (len(questions) != 1 or task.get('materials') or task.get('pending_materials')
+            or not (hk_windows(task) or mainland_windows(task))
+            or any(questions[0].get(key) for key in ('dependencies', 'evidence_needs', 'method_needs'))):
+        return None
+    text = stated_source_text(task, scope_question(task))
+    if stated_access_restricted(task, text, scoped_market=True, for_local_report=for_report):
+        return None
+    encoding = task.get('security_declaration_encoding', 1)
+    text = _market_question_dates(task, without_market_source_directives(task, local_scope_text(text)))
+    text = _POINT_REPORT_TAIL.sub('', text.strip(' ，,；;。！？!?\n'))
+    codes = list(dict.fromkeys(match[1] for match in security_code_matches(text, encoding=encoding)))
+    if set(codes) != set(declared_security_codes(task)) or re.search(r'涨跌幅|涨幅|跌幅', re.sub(
+            r'区间(?:涨跌幅|涨幅|跌幅)', '', text)):
+        return None
+    query = without_security_display_labels(text, bare_codes=codes)
+    periods = _market_windows(task, query)
+    if len(periods) != 1 or '收盘' not in query:
+        return None
+    left, right, first, last = periods[0]
+    rest = query[:left] + ' ' + query[right:]
+    for match in reversed(list(security_code_matches(rest, encoding=encoding))):
+        rest = rest[:match.start(1)] + ' ' + rest[match.end(1):]
+    if first == last or _CLOSE_WINDOW_WORDS.sub('', rest):
+        return None
+    ident = questions[0]['id']
+    scopes = stated_close_intervals(task, explicit=True)
+    if set(scopes) != {subject_key(code).upper() for code in codes} or any(
+            values != {(first, last, ident)} for values in scopes.values()):
+        return None
+    return dict(codes=codes, start=first, end=last, question_id=ident,
+                includes_interval_return=bool(re.search(r'区间(?:涨跌幅|涨幅|跌幅)', rest)))
+
+
+def hk_close_available_at_cutoff(task, day):
+    from .contracts import timepoint
+    from .hkex_schedule import session_close
+
+    close = session_close(task, day)
+    return close is not None and close <= timepoint(task['cutoff'])
+
+
+def mainland_close_available_at_cutoff(task, day):
+    """A daily close is unavailable before the mainland cash session ends."""
+    from .contracts import timepoint
+
+    return timepoint(day+'T15:00:00+08:00') <= timepoint(task['cutoff'])
+
+
 def _direct_market_points(task, text, question_id=None, *, clause=None):
+    if question_id is None and clause is None and hk_dated_close_scope(task):
+        return True
     literal = _literal_market_points(task, text)
     if not literal or not _complete_market_points(task, literal, question_id, clause=clause):
         return False
@@ -721,7 +920,7 @@ def unresolved_market_points(task):
 
     text, _ = resolve_named_index_points(task, scope_question(task))
     literal = _literal_market_points(task, text)
-    return literal is not None and not _complete_market_points(task, literal)
+    return literal is not None and not hk_dated_close_scope(task) and not _complete_market_points(task, literal)
 
 
 def _metric_field(match):
@@ -780,7 +979,7 @@ def _bound_market_metrics(task, fragment, mentions, *, points=False):
 
 
 def _same_day_enabled(task):
-    return task.get(QUOTE_ENDPOINT_POLICY) == SAME_DAY_MARKET_SCOPE_VERSION
+    return task.get(QUOTE_ENDPOINT_POLICY) in (SAME_DAY_MARKET_SCOPE_VERSION, HK_DATED_CLOSE_VERSION)
 
 
 def resolve_same_day_market_clauses(task, clauses):
@@ -835,8 +1034,11 @@ def resolve_same_day_market_clauses(task, clauses):
 
 def _split_market_queries(task, text, *, split_mixed):
     """Keep separate recent or premium lookups from inheriting another date."""
+    from .mainland_quotes import WINDOW_POLICY as MAINLAND_CLOSE_WINDOW_POLICY
     from .market_series import _LATEST_MARKET_FIRST, _latest_clauses
 
+    if split_mixed and task.get(MAINLAND_CLOSE_WINDOW_POLICY) == 1:
+        text = _ADDITIONAL_MARKET_REQUEST.sub('。', text)
     clauses = []
     for sentence in _MARKET_SENTENCE_BREAK.split(text):
         if not sentence.strip():
@@ -989,6 +1191,8 @@ def stated_market_intervals(task, field, *, explicit=False, returns_only=False, 
     """Associate explicit daily ranges with the metric and subjects in their clauses."""
     from .draft_sources import _unquoted_local_scope
     from .evidence import declared_security_codes, security_code_matches, security_code_mentions
+    from .event_market import price_trend_scopes
+    from .hkex_quotes import WINDOW_POLICY as HK_CLOSE_WINDOW_POLICY
     from .market_series import (_EXPLICIT_NAV_EXCLUSION, _OTHER_NAV_MEASURE,
                                 dated_nav_source_allowed, daily_market_as_of, nav_source_scope_enabled, series_family)
     from .subject_scope import scope_question, subject_key
@@ -1001,9 +1205,12 @@ def stated_market_intervals(task, field, *, explicit=False, returns_only=False, 
     version = task.get(QUOTE_ENDPOINT_POLICY)
     multi = version in MULTI_MARKET_DAY_VERSIONS
     daily_returns = version in DAILY_CLOSE_RETURN_VERSIONS and field == 'close'
-    other_basis = _OTHER_QUOTE_BASIS if field == 'close' else _OTHER_NAV_MEASURE
+    default_basis = _OTHER_QUOTE_BASIS if field == 'close' else _OTHER_NAV_MEASURE
+    hk_ranges = field == 'close' and task.get(HK_CLOSE_WINDOW_POLICY) == 1 and all(code.endswith('.HK') for code in declared)
     negation = _CLOSE_NEGATION if field == 'close' else _EXPLICIT_NAV_EXCLUSION
     qualifier = _QUOTE_QUALIFIER if field == 'close' else _NAV_QUALIFIER
+    event_windows = (set((code, scope['start'], scope['end']) for scope in price_trend_scopes(task)
+                         for code in scope['codes']) if field == 'close' and not (returns_only or pairs_only) else set())
     result = {}
     for question in task.get('questions', []):
         needs, scopes = question.get('evidence_needs', ()), question.get('evidence_need_scopes', {})
@@ -1019,6 +1226,9 @@ def stated_market_intervals(task, field, *, explicit=False, returns_only=False, 
             text = _unquoted_local_scope(text)
         if nav_source_scope_enabled(task):
             text = re.sub(r'(?:基金)?份额净值', '单位净值', text)
+        textual_dates = _market_windows(task, text) if hk_ranges else ()
+        other_basis = (_OTHER_HK_QUOTE_BASIS if textual_dates and all(a < b for _, _, a, b in textual_dates)
+                       else default_basis)
         question_codes = set(security_code_mentions(text, encoding=encoding)) or declared
         sentences = [(sentence, _market_windows(task, sentence))
                      for sentence in _market_query_clauses(task, text, split_mixed=multi)]
@@ -1095,6 +1305,8 @@ def stated_market_intervals(task, field, *, explicit=False, returns_only=False, 
                              and (daily or pair or field in _market_date_fields(fragment)))
                     if point or first < last <= cutoff:
                         for code in codes:
+                            if (code, first.isoformat(), last.isoformat()) in event_windows:
+                                continue  # The event trend already has its own typed request and completeness check.
                             key = subject_key(code).upper() if field == 'close' else code
                             result.setdefault(key, set()).add((first, last, question['id']))
     return result
@@ -1418,14 +1630,27 @@ def covered_need_ids(task, question):
 
 
 def markets_for(task):
-    from .event_market import market_scopes, verified_event_sessions_enabled
+    from .event_market import (holiday_windows_enabled, market_scopes,
+                               price_trend_scopes, verified_event_sessions_enabled)
     from .evidence import available_security_codes
 
     codes = available_security_codes(task)
-    if verified_event_sessions_enabled(task) and (scope := market_scopes(task).get('mainland')):
+    if holiday_windows_enabled(task):
+        codes = [*codes, *(code for scope in market_scopes(task).values() for code in scope['codes'])]
+    elif verified_event_sessions_enabled(task) and (scope := market_scopes(task).get('mainland')):
         codes = [*codes, *scope['codes']]
-    return sorted({MARKETS[code.rsplit('.', 1)[-1]] for code in codes
-                   if re.fullmatch(r'(?:\d{6}\.(?:SH|SZ)|\d{4,5}\.HK)', code)})
+    codes = [*codes, *(code for scope in price_trend_scopes(task) for code in scope['codes'])]
+    return sorted({market for code in codes if (market := calendar_market(code))})
+
+
+def calendar_market(code):
+    from .event_market import INDEXES
+
+    if code in INDEXES:
+        return MARKETS['HK']
+    if re.fullmatch(r'(?:\d{6}\.(?:SH|SZ)|\d{4,5}\.HK)', code):
+        return MARKETS[code.rsplit('.', 1)[-1]]
+    return None
 
 
 def validate_request(task, parameters):
@@ -1531,12 +1756,17 @@ def dependency_requests(task, prepared):
     if not enabled(task):
         return []
     from .evidence import current_query_reference
+    from .event_market import (holiday_windows_enabled, ifind_parameters,
+                               market_scopes, price_trend_scopes)
     from .market_series import (NAV_INDICATOR, daily_market_as_of, exact_session_nav, observation_selection,
                                stated_latest_cutoff, stated_series_session_scope)
     from .subject_scope import subject_key
     declared_windows = stated_close_intervals(task)
     return_dates = {(code, day.isoformat(), question) for code, day, question in stated_close_returns(task)}
     result = {}
+    trend_params = [ifind_parameters(scope) for scope in price_trend_scopes(task)]
+    event_params = ([ifind_parameters(scope) for scope in market_scopes(task).values()]
+                    if holiday_windows_enabled(task) else [])
     for need, source, operation, parameters in prepared:
         is_pcf = (source, operation) == ('official', 'etf_pcf')
         is_quote = (source, operation) == ('ifind', 'cmd_history_quotation')
@@ -1550,7 +1780,8 @@ def dependency_requests(task, prepared):
             continue
         codes = [parameters['ts_code']] if is_pcf else parameters['codes'].split(',')
         for code in codes:
-            market = MARKETS.get(code.rsplit('.', 1)[-1])
+            market = (calendar_market(code) if parameters in trend_params or parameters in event_params else
+                      MARKETS.get(code.rsplit('.', 1)[-1]))
             if market is None:
                 continue  # Never infer an unregistered market calendar.
             if is_pcf:
@@ -1566,7 +1797,7 @@ def dependency_requests(task, prepared):
                 if question in need['question_ids'] and first.isoformat() <= upper and lower <= last.isoformat()
                 and operation == 'cmd_history_quotation' and 'close' in parameters['indicators'].split(',')
                 and not need.get('observation_scope'))
-            bounds = declared or ([(lower,upper)] if lower != upper else [])
+            bounds = [(lower, upper)] if parameters in event_params else declared or ([(lower, upper)] if lower != upper else [])
             if is_quote:
                 public_code = subject_key(code).upper()
                 # An explicit daily return has its own preceding-session lookup.
@@ -1697,7 +1928,7 @@ def replay_calendar_windows(content):
 def verified_session_window(code, start, end, calendars):
     """Require one full calendar window and agreement on all overlaps."""
     low, high = start.isoformat(), end.isoformat()
-    market = MARKETS.get(code.rsplit('.', 1)[-1])
+    market = calendar_market(code)
     windows = [(record['parameters'], details['dates']) for record, details in calendars
                if record['parameters']['marketcode'] == market]
     full = next((days for params, days in windows if params['startdate'] <= low and params['enddate'] >= high), None)
@@ -1718,10 +1949,22 @@ def stated_close_coverage(task, requests, records, facts, *, calendars=None):
     if not scopes:
         return []
     from .evidence import validate_market_request
+    from .event_market import record_matches_price_scope
+    from .hkex_quotes import OPERATION as HKEX_CLOSE, close_windows as hk_windows, window_sessions
+    from .mainland_quotes import (DAILY_OPERATIONS, close_windows as mainland_windows, official_window_matches,
+                                  window_sessions as mainland_window_sessions)
     from .market_series import daily_market_as_of, latest_observation_selected
     from .subject_scope import subject_key
     from .draft_sources import _sequence_day
     check_sessions = stated_session_gaps_enabled(task)
+    dated_hk = hk_dated_close_scope(task)
+    listed_windows = hk_windows(task)
+    listed_intervals = {(subject_key(code).upper(), date.fromisoformat(scope['start']),
+                         date.fromisoformat(scope['end']), scope['question_id'])
+                        for scope in listed_windows for code in scope['codes']}
+    domestic_windows = mainland_windows(task)
+    domestic_intervals = {(scope['code'], date.fromisoformat(scope['start']), date.fromisoformat(scope['end']),
+                           scope['question_id']) for scope in domestic_windows}
 
     def eligible(row):
         source, operation = row.get('source'), row.get('operation')
@@ -1729,6 +1972,18 @@ def stated_close_coverage(task, requests, records, facts, *, calendars=None):
                 or (row.get('observation_requests') and latest_observation_selected(task, row))):
             return ()
         params = row.get('parameters', {})
+        if source == 'official' and operation in DAILY_OPERATIONS:
+            return [(scope['code'], scope['question_id'], date.fromisoformat(scope['start']), date.fromisoformat(scope['end']))
+                    for scope in official_window_matches(row, domestic_windows)]
+        if (source, operation) == ('official', HKEX_CLOSE):
+            matches = [scope for scope in [*([dated_hk] if dated_hk else []), *listed_windows]
+                       if record_matches_price_scope(row, scope)]
+            if not matches:
+                return ()
+            day = date.fromisoformat(params['day'])
+            return [(subject_key(code).upper(), question_id, day, day) for code in params['codes']
+                    for question_id in (row.get('question_ids') or ())
+                    if any(scope.get('question_id', question_id) == question_id for scope in matches)]
         if (source, operation) == ('ifind', 'cmd_history_quotation'):
             codes, fields = params.get('codes'), params.get('indicators')
         elif check_sessions and source == 'tinyshare' and operation in ('daily', 'fund_daily'):
@@ -1771,7 +2026,12 @@ def stated_close_coverage(task, requests, records, facts, *, calendars=None):
         for start, end, question_id in sorted(windows):
             queries = _merged_date_windows(queried.get((code,question_id), ()))
             unqueried = unqueried_date_windows(start, end, queries)
-            days = verified_session_window(code, start, end, calendars)
+            if (code, start, end, question_id) in listed_intervals:
+                days = window_sessions(task, code.zfill(8), start, end, calendars)
+            elif (code, start, end, question_id) in domestic_intervals:
+                days = mainland_window_sessions(task, code, start, end, calendars)
+            else:
+                days = verified_session_window(code, start, end, calendars)
             if days is not None:
                 unqueried = [(first,last) for first,last in unqueried if any(first<=day<=last for day in days)]
             dates = [day.isoformat() for day in days or () if any(first<=day<=last for first,last in unqueried)]

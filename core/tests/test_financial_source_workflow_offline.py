@@ -18,6 +18,7 @@ from researchhelper.financial_sources import FINANCIAL_RECORD_KEYS, FINANCIAL_RE
 from researchhelper.planning import question_specs
 from researchhelper.reasoning import evidence_contract, validate_plan
 from researchhelper.reports import compose
+from tests.test_source_capability_inventory_offline import TASK_BOUND_FIELD_TOOLS
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -79,10 +80,11 @@ class FinancialSourceWorkflowTests(unittest.TestCase):
     def test_tool_inventory_covers_all_registered_families_not_supplier_marketing(self):
         contract = data_request_contract(self.task)
         planned = {tool['qualified_id_for_lookup_only'] for tool in contract['tools']}
-        required = set().union(FIELD_REGISTRY, FILING_REQUEST_REGISTRY, IDENTITY_REQUEST_REGISTRY, FINANCIAL_REQUEST_REGISTRY) - {'official.index_file', 'official.etf_pcf'}
+        required = set().union(FIELD_REGISTRY, FILING_REQUEST_REGISTRY, IDENTITY_REQUEST_REGISTRY,
+                               FINANCIAL_REQUEST_REGISTRY) - TASK_BOUND_FIELD_TOOLS
         registered = {source + '.' + item['operation'] for source, capability in CAPABILITIES.items()
                       for item in capability['registered_operations']}
-        self.assertTrue(required.issubset(planned))
+        self.assertFalse(required - planned, required - planned)
         self.assertTrue(planned.issubset(registered))
         self.assertEqual(len(planned), len(contract['tools']))
         self.assertNotIn('basic_data_service', [tool['operation'] for tool in contract['tools']])

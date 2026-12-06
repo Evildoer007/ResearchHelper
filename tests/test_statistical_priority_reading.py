@@ -1,34 +1,32 @@
-"""Replay real omitted PMI paragraphs with bounded literal priority locators."""
+"""Replay omissions and literal priority locators on a retained PMI release."""
 import copy
-import hashlib
-import json
 import socket
 import unittest
 from unittest.mock import patch
 
-from tests import ROOT
+from tests.monthly_pmi_fixture import monthly_pmi_task
 from researchhelper.contracts import ContractError, canonical
+from researchhelper.planning import input_fingerprint
+from researchhelper.reasoning import extractable_source_views
 from researchhelper.source_reader import (read, binding, validate_reading, reader_version_for,
     statistical_reader_terms, CONTEXT_LIMIT, MAX_QUERY_CANDIDATES)
-
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-v4zeo1mq/task.json'
-
 
 class StatisticalPriorityReadingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.protected = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.old_task = json.loads(RETAINED.read_text())
-        cls.old = cls.old_task['reasoning_state']['reading']['bundle']
-        cls.task = copy.deepcopy(cls.old_task)
-        cls.task['statistical_reading_version'] = 1
+        cls.old_task = monthly_pmi_task()
+        cls.old_task['question'] = '核对国家统计局制造业PMI生产指数和新订单指数'
+        cls.old_task['input_hash'] = input_fingerprint(cls.old_task)
+        view, = extractable_source_views(cls.old_task)
+        title = next(part for part in view['parts'] if part['locator'] == '标题1')
+        requests = [dict(artifact_id=view['id'], snapshot_hash=view['snapshot_hash'],
+                         queries=['制造业采购经理指数'], question_ids=['q2'], reason='按原文核对当月指标',
+                         parts=[dict(part='标题1', start=0, end=len(title['text']))])]
+        cls.task = dict(copy.deepcopy(cls.old_task), statistical_reading_version=1)
+        cls.task['input_hash'] = input_fingerprint(cls.task)
         with patch.object(socket.socket, 'connect', side_effect=AssertionError('Offline replay')):
-            cls.new = read(cls.task, cls.old['selection'], binding(cls.task), cls.old['artifact_ids'])
-
-    @classmethod
-    def tearDownClass(cls):
-        if hashlib.sha256(RETAINED.read_bytes()).hexdigest() != cls.protected:
-            raise AssertionError('Closed real research changed')
+            cls.old = read(cls.old_task, requests, binding(cls.old_task), [view['id']])
+            cls.new = read(cls.task, requests, binding(cls.task), [view['id']])
 
     def test_explicit_production_and_orders_paragraphs_are_actually_provided(self):
         source = self.old['views'][0]['id']

@@ -6,12 +6,13 @@ const D=sandbox.window.RHResearchData,views=sandbox.window.RHDeskViews;
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const ctx={esc,sourceRecordName:r=>'iFinD '+r.operation,unverifiedProposal:(_t,r)=>r,processDetails:()=>'<p>运行记录</p>',statusTag:v=>'<span>'+esc(v)+'</span>',knowledgeView:()=>'<p>登记理论</p>',displayAnswer:(_t,q)=>q.answer||'',collectionWorkingpaper:()=>'',calculationName:c=>c.label||c.method};
 const fixture=JSON.parse(fs.readFileSync(path.join(root,'result/acceptance/desk-modules/maotai-display-fixture.json'),'utf8'));
-test('20 retained observations become five metric rows, not twenty source buttons',()=>{
+test('20 retained observations appear under financial, market and valuation categories',()=>{
  const before=JSON.stringify(fixture),html=views.sources(fixture,ctx);
- assert.equal((html.match(/data-observation=/g)||[]).length,20);
- assert.equal((html.match(/<tbody>/g)||[]).length,2);
- assert.equal((html.match(/<tr><th scope="row">/g)||[]).length,5);
- assert.equal((html.match(/data-source="/g)||[]).length,6);
+ const matrices=Array.from(html.matchAll(/<table\b[\s\S]*?<\/table>/g),match=>match[0]).join('');
+ assert.equal((matrices.match(/data-observation=/g)||[]).length,20);
+ assert.equal((matrices.match(/<tbody>/g)||[]).length,3);
+ assert.equal((matrices.match(/<tr><th scope="row">/g)||[]).length,5);
+ for(const category of ['financial','market','valuation'])assert.ok(html.includes('data-category="'+category+'"'));
  assert.match(html,/2024\.12\.31/);assert.match(html,/2025\.12\.31/);
  for(const fact of fixture.draft_report.facts)assert.ok(html.includes(String(fact.value)),fact.id+' original precision retained');
  assert.equal(JSON.stringify(fixture),before);

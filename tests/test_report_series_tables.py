@@ -4,7 +4,7 @@ from datetime import date,timedelta
 from html import escape
 import math,unittest
 from lxml import etree,html
-from researchhelper.report_designer import _compact_series_tables,_blocks
+from researchhelper.report_designer import _block_html,_compact_series_tables,_blocks
 
 
 def fixture(count=41,*,start=0,source='saved-source',unit='元',name=None,value=None):
@@ -120,6 +120,21 @@ class ReportSeriesTablesTests(unittest.TestCase):
         blocks=_blocks(node,{})
         self.assertEqual(blocks[0],dict(kind='caption',text='600519.SH收盘价，单位：元'))
         self.assertEqual(blocks[1]['rows'][1],['2026-01-01','1439.1250'])
+
+    def test_detail_table_packs_only_its_bound_series_and_preserves_references(self):
+        facts, _, _ = fixture(26)
+        block = dict(kind='table', data_refs=[row['id'] for row in facts],
+            rows=[['对象与指标', '观测期间', '读数', '单位'],
+                  *[['600519.SH：收盘价', row['period'], row['raw_value'], '元'] for row in facts]])
+        main = html.fromstring('<main><div data-logic-detail="logic-1">'+_block_html([block])+'</div></main>')
+        unrelated = dict(facts[-1], id='different-series', code='000300.SH', unit='点')
+        _compact_series_tables(main, [unrelated, *facts], inline=True)
+        self.assertEqual(visible_records(main, ['期间','原值']),
+            [(row['id'], row['period'], row['raw_value']) for row in facts])
+        caption, table = _blocks(main, {}, detailed=True)
+        self.assertEqual(caption['text'], '600519.SH：收盘价，单位：元')
+        self.assertEqual([ref for row in table['observation_rows'] for ref in row], block['data_refs'])
+        self.assertLess(len(table['rows']), 15)
 
     def test_existing_heading_captions_are_not_duplicated_as_plain_captions(self):
         node=html.fromstring('<main><table><caption class="publication-table-title"><h2>原始数据</h2></caption><tr><th>期间</th><th>原值</th></tr></table></main>')

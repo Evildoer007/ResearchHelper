@@ -8,7 +8,7 @@
     const input=document.createElement('input');
     input.type='search';input.placeholder='搜索任务';input.setAttribute('aria-label','搜索任务');
     const close=document.createElement('button');
-    close.type='button';close.className='workspace-modal-close';close.setAttribute('aria-label','关闭搜索');
+    close.type='button';close.className='workspace-modal-close close-control';close.setAttribute('aria-label','关闭搜索');
     close.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
     const header=document.createElement('header');header.append(input,close);
     const list=document.createElement('div');

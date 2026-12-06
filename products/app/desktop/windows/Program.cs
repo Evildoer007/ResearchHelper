@@ -23,31 +23,49 @@ internal static class Program
         {
             try
             {
-                Console.WriteLine(CoreWebView2Environment.GetAvailableBrowserVersionString());
+                var version = RequireWebViewRuntime();
+                if (args.Contains("--launch-paths", StringComparer.Ordinal))
+                {
+                    var store = StateDirectory();
+                    Console.WriteLine(JsonSerializer.Serialize(new {
+                        runtime_version = version, backend = BackendPath(), store,
+                        webview_profile = WebViewProfile(store)
+                    }));
+                }
+                else Console.WriteLine(version);
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine($"WebView2 Runtime不可用：{error.Message}");
+                Console.Error.WriteLine($"WebView2启动检查失败：{error.Message}");
                 Environment.ExitCode = 1;
             }
             return;
         }
         ApplicationConfiguration.Initialize();
-        var resources = Path.Combine(AppContext.BaseDirectory, "Resources");
-        var backend = Path.Combine(resources, "backend", "researchhelper-server", "researchhelper-server.exe");
+        try
+        {
+            RequireWebViewRuntime();
+        }
+        catch (Exception error)
+        {
+            MessageBox.Show(WebViewStartupFailure(error), "ResearchHelper", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            Environment.ExitCode = 1;
+            return;
+        }
+        var backend = BackendPath();
         if (!File.Exists(backend))
         {
             MessageBox.Show("找不到内置应用服务。", "ResearchHelper", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
 
-        var state = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ResearchHelper", "research-v1");
-        Directory.CreateDirectory(state);
         BackendConnection? initial = null;
         MainForm? form = null;
         string? startupFailure = null;
         try
         {
+            var state = StateDirectory();
+            Directory.CreateDirectory(state);
             // The first startup runs before WinForms creates its UI context.
             initial = StartBackend(backend, state).GetAwaiter().GetResult();
             form = new MainForm(initial, state, port => StartBackend(backend, state, port));
@@ -65,6 +83,36 @@ internal static class Program
         }
         if (startupFailure is not null)
             MessageBox.Show($"应用服务未能启动。\n{startupFailure}", "ResearchHelper", MessageBoxButtons.OK, MessageBoxIcon.Error);
+    }
+
+    private static string RequireWebViewRuntime()
+    {
+        var version = CoreWebView2Environment.GetAvailableBrowserVersionString();
+        if (string.IsNullOrWhiteSpace(version))
+            throw new InvalidOperationException("WebView2未返回可用的运行时版本。");
+        return version;
+    }
+
+    internal static string WebViewStartupFailure(Exception error) => error is WebView2RuntimeNotFoundException
+        ? "未检测到Microsoft Edge WebView2 Runtime。请安装后重新打开ResearchHelper。"
+        : "无法初始化工作台。请确认WebView2运行时和研究档案目录可用，再重新打开ResearchHelper。";
+
+    private static string BackendPath() => Path.Combine(AppContext.BaseDirectory,
+        "Resources", "backend", "researchhelper-server", "researchhelper-server.exe");
+
+    private static string StateDirectory() => ResolveStateDirectory(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        Environment.GetEnvironmentVariable("RESEARCHHELPER_STORE"));
+
+    internal static string WebViewProfile(string store) => Path.Combine(store, "webview2");
+
+    internal static string ResolveStateDirectory(string localData, string? configured)
+    {
+        if (string.IsNullOrWhiteSpace(configured))
+            return Path.Combine(localData, "ResearchHelper", "research-v1");
+        if (!Path.IsPathFullyQualified(configured))
+            throw new BackendStartupException("研究档案覆盖路径须使用绝对路径。");
+        return Path.GetFullPath(configured);
     }
 
     private static async Task<BackendConnection> StartBackend(string backend, string state, int? port = null)
@@ -242,6 +290,42 @@ internal sealed class ReportNavigation(Uri expected)
     }
 }
 
+internal enum WorkbenchFailure
+{
+    None,
+    Page,
+    Browser
+}
+
+internal sealed class WorkbenchRecovery
+{
+    private ulong? currentNavigation;
+    internal WorkbenchFailure Failure { get; private set; }
+
+    internal void Start(ulong? navigationId) => currentNavigation = navigationId;
+
+    internal bool Complete(ulong navigationId)
+    {
+        if (Failure == WorkbenchFailure.Browser || currentNavigation != navigationId) return false;
+        currentNavigation = null;
+        return true;
+    }
+
+    internal void Fail(WorkbenchFailure failure)
+    {
+        currentNavigation = null;
+        if (Failure != WorkbenchFailure.Browser) Failure = failure;
+    }
+
+    internal void BrowserReplaced()
+    {
+        currentNavigation = null;
+        Failure = WorkbenchFailure.Page;
+    }
+
+    internal void PageReady() => Failure = WorkbenchFailure.None;
+}
+
 internal sealed class MainForm : Form
 {
     private const int WmSysCommand = 0x0112;
@@ -258,8 +342,10 @@ internal sealed class MainForm : Form
     private const int DwmsbtMainWindow = 2;
 
     private static readonly double[] ScaleSteps = [0.8, 0.9, 1.0, 1.1, 1.25, 1.4];
-    private readonly WebView2 browser = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.Transparent };
+    private WebView2 browser = CreateWorkbenchView();
+    private readonly string webViewDataDirectory;
     private readonly string uiPreferencesPath;
+    private readonly WorkbenchRecovery workbenchRecovery = new();
     private readonly Uri appOrigin;
     private readonly Func<int, Task<BackendConnection>> startReplacement;
     private readonly TableLayoutPanel recoveryPanel = new() { Dock = DockStyle.Fill, Visible = false, ColumnCount = 1, RowCount = 5 };
@@ -267,6 +353,7 @@ internal sealed class MainForm : Form
     private readonly Label recoveryDetail = new() { AutoSize = true, Anchor = AnchorStyles.None, Margin = new Padding(8, 8, 8, 12) };
     private readonly Button reconnect = new() { AutoSize = true, Anchor = AnchorStyles.None, Padding = new Padding(10, 4, 10, 4), Text = "重新连接" };
     private bool backendUnavailable;
+    private bool recovering;
     internal BackendConnection Backend { get; private set; }
     private readonly HashSet<Form> reportWindows = [];
     private readonly SemaphoreSlim uiScaleScriptLock = new(1, 1);
@@ -279,7 +366,10 @@ internal sealed class MainForm : Form
     private string? uiScaleScriptId;
     private CancellationTokenSource? activeReportPrint;
     private long workspaceGeneration;
-    private bool artifactSaveInProgress;
+    private readonly ArtifactSave artifactSave = new();
+    private (long Generation, string Id)? activeArtifactSave;
+    private sealed record ArtifactSaveReceipt(string Id, string Status, string Name, string? Error);
+    private readonly List<ArtifactSaveReceipt> artifactSaveReceipts = [];
     private bool closingAfterDraft;
     private bool waitingForDraft;
 
@@ -296,6 +386,7 @@ internal sealed class MainForm : Form
         StartPosition = FormStartPosition.Manual;
         KeyPreview = true;
         BackColor = Color.FromArgb(247, 247, 247);
+        webViewDataDirectory = Program.WebViewProfile(stateDirectory);
         uiPreferencesPath = Path.Combine(stateDirectory, "ui-preferences.json");
         uiScale = UIScalePreferences.Load(uiPreferencesPath, ScaleSteps);
         Controls.Add(browser);
@@ -307,37 +398,15 @@ internal sealed class MainForm : Form
         recoveryPanel.Controls.Add(recoveryTitle, 0, 1);
         recoveryPanel.Controls.Add(recoveryDetail, 0, 2);
         recoveryPanel.Controls.Add(reconnect, 0, 3);
-        reconnect.Click += async (_, _) => await ReconnectBackend();
+        reconnect.Click += async (_, _) => await RecoverWorkbench();
         Controls.Add(recoveryPanel);
         Shown += async (_, _) =>
         {
             WatchBackend(backend);
             try
             {
-                var webViewData = Path.Combine(stateDirectory, "webview2");
-                Directory.CreateDirectory(webViewData);
-                var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: webViewData);
-                await browser.EnsureCoreWebView2Async(environment);
-                browser.CoreWebView2.Settings.IsZoomControlEnabled = false;
-                browser.ZoomFactor = uiScale;
-                await UpdateScaleBootstrapScript();
-                browser.CoreWebView2.WebMessageReceived += HandleWebMessage;
-                browser.CoreWebView2.NewWindowRequested += OpenReportWindow;
-                browser.CoreWebView2.NavigationStarting += (_, navigation) =>
-                {
-                    navigation.Cancel = !Uri.TryCreate(navigation.Uri, UriKind.Absolute, out var target) || backendUnavailable
-                        || !(IsSameOrigin(target) || target.AbsoluteUri == "about:blank");
-                    if (!navigation.Cancel)
-                    {
-                        reportWorkspaceReady = false;
-                        workspaceGeneration++;
-                        activeReportPrint?.Cancel();
-                        if (target?.AbsolutePath == "/login/index.html") CloseReportWindows();
-                    }
-                };
-                browser.CoreWebView2.NavigationCompleted += (_, _) => SyncScaleToPage();
-                webViewReady = true;
-                if (!backendUnavailable)
+                await InitializeWorkbench(browser);
+                if (webViewReady && !backendUnavailable)
                 {
                     var startupUrl = new UriBuilder(appOrigin) { Query = "app_startup=" + Guid.NewGuid().ToString("N") };
                     browser.CoreWebView2.Navigate(startupUrl.Uri.AbsoluteUri);
@@ -345,15 +414,108 @@ internal sealed class MainForm : Form
             }
             catch (Exception error)
             {
-                MessageBox.Show(
-                    $"WebView2 Runtime不可用，ResearchHelper无法显示界面。\n请安装Microsoft Edge WebView2 Runtime后重试。\n\n{error.Message}",
-                    "ResearchHelper",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error
-                );
+                if (!OwnsWorkbench(browser)) return;
+                MessageBox.Show(this, Program.WebViewStartupFailure(error), "ResearchHelper",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
                 Close();
             }
         };
+    }
+
+    private static WebView2 CreateWorkbenchView()
+        => new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.Transparent };
+
+    private bool OwnsWorkbench(WebView2 view)
+        => ReferenceEquals(view, browser) && !IsDisposed && !Disposing && !view.IsDisposed;
+
+    private async Task InitializeWorkbench(WebView2 view)
+    {
+        Directory.CreateDirectory(webViewDataDirectory);
+        var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: webViewDataDirectory);
+        if (!OwnsWorkbench(view)) return;
+        await view.EnsureCoreWebView2Async(environment);
+        if (!OwnsWorkbench(view)) return;
+        var core = view.CoreWebView2;
+        core.Settings.IsZoomControlEnabled = false;
+        view.ZoomFactor = uiScale;
+        await UpdateScaleBootstrapScript();
+        if (!OwnsWorkbench(view)) return;
+        core.WebMessageReceived += (sender, message) =>
+        {
+            if (OwnsWorkbench(view)) HandleWebMessage(sender, message);
+        };
+        core.NewWindowRequested += (sender, request) =>
+        {
+            if (OwnsWorkbench(view)) OpenReportWindow(sender, request);
+            else request.Handled = true;
+        };
+        core.NavigationStarting += (_, navigation) => StartWorkbenchNavigation(view, navigation);
+        core.NavigationCompleted += (_, navigation) => CompleteWorkbenchNavigation(view, navigation);
+        core.ProcessFailed += (_, failure) => HandleWorkbenchProcessFailure(view, failure.ProcessFailedKind);
+        webViewReady = true;
+    }
+
+    private bool IsWorkbenchPage(Uri target)
+        => IsSameOrigin(target) && target.AbsolutePath is "/" or "/login/index.html";
+
+    private void StartWorkbenchNavigation(WebView2 view, CoreWebView2NavigationStartingEventArgs navigation)
+    {
+        if (!OwnsWorkbench(view) || backendUnavailable
+            || !Uri.TryCreate(navigation.Uri, UriKind.Absolute, out var page)
+            || !(IsSameOrigin(page) || page.AbsoluteUri == "about:blank"))
+        {
+            navigation.Cancel = true;
+            return;
+        }
+        workbenchRecovery.Start(IsWorkbenchPage(page) ? navigation.NavigationId : null);
+        reportWorkspaceReady = false;
+        workspaceGeneration++;
+        artifactSaveReceipts.Clear();
+        activeReportPrint?.Cancel();
+        if (page.AbsolutePath == "/login/index.html") CloseReportWindows();
+    }
+
+    private void CompleteWorkbenchNavigation(WebView2 view, CoreWebView2NavigationCompletedEventArgs navigation)
+    {
+        if (!OwnsWorkbench(view) || backendUnavailable || !workbenchRecovery.Complete(navigation.NavigationId))
+            return;
+        if (!navigation.IsSuccess || navigation.HttpStatusCode != 0 && navigation.HttpStatusCode is not (>= 200 and < 300)
+            || view.Source is not Uri source || !IsWorkbenchPage(source))
+        {
+            WorkbenchInterrupted(WorkbenchFailure.Page);
+            return;
+        }
+        workbenchRecovery.PageReady();
+        recoveryPanel.Visible = false;
+        SyncScaleToPage();
+    }
+
+    private void HandleWorkbenchProcessFailure(WebView2 view, CoreWebView2ProcessFailedKind kind)
+    {
+        if (!OwnsWorkbench(view)) return;
+        if (kind is CoreWebView2ProcessFailedKind.BrowserProcessExited or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+            WorkbenchInterrupted(WorkbenchFailure.Browser);
+        else if (kind == CoreWebView2ProcessFailedKind.RenderProcessExited)
+            WorkbenchInterrupted(WorkbenchFailure.Page);
+    }
+
+    private void WorkbenchInterrupted(WorkbenchFailure failure)
+    {
+        workbenchRecovery.Fail(failure);
+        LeaveWorkspace();
+        if (!backendUnavailable)
+            ShowRecovery("工作台页面已中断", "重新打开页面可继续查看已保存的研究。");
+    }
+
+    private void ShowRecovery(string title, string detail, bool canRetry = true)
+    {
+        recoveryTitle.Text = title;
+        recoveryDetail.Text = detail;
+        reconnect.Text = backendUnavailable ? "重新连接" : "重新打开工作台";
+        reconnect.Enabled = canRetry;
+        recoveryPanel.BringToFront();
+        recoveryPanel.Visible = true;
+        if (canRetry) reconnect.Focus();
     }
 
     private void WatchBackend(BackendConnection observed)
@@ -377,43 +539,23 @@ internal sealed class MainForm : Form
         if (backendUnavailable || !ReferenceEquals(Backend, observed) || IsDisposed || Disposing) return;
         backendUnavailable = true;
         LeaveWorkspace();
-        recoveryTitle.Text = "本地研究服务已中断";
-        recoveryDetail.Text = "重新连接后可继续查看已保存的研究。";
-        reconnect.Enabled = false;
-        recoveryPanel.BringToFront();
-        recoveryPanel.Visible = true;
+        ShowRecovery("本地研究服务已中断", "重新连接后可继续查看已保存的研究。", canRetry: false);
         try
         {
-            if (webViewReady && browser.Source is Uri source && IsSameOrigin(source) && source.AbsolutePath == "/")
+            if (webViewReady && workbenchRecovery.Failure == WorkbenchFailure.None
+                && browser.Source is Uri source && IsSameOrigin(source) && source.AbsolutePath == "/")
                 await browser.CoreWebView2.ExecuteScriptAsync("window.ResearchHelperNative?.prepareServiceRecovery?.()")
                     .WaitAsync(TimeSpan.FromSeconds(1));
         }
         catch (Exception error) when (error is InvalidOperationException or TimeoutException or COMException) { }
-        if (IsDisposed || Disposing) return;
+        if (IsDisposed || Disposing || !backendUnavailable) return;
         reconnect.Enabled = true;
         reconnect.Focus();
     }
 
-    private async Task ReconnectBackend()
+    private async Task RestartBackend()
     {
-        if (!backendUnavailable || !reconnect.Enabled || IsDisposed || Disposing) return;
-        reconnect.Enabled = false;
-        recoveryTitle.Text = "正在连接本地研究服务";
-        recoveryDetail.Text = "";
-        BackendConnection replacement;
-        try
-        {
-            replacement = await startReplacement(appOrigin.Port);
-        }
-        catch (Exception error)
-        {
-            if (IsDisposed || Disposing) return;
-            recoveryTitle.Text = "暂时无法连接";
-            recoveryDetail.Text = error is Program.BackendStartupException ? error.Message : "请稍后重试。";
-            reconnect.Enabled = true;
-            reconnect.Focus();
-            return;
-        }
+        var replacement = await startReplacement(appOrigin.Port);
         if (IsDisposed || Disposing)
         {
             Program.StopBackend(replacement.Process);
@@ -424,8 +566,49 @@ internal sealed class MainForm : Form
         Program.StopBackend(previous.Process);
         backendUnavailable = false;
         WatchBackend(replacement);
-        recoveryPanel.Visible = false;
-        if (webViewReady) browser.CoreWebView2.Navigate(replacement.Address.AbsoluteUri);
+    }
+
+    private async Task ReplaceWorkbench()
+    {
+        var previous = browser;
+        browser = CreateWorkbenchView();
+        webViewReady = false;
+        uiScaleScriptId = null;
+        Controls.Remove(previous);
+        previous.Dispose();
+        Controls.Add(browser);
+        recoveryPanel.BringToFront();
+        workbenchRecovery.BrowserReplaced();
+        await InitializeWorkbench(browser);
+    }
+
+    private async Task RecoverWorkbench()
+    {
+        if (!recoveryPanel.Visible || !reconnect.Enabled || recovering || IsDisposed || Disposing) return;
+        recovering = true;
+        ShowRecovery(backendUnavailable ? "正在连接本地研究服务" : "正在打开工作台", "", canRetry: false);
+        try
+        {
+            if (backendUnavailable) await RestartBackend();
+            if (backendUnavailable || IsDisposed || Disposing) return;
+            if (!webViewReady || workbenchRecovery.Failure == WorkbenchFailure.Browser)
+                await ReplaceWorkbench();
+            if (!backendUnavailable && OwnsWorkbench(browser) && webViewReady
+                && workbenchRecovery.Failure != WorkbenchFailure.Browser)
+                browser.CoreWebView2.Navigate(Backend.Address.AbsoluteUri);
+        }
+        catch (Exception error)
+        {
+            if (IsDisposed || Disposing) return;
+            var detail = error is Program.BackendStartupException ? error.Message : "请稍后重试。";
+            if (!backendUnavailable)
+                workbenchRecovery.Fail(webViewReady ? WorkbenchFailure.Page : WorkbenchFailure.Browser);
+            ShowRecovery(backendUnavailable ? "暂时无法连接" : "暂时无法打开工作台", detail);
+        }
+        finally
+        {
+            recovering = false;
+        }
     }
 
     protected override void OnLoad(EventArgs eventArgs)
@@ -573,6 +756,7 @@ internal sealed class MainForm : Form
                 else if (requestedAction is "save" or "save_binary" or "save_original" or "save_backup")
                     SaveArtifact(root, binary: requestedAction != "save", original: requestedAction == "save_original",
                         backup: requestedAction == "save_backup");
+                else if (requestedAction == "artifact-save-status") QueryArtifactSave(root);
                 else if (requestedAction == "zoom" && root.TryGetProperty("scale", out var zoom)
                     && zoom.TryGetDouble(out var requestedZoom) && NormalizeScale(requestedZoom) is double acceptedZoom)
                     ApplyScale(acceptedZoom, persist: true, notifyPage: true);
@@ -607,6 +791,11 @@ internal sealed class MainForm : Form
     {
         base.OnFormClosing(eventArgs);
         if (eventArgs.Cancel) return;
+        if (eventArgs.CloseReason == CloseReason.UserClosing && artifactSave.DeferClose())
+        {
+            eventArgs.Cancel = true;
+            return;
+        }
         if (eventArgs.CloseReason == CloseReason.UserClosing && !closingAfterDraft && WorkspaceIsActive())
         {
             eventArgs.Cancel = true;
@@ -653,6 +842,7 @@ internal sealed class MainForm : Form
     {
         reportWorkspaceReady = false;
         workspaceGeneration++;
+        artifactSaveReceipts.Clear();
         CloseReportWindows();
     }
 
@@ -662,14 +852,23 @@ internal sealed class MainForm : Form
         foreach (var reportWindow in reportWindows.ToArray()) reportWindow.Close();
     }
 
+    private static string? ArtifactIdentifier(JsonElement message, string field)
+        => ArtifactSave.ReadString(message, field) is { Length: > 0 and <= 128 } value && !value.Any(char.IsControl)
+            ? value : null;
+
     private void SaveArtifact(JsonElement message, bool binary, bool original, bool backup)
     {
-        if (!WorkspaceIsActive() || ArtifactSave.ReadString(message, "operation_id") is not { Length: > 0 and <= 128 } operationId
-            || operationId.Any(char.IsControl)) return;
+        if (!WorkspaceIsActive() || ArtifactIdentifier(message, "operation_id") is not { } operationId) return;
         var generation = workspaceGeneration;
-        if (artifactSaveInProgress)
+        if (activeArtifactSave == (generation, operationId)) return;
+        if (artifactSaveReceipts.Find(item => item.Id == operationId) is { } previous)
         {
-            ReplyArtifactSave(generation, operationId, "rejected", "研究文件", "请先完成或取消当前保存窗口");
+            PublishArtifactSave(previous);
+            return;
+        }
+        if (activeArtifactSave is not null || waitingForDraft || closingAfterDraft)
+        {
+            ReplyArtifactSave(generation, operationId, "rejected", "研究文件", "请先完成当前文件操作");
             return;
         }
         if (ArtifactSave.ReadContent(message, binary, original, backup) is not { } file)
@@ -677,38 +876,41 @@ internal sealed class MainForm : Form
             ReplyArtifactSave(generation, operationId, "rejected", "研究文件", "文件内容或格式无效，请重新导出");
             return;
         }
-        artifactSaveInProgress = true;
+        activeArtifactSave = (generation, operationId);
         try
         {
             // A modal message loop must start after WebView2's callback returns.
-            BeginInvoke((Action)(() => SaveArtifactToFile(file, operationId, generation)));
+            BeginInvoke((Action)(() => _ = SaveArtifactToFile(file, operationId, generation)));
         }
         catch (InvalidOperationException)
         {
-            artifactSaveInProgress = false;
+            activeArtifactSave = null;
             ReplyArtifactSave(generation, operationId, "failed", file.Name, "无法打开保存窗口，请重新导出");
         }
     }
 
-    private void SaveArtifactToFile((string Name, byte[] Data) file, string operationId, long generation)
+    private async Task SaveArtifactToFile((string Name, byte[] Data) file, string operationId, long generation)
     {
         var status = "cancelled";
         var name = file.Name;
+        var closeAfterSave = false;
         string? error = null;
         try
         {
-            if (!OwnsArtifactSave(generation)) return;
-            var extension = Path.GetExtension(name);
-            using var dialog = new SaveFileDialog
+            if (OwnsArtifactSave(generation) && !waitingForDraft && !closingAfterDraft)
             {
-                FileName = name, Filter = "研究文件|*" + extension, DefaultExt = extension.TrimStart('.'),
-            };
-            if (dialog.ShowDialog(this) == DialogResult.OK)
-            {
-                if (!OwnsArtifactSave(generation)) return;
-                ArtifactSave.Write(dialog.FileName, file.Data);
-                name = Path.GetFileName(dialog.FileName);
-                status = "saved";
+                var extension = Path.GetExtension(name);
+                using var dialog = new SaveFileDialog
+                {
+                    FileName = name, Filter = "研究文件|*" + extension, DefaultExt = extension.TrimStart('.'),
+                };
+                if (dialog.ShowDialog(this) == DialogResult.OK && OwnsArtifactSave(generation) && !waitingForDraft && !closingAfterDraft)
+                {
+                    var destination = dialog.FileName;
+                    closeAfterSave = await artifactSave.WriteSelectedAsync(destination, file.Data);
+                    name = Path.GetFileName(destination);
+                    status = "saved";
+                }
             }
         }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException
@@ -719,18 +921,47 @@ internal sealed class MainForm : Form
         }
         finally
         {
-            artifactSaveInProgress = false;
+            if (activeArtifactSave == (generation, operationId)) activeArtifactSave = null;
         }
         ReplyArtifactSave(generation, operationId, status, name, error);
+        if (closeAfterSave && !IsDisposed && !Disposing) Close();
     }
 
     private bool OwnsArtifactSave(long generation) => generation == workspaceGeneration && WorkspaceIsActive();
 
     private void ReplyArtifactSave(long generation, string operationId, string status, string name, string? error)
     {
-        if (!OwnsArtifactSave(generation)) return;
-        var reply = JsonSerializer.Serialize(new { type = "researchhelper_artifact_saved", operation_id = operationId, status, name, error });
-        browser.CoreWebView2.PostWebMessageAsJson(reply);
+        if (generation != workspaceGeneration) return;
+        var receipt = new ArtifactSaveReceipt(operationId, status, name, error);
+        artifactSaveReceipts.Add(receipt);
+        if (artifactSaveReceipts.Count > 24) artifactSaveReceipts.RemoveAt(0);
+        if (WorkspaceIsActive()) PublishArtifactSave(receipt);
+    }
+
+    private void PublishArtifactSave(ArtifactSaveReceipt receipt)
+        => PostArtifactReply(new { type = "researchhelper_artifact_saved", operation_id = receipt.Id,
+            status = receipt.Status, name = receipt.Name, error = receipt.Error });
+
+    private void QueryArtifactSave(JsonElement message)
+    {
+        if (!WorkspaceIsActive() || ArtifactIdentifier(message, "operation_id") is not { } operationId
+            || ArtifactIdentifier(message, "query_id") is not { } queryId) return;
+        var receipt = artifactSaveReceipts.Find(item => item.Id == operationId);
+        var status = receipt?.Status ?? (activeArtifactSave == (workspaceGeneration, operationId) ? "pending" : "unknown");
+        PostArtifactReply(new { type = "researchhelper_artifact_receipt", operation_id = operationId, query_id = queryId,
+            status, name = receipt?.Name, error = receipt?.Error });
+    }
+
+    private void PostArtifactReply<T>(T message)
+    {
+        try
+        {
+            browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(message));
+        }
+        catch (Exception failure) when (failure is InvalidOperationException or COMException)
+        {
+            // The initiating WebView can close or recover. An owned page can query a retained receipt.
+        }
     }
 
     private const string CurrentReportPrintRequest = "window.ResearchHelperNative?.printRequest?.() ?? null";
@@ -759,7 +990,7 @@ internal sealed class MainForm : Form
         }
         """;
 
-    private bool WorkspaceIsActive() => webViewReady && !backendUnavailable && !IsDisposed && !Disposing
+    private bool WorkspaceIsActive() => webViewReady && !backendUnavailable && !recoveryPanel.Visible && !IsDisposed && !Disposing
         && browser.Source is Uri source && IsSameOrigin(source) && source.AbsolutePath == "/";
 
     private bool CanOpenReport() => reportWorkspaceReady && WorkspaceIsActive();
@@ -947,13 +1178,30 @@ internal sealed class MainForm : Form
         await uiScaleScriptLock.WaitAsync();
         try
         {
-            if (browser.CoreWebView2 is null) return;
-            if (!string.IsNullOrEmpty(uiScaleScriptId)) browser.CoreWebView2.RemoveScriptToExecuteOnDocumentCreated(uiScaleScriptId);
+            var view = browser;
+            if (view.CoreWebView2 is not { } core) return;
+            if (!string.IsNullOrEmpty(uiScaleScriptId)) core.RemoveScriptToExecuteOnDocumentCreated(uiScaleScriptId);
             var scale = JavascriptNumber(uiScale);
             var material = nativeBackdropEnabled ? "system" : "fallback";
-            uiScaleScriptId = await browser.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
-                $"(()=>{{if(window.top!==window||!['/','/login/index.html'].includes(location.pathname))return;window.webkit??={{}};window.webkit.messageHandlers??={{}};window.webkit.messageHandlers.researchhelper={{postMessage:value=>window.chrome.webview.postMessage({{...value,type:'researchhelper_action'}})}};const apply=()=>{{if(!document.documentElement)return;document.documentElement.dataset.nativeShell='windows';document.documentElement.dataset.nativeMaterial='{material}';document.documentElement.dataset.uiScale='{scale}';if(location.pathname==='/'&&new URL(location.href).searchParams.has('app_startup'))document.documentElement.classList.add('login-boot');}};if(document.documentElement)apply();else document.addEventListener('DOMContentLoaded',apply,{{once:true}});}})();"
+            var scriptId = await core.AddScriptToExecuteOnDocumentCreatedAsync(
+                $$"""
+                (()=>{
+                  if(window.top!==window||!['/','/login/index.html'].includes(location.pathname))return;
+                  window.webkit??={};window.webkit.messageHandlers??={};
+                  window.webkit.messageHandlers.researchhelper={postMessage:value=>window.chrome.webview.postMessage({...value,type:'researchhelper_action'})};
+                  window.ResearchHelperWindowsArtifactReceipt=location.pathname==='/';
+                  const apply=()=>{
+                    if(!document.documentElement)return;
+                    document.documentElement.dataset.nativeShell='windows';
+                    document.documentElement.dataset.nativeMaterial='{{material}}';
+                    document.documentElement.dataset.uiScale='{{scale}}';
+                    if(location.pathname==='/'&&new URL(location.href).searchParams.has('app_startup'))document.documentElement.classList.add('login-boot');
+                  };
+                  if(document.documentElement)apply();else document.addEventListener('DOMContentLoaded',apply,{once:true});
+                })();
+                """
             );
+            if (OwnsWorkbench(view)) uiScaleScriptId = scriptId;
         }
         finally
         {
@@ -1045,85 +1293,6 @@ internal sealed class MainForm : Form
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmExtendFrameIntoClientArea(IntPtr window, ref Margins margins);
-}
-
-internal static class ArtifactSave
-{
-    private const int MaximumBytes = 20_000_000;
-    private static readonly UTF8Encoding Utf8 = new(false, true);
-
-    internal static string? ReadString(JsonElement message, string key) =>
-        message.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-
-    internal static (string Name, byte[] Data)? ReadContent(JsonElement message, bool binary, bool original = false, bool backup = false)
-    {
-        var name = ReadString(message, "name");
-        var payload = ReadString(message, binary ? "base64" : "text");
-        if (string.IsNullOrEmpty(name) || name.Length > 255 || name.Any(char.IsControl)
-            || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name != Path.GetFileName(name)
-            || payload is null || (!original && payload.Length == 0)) return null;
-        var extension = Path.GetExtension(name).ToLowerInvariant();
-        try
-        {
-            if (Utf8.GetByteCount(name) > 255) return null;
-            if (!binary)
-            {
-                if (extension is not (".html" or ".json") || Utf8.GetByteCount(payload) > MaximumBytes) return null;
-                return (name, Utf8.GetBytes(payload));
-            }
-            if (backup)
-            {
-                const int packageLimit = 128 * 1024 * 1024;
-                if (extension != ".zip" || payload.Length > (packageLimit + 2) / 3 * 4) return null;
-                var package = Convert.FromBase64String(payload);
-                return package.Length <= packageLimit && package.AsSpan().StartsWith("PK\u0003\u0004"u8) ? (name, package) : null;
-            }
-            if (original)
-            {
-                const int originalLimit = 25 * 1024 * 1024;
-                if (extension is not (".pdf" or ".docx" or ".txt" or ".md" or ".html" or ".htm") || payload.Length > (originalLimit + 2) / 3 * 4)
-                    return null;
-                var originalBytes = Convert.FromBase64String(payload);
-                return originalBytes.Length <= originalLimit ? (name, originalBytes) : null;
-            }
-            if (extension is not (".pdf" or ".docx" or ".xlsx" or ".csv" or ".png") || payload.Length > 28_000_000) return null;
-            var data = Convert.FromBase64String(payload);
-            if (data.Length == 0 || data.Length > MaximumBytes) return null;
-            if (extension == ".pdf" && !data.AsSpan().StartsWith("%PDF-"u8)) return null;
-            if ((extension is ".docx" or ".xlsx") && !data.AsSpan().StartsWith("PK"u8)) return null;
-            if (extension == ".csv") Utf8.GetCharCount(data);
-            if (extension == ".png" && !data.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })) return null;
-            return (name, data);
-        }
-        catch (Exception error) when (error is FormatException or EncoderFallbackException or DecoderFallbackException)
-        {
-            return null;
-        }
-    }
-
-    internal static void Write(string destination, byte[] data)
-    {
-        var directory = Path.GetDirectoryName(destination) ?? throw new IOException("Missing destination directory");
-        var temporary = Path.Combine(directory, ".rh-save-" + Guid.NewGuid().ToString("N") + ".tmp");
-        var staged = false;
-        try
-        {
-            using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                staged = true;
-                file.Write(data);
-                file.Flush(flushToDisk: true);
-            }
-            if (!File.ReadAllBytes(temporary).AsSpan().SequenceEqual(data))
-                throw new IOException("Staged export failed verification");
-            File.Move(temporary, destination, overwrite: true);
-            staged = false;
-        }
-        finally
-        {
-            if (staged) File.Delete(temporary);
-        }
-    }
 }
 
 internal static class UIScalePreferences

@@ -1,14 +1,10 @@
 """Legacy/scenario methods must not crash original-source discovery."""
 import copy
-import json
-import tempfile
 import unittest
 
-from tests import ROOT
+from tests.legacy_replay_fixtures import etf_task
 from researchhelper.acquisition import _with_method_source_coverage, initial_acquisition_coverage
-from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import METHOD_REGISTRY
-from researchhelper.engine import ResearchAgent
 
 
 class MethodSourceOptionalContextTests(unittest.TestCase):
@@ -48,13 +44,16 @@ class MethodSourceOptionalContextTests(unittest.TestCase):
                          {'management_fee','custody_fee'})
         self.assertTrue(all(not item['numeric_values_approved'] for item in result['method_inputs']))
 
-    def test_closed_actual_failure_is_only_inspected_not_resumed_or_rewritten(self):
-        path=ROOT/'result/acceptance/autonomous-data-phase-qtb1jxmu/task.json'
-        original=path.read_bytes();task=json.loads(original)
-        self.assertEqual(task['status'],'失败')
-        result=initial_acquisition_coverage(task)
+    def test_inspecting_failed_acquisition_keeps_originals_pending_and_preserves_ledger(self):
+        task = etf_task()
+        task['status'] = '失败'
+        task['source_records'] = [row for row in task['source_records'] if row['operation'] == 'report_query']
+        before = copy.deepcopy(task)
+        result = initial_acquisition_coverage(task)
         self.assertFalse(result['ready'])
-        self.assertTrue(result['pending_original_question_ids'])
-        self.assertEqual(task['evidence'],[])
-        self.assertEqual(task['ledger']['used']['data_requests'],3)
-        self.assertEqual(path.read_bytes(),original)
+        self.assertEqual(result['pending_original_question_ids'], ['q1'])
+        self.assertEqual(result['available_original_ids'], [])
+        self.assertFalse(result['financial_approval'])
+        self.assertEqual(task['evidence'], [])
+        self.assertEqual(task['ledger']['used']['data_requests'], 3)
+        self.assertEqual(task, before)

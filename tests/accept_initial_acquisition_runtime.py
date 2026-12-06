@@ -12,7 +12,7 @@ from tests import accept_report_version_paper_runtime as previous
 MODULES = ['test_identity_period_navigation_guidance' if name == 'test_identity_period_current_guidance' else name
            for name in previous.MODULES] + ['test_initial_acquisition_navigation', 'test_acquisition_phase_contract',
                                            'test_observation_only_report']
-TEST_COUNT = previous.TEST_COUNT + 29
+TEST_COUNT = previous.TEST_COUNT + 37
 
 
 def case_shard_groups(groups, case_shard_modules):

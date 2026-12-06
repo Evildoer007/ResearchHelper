@@ -153,8 +153,12 @@ html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-sh
 html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-shell] .mode-switch button,
 html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-shell] .rail-new-task,
 html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-shell] .rail-account-trigger__copy strong,
-html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-shell] .task-menu__action {
+html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-shell] .task-menu__action:not(.task-menu__action--danger) {
   color: var(--color-ink) !important;
+}
+
+html[data-theme="dark"] .workspace-rail > .task-menu .task-menu__action--danger {
+  color: var(--red-deep) !important;
 }
 
 html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-shell] .mode-switch button[aria-pressed="true"] {
@@ -208,6 +212,14 @@ html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-sh
   background: transparent !important;
 }
 
+/* The compact Desk dock shares the dark workspace canvas. */
+@media (max-width: 700px) {
+  html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-shell][data-mode="desk"] .assistant-region {
+    background: transparent;
+    border-top-color: transparent;
+  }
+}
+
 html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-shell] .composer textarea::placeholder {
   color: var(--color-muted) !important;
 }
@@ -226,19 +238,6 @@ html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-sh
   color: var(--color-on-brand) !important;
 }
 
-html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-shell] .drawer-close {
-  border-color: var(--color-rule-strong);
-  background: var(--color-paper);
-  color: var(--color-muted);
-}
-
-html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-shell] .drawer-close:hover,
-html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-shell] .drawer-close:focus-visible {
-  border-color: var(--color-brand-red);
-  background: var(--color-brand-red-soft);
-  color: var(--color-brand-red);
-}
-
 html[data-native-shell="macos"] .workspace-shell.workspace-shell--desk[data-workspace-shell] :is(.report-drawer-toggle, [data-report-close]) {
   display: none !important;
 }
@@ -255,7 +254,6 @@ html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-sh
   .conversation-start__copy,
   .conversation-start__note,
   .assistant-panel__head span,
-  .assistant-panel__close,
   .rail-account-trigger,
   .task-item--empty
 ) {
@@ -304,11 +302,6 @@ html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-sh
   border: 0 !important;
   background: transparent !important;
   box-shadow: none !important;
-}
-
-html[data-theme="dark"] .workspace-shell.workspace-shell--desk[data-workspace-shell] .assistant-panel__close:hover {
-  background: var(--color-brand-red-soft) !important;
-  color: var(--color-brand-red) !important;
 }
 
 /* Use the shell's text colors on the account control and menu. */
@@ -862,7 +855,10 @@ html[data-native-shell="macos"] .rail-task-search { display: none; }
 .task-search-dialog::backdrop { background: rgb(0 0 0 / .28); backdrop-filter: blur(3px); }
 .task-search-dialog header { display: flex; gap: 12px; align-items: center; margin-bottom: 14px; }
 .task-search-dialog input { min-width: 0; flex: 1; border: 0; border-radius: 12px; padding: 12px; background: var(--glass-soft); color: inherit; font: inherit; }
-.task-search-dialog > div button { display: block; width: 100%; border: 0; background: transparent; color: inherit; font: inherit; cursor: default; border-radius: 10px; padding: 12px; text-align: start; overflow-wrap: anywhere; }
+.task-search-dialog > div button {
+  display: block; width: 100%; text-align: start; overflow-wrap: anywhere;
+  border: 0; background: transparent; color: inherit; font: inherit; cursor: default; border-radius: 10px; padding: 12px;
+}
 .task-search-dialog > div button:is(:hover, :focus-visible) { background: var(--glass-soft); }
 @media (prefers-reduced-motion: reduce) { .task-item .task-item__date { transition: none; } }
 
@@ -1036,6 +1032,43 @@ html[data-theme] .workspace-shell[data-workspace-shell] .composer .composer-atta
 }
 
 /* Settings uses the workspace top layer; its iframe does not replace the chat. */
+.report-library {
+  box-sizing: border-box;
+  width: min(720px, calc(100vw - 24px));
+  max-height: min(720px, calc(100dvh - 72px));
+  padding: clamp(14px, 3vw, 24px);
+  border: 1px solid var(--glass-edge);
+  border-radius: 18px;
+  background: var(--color-surface);
+  color: var(--color-ink);
+  box-shadow: 0 16px 48px rgb(0 0 0 / .17);
+  overflow: hidden;
+}
+.report-library[open] { display: flex; flex-direction: column; gap: 12px; }
+.report-library::backdrop { background: rgb(0 0 0 / .18); }
+.report-library__header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.report-library__header h2 { margin: 0; font-size: 20px; }
+.report-library__header h2:focus { outline: none; }
+.report-library__search {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--color-rule);
+  border-radius: 9px;
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font: inherit;
+}
+.report-library__results { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.report-library__task { display: block; margin-block: 3px 7px; font-size: 13px; color: var(--color-muted); overflow-wrap: anywhere; }
+.report-library__delivery {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.report-library__format { font-size: 13px; color: var(--color-ink-soft); overflow-wrap: anywhere; }
+
 .workspace-settings-dialog,
 .setup-page {
   --settings-close-inset: 16px;
@@ -1060,27 +1093,10 @@ html[data-theme] .workspace-shell[data-workspace-shell] .composer .composer-atta
   display: grid; height: 100%; place-content: center; justify-items: center; gap: 12px;
   color: var(--color-muted);
 }
+.workspace-settings-dialog__loading:focus { outline: none; }
 .workspace-settings-dialog__loading p { margin: 0; }
 .workspace-settings-dialog__close {
   position: absolute; top: var(--settings-close-inset); right: var(--settings-close-inset);
-  cursor: default;
-}
-
-:is(.workspace-settings-dialog__close, .settings-close, .workspace-modal-close) {
-  --action-focus-tint: color-mix(in srgb, var(--color-ink) 10%, transparent);
-  display: grid; box-sizing: border-box; width: 28px; height: 28px; place-items: center;
-  flex: 0 0 28px; padding: 0; border: 0; border-radius: 50%;
-  background: transparent; color: var(--color-ink);
-}
-:is(.workspace-settings-dialog__close, .settings-close, .workspace-modal-close):hover:not(:focus-visible) {
-  background: color-mix(in srgb, var(--color-ink) 7%, transparent);
-}
-:is(.workspace-settings-dialog__close, .settings-close, .workspace-modal-close) svg {
-  display: block; width: 16px; height: 16px;
-  fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round;
-}
-@media (max-width: 700px), (pointer: coarse) {
-  .workspace-modal-close { width: 44px; height: 44px; flex: none; }
 }
 @media (max-width: 700px) {
   .workspace-settings-dialog { width: calc(100vw - 20px); height: calc(100dvh - 24px); border-radius: 18px; }

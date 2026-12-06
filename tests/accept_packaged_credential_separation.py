@@ -120,8 +120,18 @@ def run():
         status, bootstrap = admin("api/bootstrap")
         check("restart with missing record keeps settings available", status == 200)
         check("missing credential reported without claiming ready", bootstrap["research_readiness"]["data_credentials_available"] is False)
+        check("only the affected credential requires repair", bootstrap["source_settings"]["tinyshare"]["unreadable_fields"] == ["token"]
+              and "unreadable_fields" not in bootstrap["source_settings"]["ifind"])
         check("missing credential never silently blanks saved refs", (store / "source-settings.json").read_bytes() == retained_config)
         check("model ref and key survive restart", (store / "model-settings.json").read_bytes() == original and secret(saved["secret_ref"]) == MODEL_SECRET)
+        replacement_access = 'RH_ACCEPTANCE_REPLACED_ACCESS_FAKE'
+        status, saved_flags = admin('api/settings/data', {'ifind': {'access_token': replacement_access}})
+        updated_sources = json.loads((store / 'source-settings.json').read_bytes())
+        check('iFinD replacement succeeds while the other provider remains unreadable', status == 200
+              and saved_flags['tinyshare']['unreadable_fields'] == ['token']
+              and updated_sources['tinyshare']['token'] == reference
+              and updated_sources['ifind']['refresh_token'] == source_saved['ifind']['refresh_token']
+              and secret(updated_sources['ifind']['access_token']) == replacement_access)
         status, _ = admin("api/settings/data", {"tinyshare": {"token": "REPAIRED_FAKE"}})
         check("explicit replacement repairs missing record", status == 200)
         status, bootstrap = admin("api/bootstrap")

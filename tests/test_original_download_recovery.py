@@ -101,6 +101,26 @@ class OriginalDownloadRecoveryTests(unittest.TestCase):
         _, original_id = self.failed_ifind(parse_check=inspect_checkpoint)
         self.assertEqual(seen, [original_id])
 
+    def test_resumed_ifind_request_reads_the_pdf_with_external_requests_disabled(self):
+        task, _ = self.failed_ifind()
+        receipt = task['ledger']['dispatches'][-1]['download_receipt']
+        need = dict(source='ifind', operation='filing_original', parameters=receipt['parameters'],
+                    id='quarterly_report', question_ids=['q1'], selection_reason='核对季度原件和期末日期')
+        task['source_attempts'] = {receipt['request_hash']: dict(batch=receipt['batch'], status='待响应')}
+        task.update(status='运行中', batch=receipt['batch'] + 1)
+        self.agent.archive.save(task)
+        self.agent._begin_run_control(task['id'], task['version'], task['batch'])
+        ledger = copy.deepcopy(task['ledger'])
+        with patch.object(self.agent.collector, 'external', side_effect=AssertionError('No remote requests')):
+            self.agent._acquire_sources(task, [need], retained_responses_only=True)
+        restored = self.agent.archive.get(task['id'])
+        record = restored['source_records'][-1]
+        self.assertEqual(record['operation'], 'filing_original')
+        self.assertEqual(record['request_hash'], receipt['request_hash'])
+        self.assertEqual(current_original_reference(restored, record)['original_hash'], receipt['original_hash'])
+        self.assertEqual(record['data_need_ids'], [need['id']])
+        self.assertEqual(restored['ledger'], ledger)
+
     def test_normal_parse_keeps_both_download_and_current_availability(self):
         task, _ = self.failed_ifind(success=True)
         record = task['source_records'][-1]

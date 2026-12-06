@@ -17,39 +17,43 @@ ROOT = Path(__file__).resolve().parents[1]
 NODE = Path('/Users/haoranxu/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node')
 
 EXTRA_CHECKS = r'''
-  await mode('desk');await page.locator('#view-4').click();
-  check('empty tracking is one actionable state',await page.locator('.tracking-empty h2').innerText()==='暂无跟踪条件');
-  check('tracking history is collapsed initially',await page.locator('.tracking-history').getAttribute('open')===null);
+  await mode('desk');await page.locator('#view-2').click();
+  check('Desk has four views',await page.locator('.desk-module-tabs [role=tab]').count()===4);
   check('redundant gap navigation buttons removed',await page.locator('[data-gap-process],[data-gap-calls],[data-gap-material]').count()===0);
   const avatar=page.locator('.assistant-toggle svg[data-bloub]');await avatar.waitFor();
   check('OH Bloub replaces floating brand mark',await page.locator('.assistant-toggle img').count()===0&&await avatar.locator('[data-bloub-body]').getAttribute('d').then(Boolean));
   const frozenTask=JSON.stringify(await page.evaluate(()=>selected));
-  await page.locator('.tracking-empty [data-action=tracking-input]').click();
-  check('tracking action opens same conversation',await page.locator('#assistant-panel').getAttribute('aria-hidden')==='false'&&await page.locator('#chat-input').evaluate(el=>el===document.activeElement));
+  await page.locator('.assistant-toggle').click();
+  check('the workpaper opens the same task conversation',await page.locator('#assistant-panel').getAttribute('aria-hidden')==='false'&&await page.locator('#chat-input').evaluate(el=>el===document.activeElement));
   await page.locator('[data-action=assistant-close]').click();
   check('assistant closes back to its own focus target',await page.locator('.assistant-toggle').evaluate(el=>el===document.activeElement));
-  check('opening tracking never mutates research',JSON.stringify(await page.evaluate(()=>selected))===frozenTask);
-  await page.locator('.tracking-history summary').click();
-  check('version history still opens',await page.locator('.tracking-history').getAttribute('open')!==null);
-  await page.screenshot({path:path.join(output,'tracking-1440.png')});record.screens.push('tracking-1440.png');
+  check('opening the workpaper never mutates research',JSON.stringify(await page.evaluate(()=>selected))===frozenTask);
+  await page.screenshot({path:path.join(output,'workpaper-1440.png')});record.screens.push('workpaper-1440.png');
   await page.locator('#view-3').click();
-  check('secondary report actions hidden until requested',await page.locator('[data-action=print]').isHidden()&&await page.locator('[data-action=visual-library]').isHidden()&&await page.locator('#content [data-action=versions]').isHidden());
-  check('export format does not span the workspace',await page.locator('.report-export-actions .choice-trigger').evaluate(el=>{const box=el.getBoundingClientRect();return box.width>=80&&box.width<=108&&box.height>=44}));
-  const formatChoice=page.locator('.report-export-actions .choice-trigger');
-  await formatChoice.click();await page.keyboard.press('End');await page.keyboard.press('Enter');
-  check('report format keyboard reaches CSV',await page.locator('#report-format').inputValue()==='csv');
-  await formatChoice.click();await page.keyboard.press('Home');await page.keyboard.press('Enter');
-  check('report format keyboard restores HTML',await page.locator('#report-format').inputValue()==='html');
+  check('secondary report actions hidden until requested',await page.locator('[data-action=print]').isHidden()&&await page.locator('[data-action=visual-library]').isHidden()&&await page.locator('.report-version-trigger').isVisible());
+  check('one compact export button opens the report menu',await page.locator('.report-export-actions button:visible').count()===1&&await page.locator('.report-export-toggle').evaluate(el=>{const box=el.getBoundingClientRect();return box.width<=108&&box.height>=36}));
   const menu=page.locator('[data-work-menu-toggle]');await menu.focus();await page.keyboard.press('ArrowDown');
-  check('report menu arrow key reaches first item',await page.locator('#report-more-menu [data-action=print]').evaluate(el=>el===document.activeElement));
+  const focusedFormat=format=>page.locator('#report-export-menu [data-export-format="'+format+'"]').evaluate(el=>el===document.activeElement);
+  check('report menu arrow key reaches HTML',await focusedFormat('html'));
+  await page.keyboard.press('ArrowDown');
+  check('report menu can focus PDF',await focusedFormat('pdf'));
+  await page.keyboard.press('Home');
+  check('report menu Home returns to HTML',await focusedFormat('html'));
   await page.keyboard.press('End');
-  check('report menu End reaches version action',await page.locator('#report-more-menu [data-action=versions]').evaluate(el=>el===document.activeElement));
+  const reportMenuItems=page.locator('#report-export-menu [role=menuitem]:not(:disabled)');
+  check('export menu End reaches CSV',await focusedFormat('csv'));
+  check('export menu contains only formats',(await reportMenuItems.allTextContents()).join(',')==='HTML,PDF,Word,Excel,CSV');
   await page.keyboard.press('Escape');
-  check('report menu Escape closes and restores focus',await page.locator('#report-more-menu').isHidden()&&await menu.evaluate(el=>el===document.activeElement));
-  await menu.click();await page.locator('#report-more-menu [data-action=visual-library]').click();
-  check('chart schemes remain reachable in overflow menu',await page.locator('#dialog[open]').isVisible());
+  check('report menu Escape closes and restores focus',await page.locator('#report-export-menu').isHidden()&&await menu.evaluate(el=>el===document.activeElement));
+  await page.locator('.report-version-trigger').click();
+  await page.locator('#dialog .report-version-option').first().waitFor();
+  check('version history opens from the report',await page.locator('#dialog .report-version-option').first().isVisible());
+  await page.locator('.report-version-tools > summary').click();
+  check('report correction is available for the current version',await page.locator('.report-version-tools [data-action=report-corrections]').isVisible());
+  await page.locator('.report-version-tools [data-action=visual-library]').click();
+  check('chart schemes open from the report version',await page.locator('#visual-library-frame').isVisible());
   await page.keyboard.press('Escape');
-  check('report menu closes after action',await page.locator('#report-more-menu').isHidden());
+  check('report menu stays closed after using version tools',await page.locator('#report-export-menu').isHidden());
   await page.screenshot({path:path.join(output,'report-1440.png')});record.screens.push('report-1440.png');
   await mode('chat');
 '''
@@ -72,12 +76,6 @@ def run():
         anchor = "  await page.locator('#chat-input').fill('刷新后保留的未发送研究问题');"
         assert text.count(anchor) == 1
         text = text.replace(anchor, EXTRA_CHECKS + anchor)
-        # The current data-rich chart has numeric bars plus a scatter marker layer.
-        # Keep the old test intact and validate both layers in this new suite.
-        old_chart = "const chart=echarts.getInstanceByDom(el),values=chart.getOption().series.flatMap(series=>series.data.map(point=>point.value));\n        return values.length===2&&values[0]===.2&&values[1]===.6&&el.getBoundingClientRect().width>0;"
-        new_chart = "const chart=echarts.getInstanceByDom(el),series=chart.getOption().series,bars=series.find(s=>s.type==='bar'),markers=series.find(s=>s.type==='scatter');\n        return JSON.stringify(bars?.data)===JSON.stringify([.2,.6])&&JSON.stringify(markers?.data)===JSON.stringify([[.2,0],[.6,1]])&&el.getBoundingClientRect().width>0;"
-        assert text.count(old_chart) == 1
-        text = text.replace(old_chart, new_chart)
         fixture.write_text(text)
         record['original_browser_suite_sha256'] = source_hash
         base = runtime.start()

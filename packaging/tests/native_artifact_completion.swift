@@ -125,6 +125,48 @@ struct NativeArtifactCompletion {
             response: .OK, data: verifiedOriginal!.1, destination: largePath)
         try check("25MiB original has exact native disk readback",
             largeSave["status"] as? String == "saved" && (try Data(contentsOf: largePath)) == largeOriginal)
+        let panel = owner.makeArtifactSavePanel(name: "研究报告.html")
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        try check("file chooser starts in the local Downloads folder",
+            panel.directoryURL?.standardizedFileURL.path == downloads?.standardizedFileURL.path)
+        let queuedPath = output.appendingPathComponent("写入并核对.html")
+        owner.writeSelectedArtifact(operationID: "qa-async", name: "研究报告.html",
+            data: data, destination: queuedPath, generation: 0)
+        try wait { (try? script("saveResults.length", in: owner.webView)) as? Int == 6 }
+        let completed = try script("saveResults[5]", in: owner.webView) as! [String: Any]
+        try check("queued export signals success only after reading back the selected file",
+            completed["operation_id"] as? String == "qa-async" && completed["status"] as? String == "saved"
+                && completed["name"] as? String == queuedPath.lastPathComponent
+                && (try Data(contentsOf: queuedPath)) == data)
+        owner.writeSelectedArtifact(operationID: "qa-failed-quit", name: "研究报告.html",
+            data: data, destination: output.appendingPathComponent("missing/退出前保存.html"), generation: 0)
+        try check("quit defers until a confirmed write reports its result",
+            owner.applicationShouldTerminate(NSApp) == .terminateCancel)
+        try wait { (try? script("saveResults.length", in: owner.webView)) as? Int == 7 }
+        let failedOnQuit = try script("saveResults[6]", in: owner.webView) as! [String: Any]
+        try check("a failed queued save reports through WebKit and leaves the App open",
+            failedOnQuit["operation_id"] as? String == "qa-failed-quit"
+                && failedOnQuit["status"] as? String == "failed" && !owner.quitting)
+        _ = try script("""
+            window.addEventListener('researchhelper:artifact-saved',event=>event.stopImmediatePropagation(),{once:true,capture:true});
+            window.recoveredSave=null;
+            const exports=RHArtifactExport.create({notify:()=>{}});
+            exports.run((_,handOff)=>{handOff();return exports.saveText('未显示的面板.html','<p>留存正文</p>')})
+                .then(result=>{window.recoveredSave=result});
+            true
+            """, in: owner.webView)
+        try wait { (try? script("window.recoveredSave?.status", in: owner.webView)) as? String == "rejected" }
+        try check("actual WebKit receipt query recovers a dropped completion event",
+            (try script("saveResults.length", in: owner.webView)) as? Int == 7 && owner.activeSavePanel == nil)
+        _ = try script("""
+            window.webkit.messageHandlers.researchhelperArtifactReceipt.postMessage('qa-async')
+                .then(result=>{window.readbackReceipt=result});true
+            """, in: owner.webView)
+        try wait { (try? script("window.readbackReceipt?.status", in: owner.webView)) as? String == "saved" }
+        try check("a recovered saved receipt preserves the exact operation and chosen filename",
+            (try script("window.readbackReceipt.operation_id", in: owner.webView)) as? String == "qa-async"
+                && (try script("window.readbackReceipt.name", in: owner.webView)) as? String == queuedPath.lastPathComponent
+                && (try Data(contentsOf: queuedPath)) == data)
         try check("test never presents a native window", !owner.window.isVisible && NSApp.activationPolicy() == .prohibited)
         let receipt: [String: Any] = ["status": "passed", "checks": checks, "production_store_touched": false, "native_window_presented": false, "model_calls": 0, "data_requests": 0]
         let encoded = try JSONSerialization.data(withJSONObject: receipt, options: [.prettyPrinted, .sortedKeys])

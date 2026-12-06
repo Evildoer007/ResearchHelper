@@ -70,13 +70,20 @@ def exercise_backup(base):
     original = b"Source text for the offline backup check.\n"
     client.call(route + "/material", {"name": "source.txt", "base64": base64.b64encode(original).decode()})
     client.call(route + "/start", {"expected_execution": client.execution})
-    client.saved(route, 1)
+    first = client.saved(route, 1)
+    reason = '第1版比较期间应为上半年。<期次>'
+    response = client.call(route + '/report-correction', {
+        'version': 1, 'expected_digest': first['delivery']['digest'], 'reason': reason,
+    })
+    note, = response['corrections']
     client.call(route + "/update", {"cutoff": "2026-07-22T18:00:00+08:00", "expected_execution": client.execution})
     current = client.saved(route, 2)
     backup = client.call(route + "/backup", raw=True)
     decoded = json.loads(backup)
     assert decoded["tasks"] == [current]
     assert [item["version"] for item in decoded["reports"]] == [1, 2]
+    assert decoded['reports'][0]['corrections'] == [[reason, note['created_at']]]
+    assert not decoded['reports'][1]['corrections']
     for edition in decoded["reports"]:
         assert edition["html"].encode() == client.call(route + "/report/" + str(edition["version"]), raw=True)
         if "html_sha256" in edition:  # Also replay the prior candidate's backup.
@@ -102,7 +109,8 @@ def exercise_backup(base):
     assert_http_status(403, sales.call, archive_route + "/backup")
     assert_http_status(403, sales.call, route + "/backup")
     assert client.call(route) == current
-    return {"report_versions": [1, 2], "backup_bytes": len(backup), "backup_sha256": hashlib.sha256(backup).hexdigest(),
+    return {"report_versions": [1, 2], "archive_id": archive['id'], "report_correction": reason,
+            "backup_bytes": len(backup), "backup_sha256": hashlib.sha256(backup).hexdigest(),
             "original_sha256": retained["sha256"], "import_replays_identical_bytes": True, "owner_isolated": True}
 
 
@@ -126,6 +134,9 @@ def exercise_legacy_package_index(base, archive):
     client = BackupClient(base)
     backup, registered = fixture()
     task = backup["tasks"][0]
+    note = dict(reason='本版图例采用复权口径。', created_at='2026-11-21T10:00:00+08:00')
+    report = backup['reports'][0]
+    report['corrections'] = [[note['reason'], note['created_at']], ['无时间记录']]
     raw = b"\xef\xbb\xbfembedded archived file\r\n"
     task["materials"].append(dict(task_id=task["id"], research_version=2, kind="material", snapshot=dict(
         name="留存的旧公告.txt", hash=sha256(raw), original_base64=base64.b64encode(raw).decode("ascii"))))
@@ -133,11 +144,21 @@ def exercise_legacy_package_index(base, archive):
     imported = client.call("/api/import?file=zip", wire)
     saved = archive.get(imported["id"])
     index = saved["backup_package"]
+    assert index['files'][0]['corrections'] == [note]
     assert index["files"][-1]["filename"] == "留存的旧公告.txt"
-    # Simulate an archive imported before embedded files had an index.
-    older = dict(index, files=index["files"][:-1])
-    older.pop("file_index_version")
-    saved = archive.save(dict(saved, backup_package=older))
+    # Replay a v2 file index without correction notes, plus an older index
+    # that did not include originals stored inside the task checkpoint.
+    old_report = {key: value for key, value in index['files'][0].items() if key != 'corrections'}
+    v2_index = dict(index, files=[old_report, *index['files'][1:]], file_index_version=2)
+    saved_v2 = archive.save(dict(saved, backup_package=v2_index))
+    route = '/api/tasks/' + saved_v2['id']
+    assert client.call(route, view=True)['backup_package'] == v2_index
+    assert client.call(route + '/backup-files')['files'] == index['files']
+    assert client.call(route + '/backup-file/0', raw=True) == report['html'].encode()
+    assert archive.get(saved_v2['id']) == saved_v2
+    older = dict(v2_index, files=v2_index['files'][:-1])
+    older.pop('file_index_version')
+    saved = archive.save(dict(saved_v2, backup_package=older))
     route = "/api/tasks/" + saved["id"]
     assert client.call(route, view=True)["backup_package"] == older
     files = client.call(route + "/backup-files")["files"]
@@ -151,6 +172,7 @@ def exercise_legacy_package_index(base, archive):
     assert_http_status(403, other.call, route + "/backup-file/2")
     assert archive.get(saved["id"]) == saved
     return dict(archive_id=saved["id"], filename="留存的旧公告.txt", version=2, sha256=sha256(raw),
+                report_correction=note['reason'],
                 bytes=len(raw), source_backup_sha256=sha256(wire), read_only=True, account_isolated=True)
 
 

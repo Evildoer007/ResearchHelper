@@ -26,7 +26,7 @@ _ARABIC_MAGNITUDE = r"(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?"
 _CHINESE_MAGNITUDE = r"[零〇一二两三四五六七八九十百千万亿]+(?:点[零〇一二两三四五六七八九]+)?"
 _NUMBER = _SIGN + '(?:' + _ARABIC_MAGNITUDE + '|' + _CHINESE_MAGNITUDE + ')'
 _UNITS = {
-    '个百分点/年', '个百分点', '百分点/年', '基点/年', '%/年', '％/年', '元/股', '美元/吨', '元/吨',
+    '个百分点/年', '个百分点', '百分点/年', '个基点/年', '基点/年', '个基点', '%/年', '％/年', '元/股', '美元/吨', '元/吨',
     *FINANCIAL_AMOUNT_UNITS, '万亿元', '千亿元', '百亿元', '十亿元',
     '亿美元', '万美元', '美元', '港元', '欧元', '人民币元',
     '百万股', '万股', '亿股', '股', '万吨', '亿吨', '吨', '百分点', '基点',
@@ -49,6 +49,10 @@ _DRAFT_QUANTITY = _quantity_expression(_DRAFT_UNITS)
 _PERCENT_WORDS = re.compile(r'百分之(?P<number>' + _NUMBER + r')')
 _DRAFT_DENOMINATOR = re.compile(r'[/／]\s*(?:交易日|工作日|季度|[年月周日天股份手户人吨台件米]|[A-Za-z]+)')
 DRAFT_CLAUSE_BOUNDARY = re.compile(r'([，；。！？;!?\n]+|(?<!\d),|,(?!\d))')
+CALCULATION_RESULT_UNIT_POLICY = 'calculation_result_unit_binding_version'
+_CALCULATION_RESULT_LABELS = ('计算结果', '复算结果', '测算结果', '计算值')
+_CALCULATION_RESULT_QUOTES = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"')
+_CALCULATION_RESULT_CONDITION = re.compile(r'若|如果|假(?:设|定|如)|预计|预期|预测|目标|阈值|上限|下限|条件为')
 ORIGINAL_QUANTITY_QUALIFIER_POLICY = 'original_quantity_qualifier_version'
 ORIGINAL_QUANTITY_QUALIFIER_VERSION = 2
 _RANGE_NUMBER = _SIGN + _ARABIC_MAGNITUDE
@@ -334,7 +338,7 @@ class QuantityRange(NamedTuple):
 
 
 def _quantity_unit(unit):
-    return unit.replace('％', '%').replace('个百分点', '百分点')
+    return unit.replace('％', '%').replace('个百分点', '百分点').replace('个基点', '基点')
 
 
 def literal_quantity_ranges(text):
@@ -436,6 +440,32 @@ def _quantities(text, *, document_count_grammar=0, strict_units=True, scaled_cou
 def draft_quantities(text, *, scaled_counts=False):
     """Find recognizable draft quantities without turning syntax into a delivery gate."""
     return _quantities(text, document_count_grammar=2, strict_units=False, scaled_counts=scaled_counts)
+
+
+def calculation_result_labels(calculation):
+    registered = METHOD_REGISTRY.get(calculation.get('method'), {}).get('title')
+    return {label for label in (registered, calculation.get('method_title'), calculation.get('label'))
+            if isinstance(label, str) and label not in _CALCULATION_RESULT_LABELS and label.strip() == label and label}
+
+
+def unitless_calculation_results(text, labels=()):
+    """Only scalar calculation claims. Keep quotes, thresholds and dates literal."""
+    names = _unit_alternatives(set(labels).union(_CALCULATION_RESULT_LABELS))
+    pattern = re.compile(r'(?P<label>' + names + r')\s*(?:为|是|等于|[=＝])\s*'
+                         r'(?P<number>' + _SIGN + _ARABIC_MAGNITUDE + r')'
+                         r'(?![.,]\d)(?=\s*(?:$|[，,。；;！？!?\n]))')
+    quotation_spans = [match.span() for match in _CALCULATION_RESULT_QUOTES.finditer(text)]
+    for match in pattern.finditer(text):
+        if any(first <= match.start() < last for first, last in quotation_spans):
+            continue
+        boundary = max(text.rfind(mark, 0, match.start()) for mark in '。；;！？!?\n') + 1
+        if _CALCULATION_RESULT_CONDITION.search(text[boundary:match.start()]):
+            continue
+        start, end = match.span('number')
+        token = match['number']
+        yield dict(start=start, end=end, text=token, value=_number(token),
+                   digits=len(token.partition('.')[2]) if '.' in token and 'e' not in token.lower() else None,
+                   measure=None if match['label'] in _CALCULATION_RESULT_LABELS else match['label'])
 
 
 class DraftPeriod(NamedTuple):
@@ -692,9 +722,7 @@ def _statement_quantities(text, task):
 
 
 def _same_unit(source, display):
-    # The text scanner already canonicalizes 个百分点 to 百分点. Apply the
-    # identical spelling rule to sources; never convert %/bp/index points.
-    source = str(source).replace('％', '%').replace('个百分点', '百分点')
+    source = _quantity_unit(str(source))
     return display == source or source.endswith('/年') and display == source[:-2]
 
 
@@ -711,6 +739,17 @@ def _matches(source, quantity):
         return source.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP) == quantity['value']
     except InvalidOperation:
         return False
+
+
+def calculation_result_matches(source, quantity):
+    if not source.is_finite() or not quantity['value'].is_finite():
+        return False
+    if _matches(source, quantity):
+        return True
+    # Some registered methods use floating-point arithmetic. Permit roundoff
+    # at the scale of that arithmetic without rounding a different result.
+    tolerance = min(abs(source) * Decimal('1e-14'), Decimal('1e-10'))
+    return abs(source - quantity['value']) <= tolerance
 
 
 def _sources(task, proposal, refs, calculation_refs):
@@ -951,7 +990,24 @@ def _legacy_bindings(text, sources, task=None, *, reference_bindings=()):
         if found is None:
             _fail('正文数量没有同单位、同数值的引用依据：' + quantity['text'])
         bindings.append(found)
-    return bindings
+    if task and task.get(CALCULATION_RESULT_UNIT_POLICY) == 1:
+        calculations = [(ref, item, calculation_result_labels(item))
+                        for (kind, ref), item in sources.items() if kind == 'calculation']
+        labels = set().union(*(names for _, _, names in calculations))
+        for quantity in unitless_calculation_results(text, labels):
+            chosen = [(ref, item) for ref, item, names in calculations
+                      if quantity['measure'] is None or quantity['measure'] in names]
+            if len(chosen) != 1:
+                _fail('未带单位的计算结果须对应唯一同版计算')
+            ref, item = chosen[0]
+            value, unit, projection = _project('calculation', item, 'value')
+            if not calculation_result_matches(value, quantity) or not _price_quantity_scope(
+                    text, quantity['start'], quantity['end'], 'calculation', item):
+                _fail('正文计算结果与同版核算值或口径不一致')
+            binding = _binding('calculation', ref, item, 'value', value, unit, projection,
+                               quantity['text'], quantity['start'], quantity['end'])
+            bindings.append(dict(binding, supplied_without_unit=True))
+    return sorted(bindings, key=lambda item: item['span'][0])
 
 
 def numeric_segment_shape_errors(segments, fields, *, allow_quotes=False):
@@ -1087,7 +1143,9 @@ def _segments(parts, sources, task, *, deduplicate_units=True):
                    for binding in bindings):
             _fail('拼接后的金融数量缺少显式数字片段绑定')
     # Check surrounding prose cannot reverse a signed or comparison fragment.
-    _legacy_bindings(numeric_text, sources, task, reference_bindings=bindings)
+    checked = _legacy_bindings(numeric_text, sources, task, reference_bindings=bindings)
+    if any(item.get('supplied_without_unit') for item in checked):
+        _fail('在结构化正文中，计算结果须使用显式数字片段')
     # The explicitly selected segment source must support its own label. A
     # different cited source with an equal number cannot license this segment.
     for binding in bindings:

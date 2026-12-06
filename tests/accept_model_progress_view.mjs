@@ -33,7 +33,8 @@ try{
     document.querySelector('#chat-surface').classList.remove('chat-surface--empty');
     window.progressFixture={controller:RHResearchProcess.create(),root};
     window.showProgressFixture=(phase,stage='读取响应',extra={})=>{
-      const task={id:'synthetic-progress-component',synthetic:true,status:'运行中',batch:2,nodes:[],
+      const task={id:'synthetic-progress-component',synthetic:true,status:'运行中',batch:2,
+        nodes:[{id:'research',title:'查询与分析',status:'待执行'}],
         ledger:{dispatches:[{kind:'model_calls',research_phase:phase,stage,status:'已派发',batch:2}]},...extra};
       const template=document.createElement('template');template.innerHTML=progressFixture.controller.html(task);
       const incoming=template.content.firstElementChild,previous=progressFixture.root.firstElementChild;
@@ -57,18 +58,15 @@ try{
           result.regions===1&&result.live==='polite'&&result.atomic==='true');
       }
       await page.evaluate(()=>showProgressFixture('plan','连接服务'));
-      const summary=page.locator('.chat-progress>summary');await summary.focus();
-      const opened=await page.locator('.chat-progress').evaluate(element=>element.open);
-      await page.keyboard.press('Space');
-      check(width+' '+theme+' disclosure remains keyboard operable',
-        await page.locator('.chat-progress').evaluate(element=>element.open)!==opened);
+      const process=page.locator('.rh-process');
+      check(width+' '+theme+' running phase has no duplicated process control',
+        await process.getByRole('status').isVisible()&&await process.locator('details,summary,button,a[href]').count()===0);
       const retained=await page.evaluate(()=>{
-        const details=document.querySelector('.chat-progress'),summary=details.querySelector('summary'),open=details.open;
+        const status=document.querySelector('.rh-process [role="status"]');
         const next=showProgressFixture('plan','读取响应');
-        return {same:details===document.querySelector('.chat-progress')&&summary===document.activeElement,
-          open:details.open===open,title:next.title,label:next.label};
+        return {same:status===document.querySelector('.rh-process [role="status"]'),title:next.title,label:next.label};
       });
-      check(width+' '+theme+' live updates preserve focus and user disclosure',retained.same&&retained.open);
+      check(width+' '+theme+' live updates keep the same status region',retained.same);
       check(width+' '+theme+' transport title updates without more text',
         retained.title==='正在等待模型响应'&&retained.label==='正在规划研究');
       check(width+' '+theme+' no horizontal overflow',await page.evaluate(()=>
@@ -91,7 +89,7 @@ try{
       completed:showProgressFixture('plan','读取响应',{ledger:{dispatches:[done]},nodes:[node]}),
       laterSource:showProgressFixture('plan','读取响应',{ledger:{dispatches:[{...done,status:'已派发'},data]},nodes:[node]}),
       otherBatch:showProgressFixture('plan','读取响应',{batch:3,nodes:[node]}),
-      unknownPhase:showProgressFixture('__proto__','PRIVATE_STAGE_TEXT'),
+      unknownPhase:showProgressFixture('__proto__','PRIVATE_STAGE_TEXT',{nodes:[]}),
       unknownStage:showProgressFixture('plan','PRIVATE_STAGE_TEXT'),
       cancelled:showProgressFixture('plan','读取响应',{status:'已取消'}),
       terminal:showProgressFixture('plan','读取响应',{status:'已完成'})
@@ -102,6 +100,7 @@ try{
   check('unknown phase and stage never become UI text',fallback.unknownPhase.label==='研究正在运行'&&
     fallback.unknownPhase.title===''&&fallback.unknownStage.title===''&&
     !fallback.unknownStage.html.includes('PRIVATE_STAGE_TEXT'));
+  check('a running state without steps exposes no empty disclosure',!fallback.unknownPhase.html.includes('<details'));
   check('cancellation hides the active indicator',fallback.cancelled.label==='研究已取消'&&!fallback.cancelled.orb&&fallback.cancelled.title==='');
   check('completion clears the old transport title',fallback.terminal.label==='研究已完成'&&!fallback.terminal.orb&&fallback.terminal.title==='');
   check('no outside requests',record.externalRequests===0);check('no browser exceptions',record.errors.length===0);

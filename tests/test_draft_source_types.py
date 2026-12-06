@@ -18,7 +18,7 @@ from researchhelper.etf_sources import parse_snapshot
 MATRIX = ROOT/'result/acceptance/data-acquisition-matrix-current/sources.json.gz'
 MACRO = ROOT/'result/acceptance/economic-discovery-live-20261023-v1/task.json'
 WEIGHTS = ROOT/'result/acceptance/csi-official-files-k3mznoa2/000300closeweight.xls'
-NAV = ROOT/'result/acceptance/sse-etf-nav-definition-fc8tyqoa/public-response.json'
+NAV = ROOT/'tests/fixtures/sse-510300-pcf-20261021.json'
 
 
 def task_for(*records):

@@ -18,6 +18,22 @@ global.RHDeskViews.workingpaper=function(task,ctx){
    sources:D.sourceNotes(items.filter(item=>tabular.has(item.key)),task,ctx)};
  };
  const paper=D.paper(task),entries=[];
+ const conditions=new Map(D.reportConditions(paper).map(row=>[paper.logics[row.logic_index-1],row]));
+ const tracking=scoped(task.tracking);
+ function conditionPanel(entry){
+  if(!entry.premise&&!entry.rules.length&&!entry.payoffs?.length)return '';
+  const payoffs=list(entry.payoffs);
+  const payoffText=payoffs.map(D.payoffConditionText).join('');
+  const rules=entry.rules.map(rule=>{
+   if(payoffText&&rule.condition===payoffText)return '';
+   const fields=[['观察指标',rule.indicator],['来源',rule.source],['观察窗口',rule.window],['比较基准',rule.benchmark]]
+    .filter(([,value])=>value);
+   return (rule.condition===entry.premise?'':p(rule.condition))+
+    (fields.length?'<dl>'+fields.map(([label,value])=>'<div><dt>'+label+'</dt><dd>'+esc(value)+'</dd></div>').join('')+'</dl>':'');
+  }).join('');
+  return '<section class="paper-validation paper-conditions"><h3>成立与失效条件</h3><div>'+
+   p(entry.premise)+rules+payoffs.map(rule=>p(D.payoffConditionText(rule))).join('')+'</div></section>';
+ }
  if(scoped(paper?.logics).length){
   scoped(paper.logics).forEach((logic,index)=>{
    const {facts,calculations,sources,missing}=D.draftEvidence(task,logic);
@@ -27,7 +43,12 @@ global.RHDeskViews.workingpaper=function(task,ctx){
    const selectedQuotes=D.draftExcerpts(logic,sources);
    const quotations=selectedQuotes.map(row=>D.draftExcerptHTML(row,task,ctx)).join('');
    const cited=new Set(selectedQuotes.map(row=>row.record.id));
-   entries.push({kind:'draft',index,title:logic.title||'研究判断',displayHeading:logic.display_heading,judgment:logic.implication,analysis:p(logic.analysis),quotations,theory,notes:list(logic.reference_notes).filter(note=>typeof note==='string'),risk:logic.risk,items:D.observations(facts),calculations,sources:sources.filter(row=>!cited.has(row.id)),missing});
+   const condition=conditions.get(logic);
+   const payoffs=list(condition?.payoff_tests);
+   const payoffText=payoffs.map(D.payoffConditionText).join('');
+   const risk=payoffText&&typeof logic.risk==='string'&&logic.risk.endsWith(payoffText)
+    ?logic.risk.slice(0,-payoffText.length).trim():logic.risk;
+   entries.push({kind:'draft',index,title:logic.title||'研究判断',displayHeading:logic.display_heading,judgment:logic.implication,analysis:p(logic.analysis),quotations,theory,notes:list(logic.reference_notes).filter(note=>typeof note==='string'),risk,premise:condition?.condition,rules:condition?.tracking?[condition.tracking]:[],payoffs,items:D.observations(facts),calculations,sources:sources.filter(row=>!cited.has(row.id)),missing});
   });
  }
  {
@@ -41,7 +62,7 @@ global.RHDeskViews.workingpaper=function(task,ctx){
    const knowledge=task.knowledge||{},knowledgeEntries=list(knowledge.entries).filter(item=>list(knowledge.selection_reasons?.[item.id]?.question_ids).some(id=>visited.has(id))||calculations.some(calc=>calc.method_binding?.knowledge_id===item.id));
    const theory=knowledgeEntries.length?ctx.knowledgeView({...knowledge,entries:knowledgeEntries,unmatched:[],unmatched_questions:[]}):'';
    const analysis=ordered.filter(question=>question.status==='已回答'&&question.answer&&(thesis||question.id!==entry.id)).map(question=>'<div data-desk-question="'+esc(question.id)+'">'+(thesis?'<h4>'+esc(question.question)+'</h4>':'')+p(ctx.displayAnswer(task,question))+'</div>').join('');
-   entries.push({kind:thesis?'thesis':'answer',entry,index:entries.length,title:thesis?entry.title:entry.question,judgment:thesis?entry.investment_meaning:ctx.displayAnswer(task,entry),analysis,theory,risk:entry.limitation,items:D.observations(facts,'evidence'),calculations,missing,support:list(entry.support),counter:list(entry.counter)});
+   entries.push({kind:thesis?'thesis':'answer',entry,index:entries.length,title:thesis?entry.title:entry.question,judgment:thesis?entry.investment_meaning:ctx.displayAnswer(task,entry),analysis,theory,risk:entry.limitation,rules:thesis?tracking.filter(rule=>rule.thesis_id===entry.id&&typeof rule.condition==='string'&&rule.condition.trim()):[],items:D.observations(facts,'evidence'),calculations,missing,support:list(entry.support),counter:list(entry.counter)});
   }
   scoped(task.theses).forEach(entry=>add(entry,true));
   scoped(task.questions).filter(item=>!usedQuestions.has(item.id)&&item.status==='已回答'&&item.answer).forEach(entry=>add(entry,false));
@@ -67,7 +88,7 @@ global.RHDeskViews.workingpaper=function(task,ctx){
    (methods?'<section class="paper-calculations"><h3>计算结果</h3>'+methods+'</section>':'')+
    citations+sources+missing+'</aside>':missing;
   const footer=entry.risk?'<section class="paper-validation"><h3>风险与限制</h3>'+p(entry.risk)+'</section>':'';
-  return '<article class="paper-argument" id="paper-logic-'+index+'" tabindex="-1" data-reading-key="'+esc(entry.kind==='draft'?'draft-logic:'+entry.index:entry.kind+':'+entry.entry.id)+'"'+(entry.kind==='thesis'?' data-desk-thesis="'+esc(entry.entry.id)+'"':'')+' aria-labelledby="paper-title-'+index+'">'+title+'<div class="paper-layout"><div class="paper-narrative">'+(entry.judgment?'<p class="paper-judgment">'+esc(entry.judgment)+'</p>':'')+analysis+(entry.quotations||'')+theory+roles+'</div>'+basis+'</div>'+footer+'</article>';
+  return '<article class="paper-argument" id="paper-logic-'+index+'" tabindex="-1" data-reading-key="'+esc(entry.kind==='draft'?'draft-logic:'+entry.index:entry.kind+':'+entry.entry.id)+'"'+(entry.kind==='thesis'?' data-desk-thesis="'+esc(entry.entry.id)+'"':'')+' aria-labelledby="paper-title-'+index+'">'+title+'<div class="paper-layout"><div class="paper-narrative">'+(entry.judgment?'<p class="paper-judgment">'+esc(entry.judgment)+'</p>':'')+analysis+(entry.quotations||'')+theory+roles+'</div>'+basis+'</div>'+conditionPanel(entry)+footer+'</article>';
  }).join('');
  const remaining=paper?D.draftFacts(task).filter(item=>!usedFacts.has(item.id)):[];
  const remainingView=remaining.length?evidenceDisplay(D.observations(remaining)):null;
@@ -84,11 +105,14 @@ global.RHDeskViews.workingpaper=function(task,ctx){
  const empty=!entries.length&&!remaining.length&&!otherCalculations.length?'<div class="empty"><h2>底稿尚未形成</h2><p>研究形成后，在这里对照判断与依据。</p></div>':'';
  const summary=[task.version>1?'版本'+esc(task.version):'',entries.length?entries.length+'条判断':''].filter(Boolean).join('，');
  const selection=task.research_methods;
- const methods=selection?.binding?.id===task.id&&selection.binding.version===task.version&&selection.binding.input_hash===task.input_hash
+ const binding=selection?.binding;
+ const methods=binding&&task.id&&binding.id===task.id&&binding.version===task.version&&binding.input_hash===task.input_hash
   ?list(selection.methods):[];
  const usedMethods=methods.length?'<details class="desk-disclosure paper-research-methods" data-reading-key="research-methods"><summary>匹配的研究方法</summary><ul>'
   +methods.map(row=>'<li><strong>'+esc(row.title)+'</strong><span>版本'+esc(row.version)+' · '+esc(row.reason)+'</span></li>').join('')
   +'</ul></details>':'';
- return '<section class="desk-view desk-workingpaper desk-workingpaper--notebook" aria-label="研究底稿"><header class="desk-view-heading paper-notebook-heading"><h2>研究底稿</h2>'+(summary?'<span class="desk-view-meta">'+summary+'</span>':'')+'</header>'+usedMethods+correctionNotes+nav+articles+extra+calculationSupplement+unadopted+notice+empty+'</section>';
+ const missingConditions=entries.some(entry=>(entry.kind==='thesis'||entry.kind==='draft'&&paper.report_scope==='research')&&!entry.premise&&!entry.rules.length&&!entry.payoffs?.length);
+ const conditionAction=missingConditions?'<button type="button" class="button-quiet" data-action="tracking-input">补充失效条件</button>':'';
+ return '<section class="desk-view desk-workingpaper desk-workingpaper--notebook" aria-label="研究底稿"><header class="desk-view-heading paper-notebook-heading"><h2>研究底稿</h2>'+(summary?'<span class="desk-view-meta">'+summary+'</span>':'')+conditionAction+'</header>'+usedMethods+correctionNotes+nav+articles+extra+calculationSupplement+unadopted+notice+empty+'</section>';
 };
 })(window);

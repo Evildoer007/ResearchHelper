@@ -40,6 +40,7 @@ let pendingTaskView=null;
 let reportVersionRead=null,reportVersionDialog=null,modalGeneration=0;
 const reportChoices=new Map();
 let visualLibraryBinding=null;
+let reportStyleRevision=0;
 let archiveFilePanel=null;
 const taskTransition=window.RHConversationTransition.createConversationTransition($('#chat'));
 // Original files stay in memory until sent. They are never written to browser storage.
@@ -96,7 +97,7 @@ let draftRevision=null,savedDraftWire='{}',currentDraftWire='{}';
 let draftSaveTimer=null,draftWrite=null,draftAttempt=null,draftConflict=false,draftSaveNotice=false;
 const authEventKey='researchhelper-auth-event-v1';
 const materialLimits={files:10,bytes:50*1024*1024,individual:25*1024*1024};
-const labels=['研究概览','数据来源','研究底稿','研究报告','跟踪复核'];
+const labels=['研究概览','数据来源','研究底稿','研究报告'];
 function saveReadingPosition(field,key,position){
   position={...position,top:Math.max(0,position.top),ratio:Math.min(1,Math.max(0,position.ratio))};
   rememberDraftEntry(field,key,position);
@@ -124,9 +125,13 @@ function deskReadingKey(){
 }
 function deskStateKey(){return historical?'history:'+historical.key:composerKey()}
 function canUseDesk(){return !apiMode||boot.authentication===false||boot.role==='admin'}
+function restoredDeskStage(value,fallback){
+  const saved=Number(value);
+  if(saved===4)return 3;
+  return Number.isInteger(saved)&&saved>=0&&saved<labels.length?saved:fallback;
+}
 function savedDeskStage(){
-  const saved=Number(draft.deskStages?.[deskStateKey()]);
-  return Number.isInteger(saved)&&saved>=0&&saved<labels.length?saved:historical?3:2;
+  return restoredDeskStage(draft.deskStages?.[deskStateKey()],historical?3:2);
 }
 const conversationOutline=window.RHConversationOutline.createConversationOutline({
   stream:$('#chat'),container:$('#chat-scroll-stage'),navigate:target=>conversationReader.navigate(target),
@@ -626,14 +631,14 @@ async function loadSelectedTask(id,navigation=null){
     // this read was in flight. Never replace it with an older revision.
     if(cached?.workspace_summary_version===1&&taskSnapshotIsOlder(fresh,cached))throw Error('任务已更新，请重新选择');
     const task=taskSnapshotIsOlder(fresh,cached)?cached:fresh;
-    const requested=pendingTaskView;
-    if(requested?.reportVersion){
+    if(navigation?.reportVersion){
+      // The library row selects an edition. Later mode and tab clicks only select its destination.
       let edition;
-      try{edition=await readReportEdition(task,requested.reportVersion)}
-      catch(error){if(pendingTaskView===requested)throw error}
+      try{edition=await readReportEdition(task,navigation.reportVersion)}
+      catch(error){if(pendingTaskView?.mode==='desk'&&pendingTaskView.stage===3)throw error}
       if(!current())return;
       if(taskSnapshotIsOlder(task,tasks.find(item=>item.id===id)))throw Error('任务已更新，请重新选择');
-      if(pendingTaskView===requested)rememberReportEdition(task,edition);
+      if(edition)rememberReportEdition(task,edition);
     }else await restoreRememberedReport(task,current);
     if(!current())return;
     if(taskSnapshotIsOlder(task,tasks.find(item=>item.id===id)))throw Error('任务已更新，请重新选择');
@@ -789,9 +794,16 @@ function taskListDate(task){
     formatTaskDate(task.updated_at)||formatTaskDate(task.delivery?.saved_at)||formatTaskDate(task.created_at);
 }
 function taskCatalog(query=''){
-  const latest=new Map();tasks.forEach(t=>{const key=t.thread_id||t.id,prior=latest.get(key);if(!prior||taskMessageCount(t)>taskMessageCount(prior)||(taskMessageCount(t)===taskMessageCount(prior)&&String(t.created_at||'')>String(prior.created_at||'')))latest.set(key,t)});
+  const latest=new Map(),matchingQuestions=new Set();
+  for(const task of tasks){
+    const key=task.thread_id||task.id,prior=latest.get(key);
+    if(query&&[task.question,task.objects].join(' ').toLocaleLowerCase().includes(query))matchingQuestions.add(key);
+    if(!prior||taskMessageCount(task)>taskMessageCount(prior)
+      ||taskMessageCount(task)===taskMessageCount(prior)&&String(task.created_at||'')>String(prior.created_at||''))
+      latest.set(key,task);
+  }
   return [...latest.values()].filter(t=>taskPresentation(t).archived===showArchived&&
-    (!query||[taskTitle(t),t.status,t.cutoff,taskListDate(t)].join(' ').toLocaleLowerCase().includes(query)))
+    (!query||matchingQuestions.has(t.thread_id||t.id)||[taskTitle(t),t.status,t.cutoff,taskListDate(t)].join(' ').toLocaleLowerCase().includes(query)))
     .sort((a,b)=>Number(taskPresentation(b).pinned)-Number(taskPresentation(a).pinned));
 }
 function selectTaskEntry(id,{catalogOnly=false,reportVersion=null}={}){
@@ -843,7 +855,7 @@ function renderTaskList(){
     window.RHTaskMenu.close();
     list.innerHTML=rows.length?rows.map(row).join(''):'<p class="task-item task-item--empty">'+(showArchived?'暂无归档任务':'尚无任务')+'</p>';
     window.RHTaskMenu.mount(list,id=>taskPresentation(tasks.find(t=>t.id===id)),taskMenuAction,
-      id=>pendingPresentationActions.has(tasks.find(t=>t.id===id)?.thread_id||id),chatTaskMenuItems);
+      id=>pendingPresentationActions.has(tasks.find(t=>t.id===id)?.thread_id||id),taskMenuItems);
     taskListSnapshot=snapshot;rail.scrollTop=scroll;
     if(focused){
       const replacement=focused.menuTask?[...list.querySelectorAll('[data-menu-task]')].find(button=>button.dataset.menuTask===focused.menuTask):
@@ -923,7 +935,7 @@ async function changeTaskPresentation(task,changes,expected=taskPresentation(tas
 async function taskMenuAction(id,action,trigger){
   const task=tasks.find(t=>t.id===id);if(!task||leaving)return;
   if(!['pin','rename','archive','restore'].includes(action)){
-    const item=chatTaskMenuItems(id).find(([key])=>key===action);
+    const item=taskMenuItems(id).find(([key])=>key===action);
     if(!item||item[3])return;
     closeTasks({restoreFocus:true});
     try{
@@ -1036,7 +1048,6 @@ function renderPane(html){
   if(pane.dataset.pane===key&&pane.renderedHTML===html){reportReader.updated();artifactExport.updated();syncVisualLibrary();deskReader.updated();deskInteractions.updated();return}
   reportReader.capture();
   const same=pane.dataset.pane===key;
-  const exportFormat=same?pane.querySelector('#report-format')?.value:null;
   const disclosures=same?uniquePaneElements(pane.querySelectorAll('details'),pane):new Map();
   const states=new Map([...disclosures].filter(([,element])=>element).map(([id,element])=>[id,element.open]));
   const focused=same&&pane.contains(document.activeElement)&&document.activeElement!==pane?document.activeElement:null;
@@ -1044,9 +1055,6 @@ function renderPane(html){
   pane.dataset.pane=key;
   pane.renderedHTML=html;
   reconcilePaneChildren(pane,html,same);
-  const format=pane.querySelector('#report-format');
-  if(exportFormat&&format&&[...format.options].some(option=>option.value===exportFormat&&!option.disabled))
-    format.value=exportFormat;
   window.RHChoice.enhanceSelects(pane);
   for(const [id,element] of uniquePaneElements(pane.querySelectorAll('details'),pane)){
     if(element&&states.has(id))element.open=states.get(id);
@@ -1131,7 +1139,7 @@ function render(){
   if(historical){renderPane(historyView());return}
   if(archived){renderPane('<section class="empty">'+backupArchiveBody()+'</section>');return}
   if(!active){renderPane('<div class="empty"><h2>'+labels[stage]+'尚未生成</h2><p>在对话中输入问题后，查看实际研究产物。</p><button data-action="chat">返回对话</button></div>');return}
-  const panes=[overview,processView,conclusion,reportView,tracking];
+  const panes=[overview,processView,conclusion,reportView];
   renderPane(panes[stage](active));
   syncReportVersionControls();
 }
@@ -1272,6 +1280,7 @@ function renderResearchWelcome(){
           <strong>事件解读</strong><span>追踪事件进展与传导路径。</span>
         </button>
       </div>
+      ${boot.report_showcase?.length?' <button type="button" class="conversation-start__reports" data-action="report-examples" aria-haspopup="dialog">查看报告案例 <span aria-hidden="true">→</span></button>':''}
     </div>
   </section>`;
 }
@@ -1309,6 +1318,7 @@ function renderChat(){
     const displayedError=(task.batch_settling!==true?task.recovery_block?.reason:null)||(task.status==='失败'?task.error:null);
     response+=chatLimitations([task.error,...window.RHResearchData.researchGaps(task)].filter(value=>value!==displayedError),'待补充');
   }
+  response+=ifindAuthGuidance(task);
   let report='';
   if(edition&&(apiMode||task.report_html)){
     const savedTitle=edition.title||(currentReport?paper?.title:null);
@@ -1788,20 +1798,22 @@ function openChatRounds(){
     esc(id)+'"><span>'+esc(question)+'</span></button></li>');
   if(rows.length)modal('对话轮次','<ul class="chat-rounds">'+rows.join('')+'</ul>');
 }
-function chatTaskMenuItems(id){
-  if(!workspaceReady||artifactsOpen||historical||selectingTaskId||!selected||selected.archive_unreadable)return [];
+function taskMenuItems(id){
+  if(!workspaceReady||historical||selectingTaskId||!selected||selected.archive_unreadable)return [];
   const task=selected,row=tasks.find(item=>item.id===id);
   const items=[];
-  if(row&&(row.thread_id||row.id)===(task.thread_id||task.id)&&priorChatRounds(task).length){
+  if(!artifactsOpen&&row&&(row.thread_id||row.id)===(task.thread_id||task.id)&&priorChatRounds(task).length){
     items.push(['rounds','对话轮次','rounds']);
   }
   if(id!==task.id)return items;
-  const edition=latestReport(task),busy=pendingTaskActions.has(id);
-  if(apiMode&&edition?.version>1)items.push(['versions','报告版本','versions',reportVersionBusy(task)]);
-  const recovery=recoveryAction(task);
-  if(recovery&&!isBackupArchive(task))items.push([recovery,taskActionLabels[recovery],'update',busy]);
-  if(canContinueResearch(task))items.push(['resume','继续研究','update',busy]);
-  if(canUpdateResearch(task))items.push(['update','更新研究','update',busy]);
+  if(!artifactsOpen){
+    const edition=latestReport(task),busy=pendingTaskActions.has(id);
+    if(apiMode&&edition?.version>1)items.push(['versions','报告版本','versions',reportVersionBusy(task)]);
+    const recovery=recoveryAction(task);
+    if(recovery&&!isBackupArchive(task))items.push([recovery,taskActionLabels[recovery],'update',busy]);
+    if(canContinueResearch(task))items.push(['resume','继续研究','update',busy]);
+    if(canUpdateResearch(task))items.push(['update','更新研究','update',busy]);
+  }
   if(!isBackupArchive(task))items.push(['backup','导出任务备份','download']);
   return items;
 }
@@ -1905,6 +1917,21 @@ function openGapSources(id){
   modal('相关来源',records.map(record=>'<div class="source-record"><button type="button" class="text" data-source="'+esc(record.id)+'">'+
     esc(sourceRecordName(record))+'</button><span>'+esc(record.status||record.stages?.parse||'待核验')+'</span></div>').join(''));
 }
+function ifindDispatchRejection(event){
+  if(event?.kind!=='data_requests'||event.source!=='ifind')return '';
+  if(event.http_status===401&&event.supplier_rejection_category==='authentication_failed')return 'authentication_failed';
+  if(event.http_status===403&&event.supplier_rejection_category==='permission_denied')return 'permission_denied';
+  return '';
+}
+function ifindAuthGuidance(task){
+  if(!apiMode||task.batch_settling===true||!['失败','部分完成'].includes(task.status)||
+    !Number.isSafeInteger(task.batch)||task.batch<1)return '';
+  const events=Array.isArray(task.ledger?.dispatches)?task.ledger.dispatches:[];
+  const latest=events.filter(event=>event?.kind==='data_requests'&&event.source==='ifind'&&event.batch===task.batch).at(-1);
+  if(ifindDispatchRejection(latest)!=='authentication_failed')return '';
+  const action=!boot.authentication||boot.role==='admin'?'请在设置的「数据接口」更新令牌。':'请联系管理员更新iFinD令牌。';
+  return '<p class="muted">本轮iFinD认证未通过，'+action+'</p>';
+}
 function callHistory(task){
   const events=(Array.isArray(task.ledger?.dispatches)?task.ledger.dispatches:[]).filter(event=>['model_calls','data_requests'].includes(event?.kind));
   if(!events.length)return '';
@@ -1934,7 +1961,9 @@ function callHistory(task){
       proposal.batch===event.batch&&proposal.input_hash===task.input_hash&&typeof proposal.accepted==='boolean';
     const proposalState=boundProposal?(proposal.accepted?'提案结构通过，证据仍须核验':'提取提案未采用'):'';
     const proposalCause=boundProposal&&!proposal.accepted?(proposal.failure_code==='calculation_context_shape'?'计算口径结构不符':'提取提案约束不符'):'';
-    const cause=event.failure_code==='transport_cancelled'?(event.network_worker_reaped===true?'本地传输已停止':'已收到取消信号'):event.failure_code==='private_content'?'输出包含敏感内容，未采用':output?.failure_code==='invalid_json'&&jsonFailures[output.json_error]?jsonFailures[output.json_error]:(failures[event.failure_code]||failures[output?.failure_code]||'');
+    const ifindRejection=ifindDispatchRejection(event);
+    const cause=event.failure_code==='transport_cancelled'?(event.network_worker_reaped===true?'本地传输已停止':'已收到取消信号'):event.failure_code==='private_content'?'输出包含敏感内容，未采用':output?.failure_code==='invalid_json'&&jsonFailures[output.json_error]?jsonFailures[output.json_error]:
+      (ifindRejection?'iFinD'+failures[ifindRejection]:failures[event.failure_code]||failures[output?.failure_code]||'');
     const disposition=event.result_disposition?'取消后未采用':'';
     const duration=event.sdk_request_elapsed_seconds??event.elapsed_seconds;
     const elapsed=typeof duration==='number'&&Number.isFinite(duration)?duration.toFixed(1)+'秒':'未记录';
@@ -2404,6 +2433,7 @@ function openReportCorrections(selectedEdition=shownReport,origin=null){
   const notes=corrections.length?'<ol class="report-correction-list">'+corrections.map(item=>'<li><p>'+esc(item.reason)+'</p></li>').join('')+'</ol>':'';
   const form=apiMode?'<form id="report-correction-form"><label for="report-correction-reason">更正说明</label><textarea id="report-correction-reason" maxlength="4000" rows="4" required autofocus></textarea><p>更正随版本保留，原报告不覆盖。</p><p id="report-correction-feedback" role="status" aria-live="polite"></p><div class="form-actions"><button class="button-primary" type="submit">记录更正</button><button class="button-secondary" type="button" data-action="close">取消</button></div></form>':'';
   modal('报告更正，版本'+edition.version,notes+form);
+  if(origin)previousFocus=origin;
   const element=$('#report-correction-form');if(!element)return;
   const current=()=>!leaving&&!historical&&selection===taskSelectionGeneration&&sameReport(edition,selectedEdition(selected));
   element.addEventListener('submit',async event=>{
@@ -2428,7 +2458,7 @@ function openReportCorrections(selectedEdition=shownReport,origin=null){
       if(current()&&element.isConnected&&$('#dialog').open){
         const restore=$('#dialog').contains(document.activeElement);
         $('#dialog').close();render();
-        if(restore)focusWorkspaceControl(origin||$('#content [aria-label="更多报告操作"]'),$('#chat-input'));
+        if(restore)focusWorkspaceControl(origin||$('#content .report-version-trigger'),$('#chat-input'));
         notice('更正已记录');
       }
     }catch(error){if(element.isConnected)feedback.textContent=error.message}
@@ -2447,9 +2477,6 @@ function reportView(task){
 
 
 
-function tracking(task){
-  return window.RHDeskViews.tracking(task,{esc,statusTag,evidenceButton,calculationButton,calculationName,cutoffLabel});
-}
 function runtimeLive(){return apiMode&&boot.execution?.mode==='live'}
 function showModelRequired(taskSaved){
   const action=!boot.authentication||boot.role==='admin'?'请在设置中配置模型。':'请联系admin配置模型。';
@@ -2513,7 +2540,7 @@ async function logout(){
     leaveWorkspace();
   }finally{accountBusy=false}
 }
-function historyView(){const key=historical.key,tag='<p class="history-label">历史原报告，公开研究内容保留。机构与内部信息已脱敏，未纳入衍生品产品板块。</p>';if(stage===0)return tag+'<section class="section"><h2>'+esc(historical.title)+'</h2><p class="lead">'+esc(historical.conclusion)+'</p><p>'+esc(historical.scope)+'</p><p>'+esc(historical.date)+'</p><button data-stage="3">阅读全文</button></section>';if(stage===2)return tag+(historical.logics||[]).map(logic=>'<article class="thesis"><h2>'+esc(logic.title)+'</h2>'+logic.paragraphs.map(p=>'<p>'+esc(p)+'</p>').join('')+'<p class="muted">'+esc(logic.evidence)+'</p></article>').join('')+'<p>'+esc(historical.risk)+'</p>';if(stage===1||stage===4)return tag+'<div class="empty"><h2>'+(stage===1?'历史执行底稿未保留':'原验证条件未完整保留')+'</h2><p>该报告只作为完整阅读案例，不伪造新引擎的检查点或追踪结果。</p><button data-stage="3">阅读原报告</button></div>';return tag+'<div class="report-actions"><button data-action="export-history">保存HTML</button><button data-action="print">打印报告</button></div><iframe id="report-frame" title="完整历史研究报告" class="report-frame" sandbox="allow-scripts allow-modals allow-same-origin" src="'+(apiMode?'/reports/':'reports/')+esc(key)+'.html"></iframe>'}
+function historyView(){const key=historical.key,tag='<p class="history-label">历史原报告，公开研究内容保留。机构与内部信息已脱敏，未纳入衍生品产品板块。</p>';if(stage===0)return tag+'<section class="section"><h2>'+esc(historical.title)+'</h2><p class="lead">'+esc(historical.conclusion)+'</p><p>'+esc(historical.scope)+'</p><p>'+esc(historical.date)+'</p><button data-stage="3">阅读全文</button></section>';if(stage===2)return tag+(historical.logics||[]).map(logic=>'<article class="thesis"><h2>'+esc(logic.title)+'</h2>'+logic.paragraphs.map(p=>'<p>'+esc(p)+'</p>').join('')+'<p class="muted">'+esc(logic.evidence)+'</p></article>').join('')+'<p>'+esc(historical.risk)+'</p>';if(stage===1)return tag+'<div class="empty"><h2>历史执行底稿未保留</h2><p>该报告只作为完整阅读案例，不伪造新引擎的检查点或追踪结果。</p><button data-stage="3">阅读原报告</button></div>';return tag+'<div class="report-actions"><button data-action="export-history">保存HTML</button><button data-action="print">打印报告</button></div><iframe id="report-frame" title="完整历史研究报告" class="report-frame" sandbox="allow-scripts allow-modals allow-same-origin" src="'+(apiMode?'/reports/':'reports/')+esc(key)+'.html"></iframe>'}
 function reportVersionCurrent(read){
   return !!read&&!leaving&&!historical&&!selectingTaskId&&read.selection===taskSelectionGeneration&&
     read.id===selected?.id&&read.version===selected.version&&read.stage===stage&&
@@ -2551,14 +2578,44 @@ async function readReportEdition(task,version){
   if(!edition)throw Error('报告版本'+version+'无法读取，请重新打开报告库');
   return edition;
 }
-function savedVersionLinks(task,versions,inline=false){
+function hasReportReview(edition){
+  const prior=edition.review_from;
+  return Number.isInteger(prior)&&prior>=1&&prior<edition.version;
+}
+function versionCorrections(edition){
+  return edition.corrections.length?'<h3>报告更正</h3><ol class="report-correction-list">'+
+    edition.corrections.map(note=>'<li><p>'+esc(note.reason)+'</p></li>').join('')+'</ol>':'';
+}
+function savedVersionLinks(task,versions){
   return versions.length?versions.map(item=>'<section class="report-version-record"><div class="report-version-heading">'+
     (typeof item.title==='string'&&item.title.trim()?'<strong class="report-version-title">'+esc(item.title)+'</strong>':'')+
-    '<a class="report-version-link" href="'+
-    esc(savedReportURL(task.id,item.version))+'" target="_blank" rel="noopener"'+
-    (inline?' data-report-version="'+item.version+'"':'')+'>阅读版本'+item.version+'</a></div>'+
-    (item.corrections.length?'<h3>报告更正</h3><ol class="report-correction-list">'+item.corrections.map(note=>'<li><p>'+esc(note.reason)+'</p></li>').join('')+'</ol>':'')+'</section>').join(''):
+    '<a class="report-version-link" href="'+esc(savedReportURL(task.id,item.version))+
+    '" target="_blank" rel="noopener">阅读版本'+item.version+'</a></div>'+versionCorrections(item)+'</section>').join(''):
     '<p>尚无已保存的交付版本。</p>';
+}
+function showReportVersionBrowser(read,versions,toolsEdition,returnFocus){
+  if(!versions.length){
+    modal('交付版本',savedVersionLinks(read,versions));
+    previousFocus=returnFocus;
+    return;
+  }
+  const active=versions.find(item=>item.version===shownReport(selected)?.version)||versions[0];
+  const dateFormat=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',
+    hourCycle:'h23',timeZone:'Asia/Shanghai'});
+  const options=versions.map(item=>{
+    const date=new Date(item.created_at||'');
+    const timestamp=Number.isFinite(date.getTime())?'<time datetime="'+
+      esc(date.toISOString())+'">'+esc(dateFormat.format(date))+'</time>':'';
+    return '<li><button type="button" class="button-quiet report-version-option" data-review-version="'+
+      item.version+'" aria-controls="report-version-pane" aria-current="false"><strong>第'+
+      item.version+'版</strong>'+timestamp+'</button></li>';
+  }).join('');
+  modal('交付版本','<div class="report-version-browser"><nav class="report-version-nav" aria-label="选择报告版本"><ol>'+
+    options+'</ol></nav><section class="report-version-pane" id="report-version-pane" aria-labelledby="report-version-caption"></section></div>');
+  const menu={...read,versions,modal:modalGeneration,toolVersion:toolsEdition?.version,reviews:new Map()};
+  reportVersionDialog=menu;
+  previousFocus=returnFocus;
+  selectReportVersion(menu,active.version);
 }
 async function openUnavailableArchive(task,version=null){
   cancelTaskSelection();
@@ -2581,12 +2638,25 @@ async function openReportVersions(trigger,{fromChat=false}={}){
   const inline=artifactsOpen&&canUseDesk();
   const available=fromContext?contextOpen:fromChat?!artifactsOpen:inline;
   if(!available)return;
-  const origin=trigger?.closest('[data-work-menu]')?.querySelector('[data-work-menu-toggle]')||document.activeElement;
+  const edition=inline&&stage===3&&trigger?.matches('.report-version-trigger')?shownReport(selected):null;
+  const origin=trigger||document.activeElement;
   const read={id:selected.id,version:selected.version,selection:taskSelectionGeneration,
     stage,desk:artifactsOpen,modal:modalGeneration,origin,fromContext};
+  if(!apiMode){
+    if(!edition){notice('当前文件保留打包的冻结版本，主动更新请在App执行');return;}
+    const prior=selected.update_from,change=selected.changes;
+    const hasReview=edition.version===selected.version&&prior?.digest&&Number.isInteger(prior.version)&&
+      prior.version>=1&&prior.version<edition.version&&(
+        (change?.task_id===selected.id&&change.research_version===edition.version&&
+         change.prior_version===prior.version&&change.prior_digest===prior.digest)||
+        (selected.judgment_review_contract===1&&(selected.judgment_reviews?.length||selected.judgment_review_pending?.length)));
+    const saved={...edition,review_from:hasReview?prior.version:null};
+    showReportVersionBrowser(read,[saved],edition,origin);
+    return;
+  }
   reportVersionRead=read;syncReportVersionControls();
   try{
-    const history=await api('/api/tasks/'+encodeURIComponent(read.id)+'/report-history');
+    const history=await api('/api/tasks/'+encodeURIComponent(read.id)+'/report-history'+(inline?'?reviews=1':''));
     if(!reportVersionCurrent(read))return;
     const versions=savedVersions(read,history);
     let returnFocus=read.origin;
@@ -2594,9 +2664,11 @@ async function openReportVersions(trigger,{fromChat=false}={}){
       returnFocus=contextReturnFocus||$('.workbench-head [data-action="artifacts"]');
       setContext(false,{restoreFocus:false});
     }
-    modal('交付版本',savedVersionLinks(read,versions,inline));
-    if(inline)reportVersionDialog={...read,versions,modal:modalGeneration};
-    previousFocus=returnFocus;
+    if(inline)showReportVersionBrowser(read,versions,edition,returnFocus);
+    else{
+      modal('交付版本',savedVersionLinks(read,versions));
+      previousFocus=returnFocus;
+    }
   }catch(error){if(reportVersionCurrent(read))notice(error.message)}
   finally{if(reportVersionRead===read){reportVersionRead=null;syncReportVersionControls()}}
 }
@@ -2607,15 +2679,76 @@ function showReportEdition(edition){
   view(3);
   focusWorkspaceControl($('#content [data-report-profile][aria-pressed="true"]'),$('#view-3'));
 }
+function reportVersionDialogCurrent(menu){
+  return menu&&menu===reportVersionDialog&&$('#dialog').open&&menu.modal===modalGeneration&&
+    menu.selection===taskSelectionGeneration&&menu.id===selected?.id&&menu.version===selected.version&&
+    menu.stage===stage&&menu.desk===artifactsOpen&&!leaving&&!selectingTaskId;
+}
+function selectReportVersion(menu,version){
+  if(!reportVersionDialogCurrent(menu)||menu.activeVersion===version)return;
+  const edition=menu.versions.find(item=>item.version===version);
+  const pane=$('#report-version-pane');
+  if(!edition||!pane)return;
+  menu.activeVersion=version;
+  document.querySelectorAll('#dialog [data-review-version]').forEach(option=>
+    option.setAttribute('aria-current',option.dataset.reviewVersion===String(version)?'true':'false'));
+  const compares=hasReportReview(edition);
+  const heading='第'+version+'版'+(compares?'复核':'');
+  const title=typeof edition.title==='string'?edition.title.trim():'';
+  const context=(title?'<span>'+esc(title)+'</span>':'')+
+    (compares?'<span class="report-version-baseline">与第'+edition.review_from+'版对照</span>':'');
+  const readAttributes=' class="report-version-open" data-report-version="'+version+'" aria-label="阅读版本'+version+'"';
+  const openLabel='阅读报告'+
+    '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h8m-3-3 3 3-3 3"/></svg>';
+  const openLink=apiMode?'<a'+readAttributes+' href="'+esc(savedReportURL(menu.id,version))+'" target="_blank" rel="noopener">'+openLabel+'</a>':
+    '<button type="button"'+readAttributes+'>'+openLabel+'</button>';
+  const tools=menu.toolVersion===version?'<details class="report-version-tools"><summary aria-label="报告操作" title="报告操作">'+
+    '<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4.5" cy="10" r="1.35"/><circle cx="10" cy="10" r="1.35"/><circle cx="15.5" cy="10" r="1.35"/></svg></summary>'+
+    '<div class="report-version-menu"><button type="button" class="button-quiet" data-action="visual-library">图表方案</button>'+
+    (apiMode||edition.corrections.length?'<button type="button" class="button-quiet" data-action="report-corrections">报告更正</button>':'')+
+    (apiMode?'<button type="button" class="button-quiet" data-action="print">打印报告</button>':'')+'</div></details>':'';
+  pane.innerHTML='<header class="report-version-caption"><div><h3 id="report-version-caption">'+heading+'</h3>'+
+    (context?'<p>'+context+'</p>':'')+'</div><div class="report-version-actions">'+tools+openLink+'</div></header>'+
+    (compares?'<div class="report-version-review-content" data-report-review="'+version+'"></div>':
+      '<p class="report-version-empty">'+(version===1?'首版报告':'本版暂无复核记录')+'</p>')+
+    (edition.corrections.length?'<section class="report-version-corrections">'+versionCorrections(edition)+'</section>':'');
+  if(compares)void loadReportReview(pane.querySelector('[data-report-review]'));
+}
 function chooseReportVersion(link){
   const menu=reportVersionDialog;
-  if(!menu||!$('#dialog').open||!$('#dialog').contains(link)||menu.modal!==modalGeneration||
-     menu.selection!==taskSelectionGeneration||menu.id!==selected?.id||menu.version!==selected.version||
-     menu.stage!==stage||menu.desk!==artifactsOpen||selectingTaskId)return;
+  if(!reportVersionDialogCurrent(menu)||!$('#dialog').contains(link))return;
   const edition=menu.versions.find(item=>String(item.version)===link.dataset.reportVersion);
   if(edition)showReportEdition(edition);
 }
-function openReportLibrary(){
+async function loadReportReview(body){
+  const menu=reportVersionDialog;
+  if(!body||body.hasAttribute('aria-busy')||!reportVersionDialogCurrent(menu)||!$('#dialog').contains(body))return;
+  const edition=menu.versions.find(item=>item.version===menu.activeVersion&&String(item.version)===body.dataset.reportReview);
+  if(!edition||!hasReportReview(edition))return;
+  const current=()=>reportVersionDialogCurrent(menu)&&menu.activeVersion===edition.version&&body.isConnected;
+  body.setAttribute('aria-busy','true');
+  body.innerHTML='<p class="report-version-empty" role="status">正在读取复核结果</p>';
+  try{
+    const snapshot=menu.reviews.get(edition.version)||
+      (apiMode?await api('/api/tasks/'+encodeURIComponent(menu.id)+'/report-review/'+edition.version):selected);
+    if(!current())return;
+    if(snapshot?.id!==menu.id||snapshot.version!==edition.version||snapshot.delivery?.digest!==edition.digest||
+       snapshot.update_from?.version!==edition.review_from)throw Error('复核与报告版本不一致');
+    body.innerHTML=window.RHDeskViews.reportReview(snapshot,{esc,statusTag,calculationName,cutoffLabel});
+    menu.reviews.set(edition.version,snapshot);
+  }catch(error){
+    if(current())body.innerHTML='<div class="report-version-error" role="alert"><p>'+esc(error.message)+
+      '</p><button type="button" class="button-quiet" data-retry-report-review>重试</button></div>';
+  }finally{body.removeAttribute('aria-busy')}
+}
+function openReportLibrary(onlyExamples=false){
+  const showcase=(boot.report_showcase||[]).map(item=>
+    reportLink(historicalReportURL(item.id),'library-row','<strong>'+esc(item.title)+'</strong><span>'+
+      esc(item.category+'，'+item.period)+'</span>')).join('');
+  if(onlyExamples){
+    if(showcase)modal('报告案例','<section class="library-section" aria-label="报告案例">'+showcase+'</section>');
+    return;
+  }
   const hasDesk=canUseDesk();
   const examples=Object.entries(boot.history||{}).map(([key,item])=>{
     const body='<strong>'+esc(item.shortTitle||item.title)+'</strong>';
@@ -2630,8 +2763,9 @@ function openReportLibrary(){
       reportLink(savedReportURL(task.id,version),'library-row',body)];
   });
   const reports=saved.length?'<section class="library-section" aria-label="已保存报告">'+saved.join('')+'</section>':'';
-  const cases=examples.length?'<section class="library-section" aria-label="研究案例">'+(reports?'<h3>研究案例</h3>':'')+examples.join('')+'</section>':'';
-  modal(reports?'报告库':cases?'研究案例':'报告库',reports+cases||'<p>暂无报告</p>');
+  const featured=showcase?'<section class="library-section" aria-label="报告案例"><h3>报告案例</h3>'+showcase+'</section>':'';
+  const cases=examples.length?'<section class="library-section" aria-label="研究案例">'+(reports||featured?'<h3>研究案例</h3>':'')+examples.join('')+'</section>':'';
+  modal(reports||featured?'报告库':cases?'研究案例':'报告库',featured+reports+cases||'<p>暂无报告</p>');
 }
 function modal(title,content){modalGeneration+=1;reportVersionDialog=null;closeArchivedFiles();syncReportVersionControls();window.RHTaskMenu?.close();previousFocus=document.activeElement;$('#dialog-title').textContent=title;$('#dialog-content').innerHTML=content;window.RHChoice.enhanceSelects($('#dialog-content'));$('#dialog').showModal()}
 $('#dialog').addEventListener('close',()=>{
@@ -2643,9 +2777,14 @@ $('#dialog').addEventListener('close',()=>{
 });
 function sourceRecordName(record){
   if(record.source==='official'&&record.operation==='etf_pcf')return '上交所ETF申赎清单';
+  if(record.source==='official'&&record.operation==='stock_daily_quotes'){
+    const exchange={SH:'上交所',SZ:'深交所'}[record.parameters?.ts_code?.split('.').at(-1)];
+    return (exchange||'')+'个股日行情';
+  }
   if(record.source==='official'&&record.operation==='etf_daily_quotes')
     return (record.parameters?.ts_code?.endsWith('.SH')?'上交所':'深交所')+'ETF日行情';
   if(record.source==='official'&&record.operation==='etf_nav_history')return '深交所ETF单位净值';
+  if(record.source==='official'&&record.operation==='hkex_mainboard_day_close')return '香港交易所主板日报';
   if(record.source==='official'&&record.operation==='hsi_close_history')return '恒生指数公司收盘行情';
   if(record.source==='official'&&record.operation==='mainland_index_close_history')
     return (record.parameters?.ts_code?.endsWith('.SH')?'上交所':'深交所')+'指数收盘行情';
@@ -2740,7 +2879,7 @@ async function downloadWorkspaceOriginal(button){
     downloadingOriginals.delete(key);button.removeAttribute('aria-busy');button.removeAttribute('aria-disabled');
   }
 }
-function openSource(id,evidenceId,originLocator){
+function openSource(id,evidenceId,originLocator,originObservation){
   const task=selected,D=window.RHResearchData,originals=D.records(task);
   const record=originals.find(source=>source.id===id);
   if(!record)return notice('当前版本没有保留该原件，请查看原交付版本');
@@ -2756,7 +2895,10 @@ function openSource(id,evidenceId,originLocator){
   const origin=$('#dialog').open?previousFocus:null;
   modal(sourceRecordName(record),'<div id="source-reader"></div>');
   if(origin)previousFocus=origin;
-  window.RHSourceViewer.mount($('#source-reader'),{record,version:task.version,locator,quote,relatedRecords:originals});
+  window.RHSourceViewer.mount($('#source-reader'),{record,version:task.version,locator,quote,relatedRecords:originals,
+    verifiedWorkbook:task.verified_workbook_cells?.[id],verifiedStockQuote:task.verified_stock_quote_hashes?.[id],
+    verifiedHkexQuote:task.verified_hkex_quote_hashes?.[id],
+    observation:originObservation??item});
   if(evidenceId&&!item)notice('摘录定位已变化，已打开当前原件');
   const original=fileMaterial(record),originVersion=record.retained_from_version??task.version;
   const candidates=originalFiles(task).filter(file=>file.name===original?.name&&file.sha256===original?.hash
@@ -3032,7 +3174,7 @@ async function readArchivedFiles(panel){
   try{
     let reports,originals;
     if(apiMode&&Array.isArray(task.backup_package?.files)){
-      const index=task.backup_package.file_index_version===2?task.backup_package:
+      const index=task.backup_package.file_index_version===3?task.backup_package:
         await api('/api/tasks/'+encodeURIComponent(task.id)+'/backup-files',undefined,{timeout:60000,signal});
       if(!Array.isArray(index?.files))throw Error('备份文件清单无法读取');
       const files=index.files.map((file,packageIndex)=>({...file,packageIndex,label:file.filename,edition:'版本'+file.version}));
@@ -3045,8 +3187,12 @@ async function readArchivedFiles(panel){
     if(!archivedFilesCurrent(panel))return;
     const section=(label,files)=>files.length?'<section class="section"><h3>'+label+'</h3>'+files.map(file=>{
       const index=panel.files.push(file)-1;
+      const correctionId='archived-corrections-'+index;
+      const hasCorrections=file.kind==='report'&&file.corrections?.length;
       return '<button type="button" class="library-row" data-action="archive-file" data-file-index="'+index+
-        '" aria-label="下载'+esc(file.label)+'，'+esc(file.edition)+'"><strong>'+esc(file.label)+'</strong><span>'+esc(file.edition)+'</span></button>';
+        '" aria-label="下载'+esc(file.label)+'，'+esc(file.edition)+'"'+(hasCorrections?' aria-describedby="'+correctionId+'"':'')+
+        '><strong>'+esc(file.label)+'</strong><span>'+esc(file.edition)+'</span></button>'+
+        (hasCorrections?'<div class="archive-report-notes" id="'+correctionId+'">'+versionCorrections(file)+'</div>':'');
     }).join('')+'</section>':'';
     content.innerHTML=section('研究报告',reports)+section('原件',originals)
       ||'<p>这份备份没有保存可单独下载的报告或原件。</p>';
@@ -3096,9 +3242,8 @@ async function downloadArchivedFile(button){
     if(archivedFilesCurrent(panel)){feedback.textContent=error.message;feedback.hidden=false}
   }finally{panel.saving=false;button.removeAttribute('aria-busy');button.removeAttribute('aria-disabled')}
 }
-function openVisualLibrary(){
+function openVisualLibrary(origin=null){
   const edition=artifactsOpen&&stage===3&&!historical&&!selectingTaskId?shownReport(selected):null;
-  const origin=document.activeElement?.closest('[data-work-menu]')?.querySelector('[data-work-menu-toggle]');
   modal('图表方案','<iframe id="visual-library-frame" class="visual-library-frame" title="图表方案与配色" sandbox="allow-scripts allow-same-origin allow-downloads" src="visual-library.html?embedded=1"></iframe>');
   visualLibraryBinding=edition?{panel:$('#visual-library-frame'),edition,profile:reportProfile(selected,edition.version),
     selection:taskSelectionGeneration}:null;
@@ -3113,7 +3258,7 @@ function visualLibraryCurrent(binding){
 function syncVisualLibrary(){
   const binding=visualLibraryBinding,dialog=$('#dialog');
   if(!binding||!dialog.open||binding.panel!==$('#visual-library-frame')||visualLibraryCurrent(binding))return;
-  previousFocus=$('#content [data-work-menu-toggle]')||previousFocus;
+  previousFocus=$('#content .report-version-trigger')||previousFocus;
   dialog.close();notice('报告已更新，请重新打开图表方案');
 }
 function reportVisuals(){
@@ -3193,8 +3338,11 @@ window.addEventListener('message',async event=>{
     }
   }else if(event.data?.type==='rh:visual-library-apply'&&report){
     try{
+      const previous=reportPresentation(binding.edition,binding.profile,report);
       const presentation=report.applyProfile(event.data.profile);
-      saveReportStyles(binding.edition,binding.profile,presentation);artifactExport.updated();remember();notice('已应用图表方案');
+      if(!sameReportPresentation(previous,presentation))reportStyleRevision+=1;
+      saveReportStyles(binding.edition,binding.profile,presentation);
+      remember();notice('已应用图表方案');artifactExport.updated();
     }catch(error){notice(error.message)}
   }
 });
@@ -3278,26 +3426,29 @@ async function downloadChatReport(button){
     return download(window.RHArtifactExport.reportFilename(title,version),text);
   },current);
 }
-async function exportReport(history=false){
+async function exportReport({format='html',history=false}={}){
   const selection=taskSelectionGeneration,task=selected,reference=historical;
   const edition=history?null:shownReport(task);
   if(history&&!reference||!history&&!edition)throw Error('报告尚未保存');
   const frame=$('#report-frame');
   if(!artifactsOpen||stage!==3||!frame||selectingTaskId||leaving)throw Error('请打开要导出的报告');
+  const savedExport=apiMode&&!history,styleRevision=reportStyleRevision;
   const version=edition?.version,profile=edition?reportProfile(task,version):'standard';
   const visuals=history?null:reportVisuals();
   const presentation=edition&&reportPresentation(edition,profile,visuals);
-  const format=history?'html':($('#report-format')?.value||'html');
-  const current=()=>!leaving&&!selectingTaskId&&artifactsOpen&&stage===3&&$('#report-frame')===frame&&
+  // A saved export uses the selected report and chart scheme. Its preview
+  // can finish loading or be replaced without changing that selection.
+  const current=()=>!leaving&&!selectingTaskId&&artifactsOpen&&stage===3&&
+    (savedExport||$('#report-frame')===frame)&&
     selection===taskSelectionGeneration&&historical===reference&&selected?.id===task?.id&&
     (history||(sameReport(edition,shownReport(selected))&&reportProfile(selected,version)===profile&&
-      ($('#report-format')?.value||'html')===format&&sameReportPresentation(presentation,reportPresentation(edition,profile))));
+      (savedExport?reportStyleRevision===styleRevision:sameReportPresentation(presentation,reportPresentation(edition,profile)))));
   return artifactExport.run(async(signal,handOff)=>{
     function assertCurrent(){
       if(signal.aborted||!current())throw Error('研究或导出选择已变化，请重新导出');
     }
     function saveCurrent(){assertCurrent();handOff()}
-    if(!history&&apiMode){
+    if(savedExport){
       let result;
       try{
         result=await api('/api/export',{task_id:task.id,version,profile,format,visual_profile:presentation},{signal,timeout:90000});
@@ -3312,10 +3463,7 @@ async function exportReport(history=false){
         throw Error('导出响应与当前图表方案不一致');
       return artifactExport.saveReport(result,format,saveCurrent);
     }
-    if(!history&&format!=='html'){
-      if(format==='pdf'){printReport();notice('请选择系统打印中的存储为PDF');return}
-      throw Error('请在App中导出此格式');
-    }
+    if(format!=='html')throw Error('请在App中导出此格式');
     const reportTitle=history||!reportReader.isReady(frame)?'':frame.contentDocument?.title?.trim();
     const name=history?(reference.shortTitle||reference.title):
       (reportTitle||edition.title||(version===task.version?task.draft_report?.title:null)||
@@ -3330,7 +3478,9 @@ async function exportReport(history=false){
     saveCurrent();
     const label=history?'':profile==='detailed'?'详细报告':'标准报告';
     return download(window.RHArtifactExport.reportFilename(String(name),version,label),text);
-  },current);
+  },current,{onInvalidated(){
+    if(!leaving&&artifactsOpen&&stage===3)notice('报告或图表方案已切换，导出已取消');
+  }});
 }
 document.addEventListener('click',async event=>{
   const versionLink=event.target.closest('a[data-report-version]');
@@ -3340,6 +3490,15 @@ document.addEventListener('click',async event=>{
   const button=event.target.closest('button');if(!button)return;
   try{
     if(leaving)return;
+    if(button.dataset.reviewVersion&&button.closest('.report-version-nav')){
+      selectReportVersion(reportVersionDialog,Number(button.dataset.reviewVersion));return;
+    }
+    if(button.hasAttribute('data-retry-report-review')){
+      await loadReportReview(button.closest('[data-report-review]'));return;
+    }
+    if(button.dataset.reportVersion&&button.closest('.report-version-caption')){
+      chooseReportVersion(button);return;
+    }
     if(button.dataset.starterPrompt){
       if(sending)return;
       const input=$('#chat-input');
@@ -3358,7 +3517,7 @@ document.addEventListener('click',async event=>{
       const D=window.RHResearchData,facts=D.draftFacts(selected);
       if(button.dataset.draftSource){
         const fact=facts.find(item=>item.id===button.dataset.draftSource);
-        if(fact)openSource(fact.artifact_id,undefined,fact.locator);
+        if(fact)openSource(fact.artifact_id,undefined,fact.locator,fact);
       }else{
         const calc=D.scope(D.paper(selected)?.calculations,selected).find(item=>item.id===button.dataset.draftCalculation);
         if(calc){const ids=new Set(calc.data_refs||[]),inputs=facts.filter(item=>ids.has(item.id));modal(calc.label||'计算依据',draftArithmetic([calc])+draftFactsTable({...selected,draft_report:{facts:inputs}}));}
@@ -3423,7 +3582,7 @@ document.addEventListener('click',async event=>{
     else if(action==='close-context')setContext(false);
     else if(action==='chat')switchMode('chat');
     else if(action==='assistant-toggle')setAssistantOpen(!assistantOpen);
-    else if(action==='tracking-input'){setAssistantOpen(true);const input=$('#chat-input');if(!input.value.trim()){input.value='请为本报告的核心判断补充观察指标、资料来源、观察窗口和失效条件。';input.dispatchEvent(new Event('input',{bubbles:true}));}input.focus();}
+    else if(action==='tracking-input'){setAssistantOpen(true);const input=$('#chat-input');if(!input.value.trim()){input.value='请为本报告的核心判断补充失效条件，并注明观察指标、资料来源和观察窗口。';input.dispatchEvent(new Event('input',{bubbles:true}));}input.focus();}
     else if(action==='assistant-close')setAssistantOpen(false);
     else if(action==='scope'&&!selected&&!historical){
       closeTasks({restoreFocus:true});
@@ -3436,8 +3595,8 @@ document.addEventListener('click',async event=>{
     else if(action==='archived-tasks'){showArchived=!showArchived;renderTaskList()}
     else if(action==='dismiss-tasks')closeTasks({restoreFocus:true});
     else if(['start','resume','cancel','update','retry-save','finish-draft'].includes(action))await taskAction(action);
-    else if(action==='export')await exportReport();
-    else if(action==='export-history')await exportReport(true);
+    else if(action==='export')await exportReport({format:button.dataset.exportFormat});
+    else if(action==='export-history')await exportReport({history:true});
     else if(action==='preview-chat-report')previewLocalChatReport(button);
     else if(action==='download-chat-report')await downloadChatReport(button);
     else if(action==='correct-chat-report')openChatReportCorrections(button);
@@ -3446,28 +3605,30 @@ document.addEventListener('click',async event=>{
     else if(action==='retry-archive-files'&&archiveFilePanel?.content.contains(button))await readArchivedFiles(archiveFilePanel);
     else if(action==='archive-file')await downloadArchivedFile(button);
     else if(action==='original-files')openOriginalFiles();
-    else if(action==='visual-library')openVisualLibrary();
+    else if(action==='visual-library')openVisualLibrary(button.closest('.report-version-tools')?$('#content .report-version-trigger'):null);
     else if(action==='retry-report'){reportReader.retry();}
-    else if(action==='print')printReport();
+    else if(action==='print'){
+      if(button.closest('.report-version-tools'))$('#dialog').close();
+      printReport();
+    }
     else if(action==='import')$('#backup-file').click();
     else if(action==='material')openTaskMaterials();
     else if(action==='attach')composerControls.choose();
     else if(action==='library')openReportLibrary();
+    else if(action==='report-examples')openReportLibrary(true);
     else if(action==='knowledge')openResearchLibrary();
     else if(action==='settings')openRuntimeSettings();
     else if(action==='logout')await logout();
     else if(action==='cases'){if($('#dialog').open)$('#dialog').close();modal('合成验收案例','<p>固定离线材料，仅验证研究工作流。</p>'+caseButtons())}
-    else if(action==='versions'&&apiMode)await openReportVersions(button);
+    else if(action==='versions')await openReportVersions(button);
     else if(action==='latest-report')showReportEdition();
-    else if(action==='report-corrections')openReportCorrections();
-    else if(action==='versions')notice('当前文件保留打包的冻结版本，主动更新请在App执行');
+    else if(action==='report-corrections')openReportCorrections(shownReport,button.closest('.report-version-tools')?$('#content .report-version-trigger'):button);
     if((button.dataset.history||button.dataset.task)&&$('#dialog').open)$('#dialog').close();
   }catch(error){notice(error.message)}
 });
 document.addEventListener('input',event=>{if(event.target.id==='chat-input'){captureDraft();syncComposerAvailability();assistantAvatar.setActivity(assistantActivity(selected));}});
 document.addEventListener('change',event=>{
   if(event.target.id==='research-mode')syncResearchMode();
-  else if(event.target.id==='report-format')artifactExport.updated();
 });
 document.addEventListener('invalid',event=>{
   // Native validation runs before submit. Reveal invalid budget fields before
@@ -3536,7 +3697,7 @@ document.addEventListener('keydown',event=>{
   // Arrow navigation follows keyboard focus, which can differ from the
   // selected view after assistive navigation or a restored focus position.
   const focusedStage=Number(event.target.dataset.stage);
-  const keys={ArrowRight:(focusedStage+1)%5,ArrowLeft:(focusedStage+4)%5,Home:0,End:4};
+  const keys={ArrowRight:(focusedStage+1)%labels.length,ArrowLeft:(focusedStage+labels.length-1)%labels.length,Home:0,End:labels.length-1};
   if(event.key in keys){event.preventDefault();view(keys[event.key]);$('#view-'+stage).focus()}
 });
 compactTasks.addEventListener('change',()=>closeTasks({restoreFocus:$('#tasks').contains(document.activeElement)}));
@@ -3652,7 +3813,7 @@ async function init(){
         const initial=new Map(tasks.map(t=>[t.id,t]));
         saved.tasks.forEach(t=>{if(t?.id&&Array.isArray(t.questions)&&t.ledger)initial.set(t.id,restoreOfflineTask(t,boot.tasks||[]))});
         tasks=[...initial.values()];selected=tasks.find(t=>t.id===saved.selected);
-        draft=saved.draft||{};stage=Math.min(4,Math.max(0,Number(saved.stage)||0));
+        draft=saved.draft||{};stage=restoredDeskStage(saved.stage,0);
       }else if(saved&&typeof saved==='object'){
         const task=offlineArchiveTask(saved,await offlineBackupContents(raw));
         saveOfflineArchive(task);selected=task;

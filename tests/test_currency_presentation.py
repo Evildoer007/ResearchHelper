@@ -86,7 +86,15 @@ class CurrencyPresentationTests(unittest.TestCase):
         ledger_values=[node.text_content() for node in tree.xpath('//main//figure//table//td')]
         self.assertIn('371,280,948,000',ledger_values)
         self.assertIn('344,815,421,000',ledger_values)
-        self.assertEqual(len(tree.xpath('//main//figure')),6)
+        finance = next(figure for figure in tree.xpath('//main//figure') if '371,280,948,000' in figure.text_content())
+        self.assertIn('经营现金流',finance.text_content())
+        quote, = tree.xpath('//main//figure[.//*[@data-auto-scheme="candlestick"]]')
+        popup = tree.get_element_by_id(quote.xpath('.//figcaption/a/@href')[0][1:])
+        for row in observations(task):
+            if row.get('currency') == 'RMB':
+                source, = popup.xpath('.//tr[@data-observation-id=$ref]',ref=row['id'])
+                self.assertEqual(source.xpath('./td/text()')[-3:], [row['period'],str(row['raw_value']),'人民币元'])
+                self.assertIn(format(row['value'],'.4f'),ledger_values)
         self.assertEqual(standard,self.session.export(task['id'],profile='standard').read_bytes())
         self.assertEqual(before,self.session.archive.report(task['id'],1)['content'])
         self.assertEqual(done['ledger']['used']['model_calls'],0)

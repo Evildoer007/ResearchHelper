@@ -152,3 +152,81 @@ def test_chain_route_does_not_capture_tasks_it_cannot_answer(tmp_path, question)
         assert not merely or merely[0] != 'industry_chain'
     finally:
         online.close_runtime()
+
+
+def test_cross_market_chain_keeps_domestic_evidence_and_names_missing_comparison(tmp_path):
+    comparison = '比较中国与日本动力电池市场份额'
+    question = '研究2026年上半年锂电产业链的供需、价格传导和主要风险，同时' + comparison + '。'
+    runtime = ResearchAgent(ResearchArchive(tmp_path), ROOT, offline=False, draft_first=True)
+    fetch, requests = provider()
+    try:
+        with (patch('researchhelper.engine.now', return_value=CUTOFF),
+              patch('researchhelper.source_transport.official_html', side_effect=fetch),
+              patch('socket.socket.connect', side_effect=AssertionError('external network'))):
+            task = runtime.create(question, research_mode='current')
+            assert direct_readout(task) is None
+            assert direct_readout(task, policy_without_model=True)[0] == 'industry_chain_inputs'
+            result = runtime.start(task['id'])
+        assert len(requests) == 6 and result['ledger']['used']['model_calls'] == 0
+        assert result['status'] == '部分完成' and result['questions'][0]['status'] != '已回答'
+        assert any(comparison in gap for gap in result['gaps'])
+        assert any(comparison in gap for gap in result['draft_report']['readout_gaps'])
+        assert any(row.get('field') == 'battery_output' or row.get('locator', {}).get('kind') ==
+                   'miit_industry_bulletin_cell' for row in result['draft_report']['facts'])
+        assert not verified_chain_answer(result, result['draft_report'])
+        content = runtime.archive.report(result['id'], result['version'])['content']
+        for profile in ('standard', 'detailed'):
+            main = html.document_fromstring(design(content, ROOT, profile=profile)['html']).find('.//main')
+            text = main.text_content()
+            assert '本报告覆盖中国锂电产业链' in text and '成本传导' in text
+            assert comparison not in text and '仍需独立取证' not in text
+    finally:
+        runtime.close_runtime()
+
+
+def test_model_planning_receives_domestic_bulletins_for_mixed_chain_question(tmp_path):
+    from researchhelper.draft_workflow import _acquire_natural_draft
+    from unittest.mock import Mock
+
+    runtime = ResearchAgent(ResearchArchive(tmp_path), ROOT, offline=True, draft_first=True)
+    try:
+        with patch('researchhelper.engine.now', return_value=CUTOFF):
+            task = runtime.create(QUESTION + '另外比较中日市场份额。', research_mode='current')
+        task['run_mode'] = 'model'
+        calls = []
+        with (patch('researchhelper.draft_workflow._acquire_industry_chain',
+                    side_effect=lambda engine, task, scope: calls.append(scope['uncovered'])),
+              patch('researchhelper.draft_workflow._acquire_planned',
+                    side_effect=lambda engine, task: calls.append('plan'))):
+            _acquire_natural_draft(Mock(offline=False), task)
+        assert calls == [['比较中日市场份额'], 'plan']
+    finally:
+        runtime.close_runtime()
+
+
+def test_host_acquisition_keeps_mixed_chain_open_for_analysis(tmp_path):
+    runtime = ResearchAgent(ResearchArchive(tmp_path), ROOT, offline=False, draft_first=True)
+    fetch, requests = provider()
+    try:
+        with (patch('researchhelper.engine.now', return_value=CUTOFF),
+              patch('researchhelper.source_transport.official_html', side_effect=fetch),
+              patch('socket.socket.connect', side_effect=AssertionError('external network'))):
+            task = runtime.create(QUESTION + '另比较中日市场份额。', research_mode='current')
+            prepared = runtime.start(task['id'], host_result={'draft_report': None, 'data_requests': []},
+                                     defer_delivery=True)
+        assert len(requests) == 6 and prepared['ledger']['used']['model_calls'] == 0
+        assert prepared['status'] == '待开始' and prepared['host_checkpoint'] and not prepared.get('delivery')
+        assert any(row['locator'].get('kind') == 'miit_industry_bulletin_cell' for row in prepared['draft_observations'])
+    finally:
+        runtime.close_runtime()
+
+
+def test_single_domestic_chain_request_keeps_direct_readout(tmp_path):
+    runtime = ResearchAgent(ResearchArchive(tmp_path), ROOT, offline=True, draft_first=True)
+    try:
+        with patch('researchhelper.engine.now', return_value=CUTOFF):
+            task = runtime.create('请梳理2026年上半年国内锂电池产业链供求格局、成本传导和潜在风险。',
+                                  research_mode='current')
+        assert direct_readout(task)[0] == 'industry_chain'
+    finally:
+        runtime.close_runtime()

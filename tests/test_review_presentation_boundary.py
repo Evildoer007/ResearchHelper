@@ -1,30 +1,19 @@
-"""Actual retained review inputs, never a replayed or approved live study."""
+"""Review presentation over a synthetic source-backed checkpoint."""
 import copy
-import hashlib
 import json
-from pathlib import Path
 import socket
 import unittest
 from unittest.mock import patch
 
+from tests.dependency_financial_fixture import dependency_task
 from researchhelper import argument_support as support
 from researchhelper.contracts import ContractError
-
-ROOT = Path(__file__).resolve().parents[1]
-STUDY = ROOT / 'result/acceptance/one-sentence-research-tqtuu8a1/task.json'
-
 
 class ReviewPresentationBoundaryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original_hash = hashlib.sha256(STUDY.read_bytes()).hexdigest()
-        cls.saved = json.loads(STUDY.read_text())
+        cls.saved = dependency_task(synthesis=True)
         cls.proposal = cls.saved['argument_support_reviews'][0]['proposal']
-
-    @classmethod
-    def tearDownClass(cls):
-        if hashlib.sha256(STUDY.read_bytes()).hexdigest() != cls.original_hash:
-            raise AssertionError('Retained failed task changed')
 
     def setUp(self):
         self.task = dict(self.saved, argument_context_version=2)

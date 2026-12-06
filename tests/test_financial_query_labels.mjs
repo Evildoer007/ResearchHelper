@@ -42,6 +42,16 @@ test('official fund and index records expose useful source names',()=>{
   assert.equal(label({kind:'api',source:'official',operation:'index_file',snapshot:{role:'weights'}}),'中证指数成分权重');
   assert.equal(label({kind:'api',source:'official',operation:'index_file',snapshot:{role:'members'}}),'中证指数成分名单');
 });
+test('exchange stock daily records use market labels and market grouping',()=>{
+  for(const [ts_code,name] of [['600000.SH','上交所个股日行情'],['000001.SZ','深交所个股日行情']]){
+    const record={kind:'api',source:'official',operation:'stock_daily_quotes',parameters:{ts_code}};
+    assert.equal(label(record),name);
+    assert.equal(context.window.RHResearchData.dataCategory({},record),'market');
+  }
+  const hkex={kind:'api',source:'official',operation:'hkex_mainboard_day_close'};
+  assert.equal(label(hkex),'香港交易所主板日报');
+  assert.equal(context.window.RHResearchData.dataCategory({},hkex),'market');
+});
 test('economic discovery remains distinct from observation data',()=>{
   assert.equal(label({kind:'api',source:'ifind',operation:'search_edb'}),'iFinD 指标目录');
   assert.equal(label({kind:'api',source:'ifind',operation:'edb_service'}),'iFinD 经济数据');

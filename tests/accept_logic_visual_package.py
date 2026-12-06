@@ -95,7 +95,7 @@ def seed_copy(archive,task,content,resources,marker=None):
     """Seed a clearly synthetic saved-report fixture, not a data-acquisition test."""
     from copy import deepcopy
     from researchhelper.drafts import source_binding
-    from researchhelper.reports import compose,render
+    from researchhelper.reports import compose,render,stage_pending_html
     task=archive.get(task['id']);task['synthetic']=True
     task['source_records']=deepcopy(content['source_records']);task['materials']=deepcopy(content.get('materials',[]))
     for record in task['source_records']+task['materials']:
@@ -104,7 +104,7 @@ def seed_copy(archive,task,content,resources,marker=None):
     task['draft_report']['origin']='retained_report_fixture';task['gaps']=['离线呈现回放，不代表新增研究或下载。']
     task=archive.save(task);frozen=compose(task);text=render(frozen,resources)
     if marker:text+='<!-- '+marker+' -->'
-    task['pending_html']=text;task=archive.save(task)
+    task['pending_content']=frozen;stage_pending_html(task,text);task=archive.save(task)
     return archive.deliver(task,frozen,text)
 
 

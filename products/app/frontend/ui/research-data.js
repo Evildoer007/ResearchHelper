@@ -110,13 +110,36 @@ function knowledgeEntries(task,logic){
 }
 function reportConditions(draft){
  if(!draft||!Array.isArray(draft.logics))return [];
+ const kinds=['treasury_event_move','treasury_curve_shift','event_close_return','event_market_spread'];
  return draft.logics.flatMap((logic,index)=>{
   if(!logic||typeof logic.title!=='string')return [];
   const premise=typeof logic.argument?.condition==='string'?logic.argument.condition.trim():'';
   const proposed=draft.tracking_version===1?logic.tracking:null;
   const rule=validTrackingRule(proposed)?proposed:null;
-  return premise||rule?[{logic_index:index+1,title:logic.title,condition:premise,tracking:rule}]:[];
+  const payoffs=logic.payoff_condition_version===1?validPayoffTests(logic.payoff_tests):[];
+  const bound=payoffs.every(test=>{
+   const calculation=list(draft.calculations).find(item=>item.id===test.calculation_ref);
+   return list(logic.calculation_refs).includes(test.calculation_ref)&&kinds.includes(calculation?.comparison_kind)
+    &&calculation.label===test.indicator&&JSON.stringify(calculation.data_refs)===JSON.stringify(test.data_refs)
+    &&!test.data_refs.some(ref=>list(logic.off_scope_data_refs).includes(ref));
+  })?payoffs:[];
+  if(!premise&&!rule&&!bound.length)return [];
+  const result={logic_index:index+1,title:logic.title,condition:premise,tracking:rule};
+  if(bound.length)result.payoff_tests=bound;
+  return [result];
  });
+}
+function validPayoffTests(rows){
+ const textFields=['position','window','calculation_ref','indicator'];
+ return Array.isArray(rows)&&rows.every(row=>object(row)&&Object.keys(row).length===6
+  &&textFields.every(key=>typeof row[key]==='string'&&row[key].trim())&&['positive','negative'].includes(row.favorable_sign)
+  &&Array.isArray(row.data_refs)&&row.data_refs.length&&row.data_refs.every(ref=>typeof ref==='string'&&ref.trim()))
+  ?rows:[];
+}
+function payoffConditionText(rule){
+ const positive=rule.favorable_sign==='positive';
+ return rule.position+'在'+rule.window+'按同一口径观察，'+rule.indicator
+  +(positive?'为正支持该方向，为零或负':'为负支持该方向，为零或正')+'则该方向未兑现。';
 }
 function validTrackingRule(rule){
  const required=['indicator','source','window','condition'];
@@ -212,18 +235,39 @@ const dataCategories=Object.freeze([
  ['market','行情'],['financial','财务'],['valuation','估值'],['fund','基金与指数'],
  ['industry','行业'],['macro','宏观'],['documents','公告与材料'],
 ]);
+const officialRateFamilies=[
+ {operation:'lpr_history',field:'lpr_quote',codes:['LPR1Y','LPR5Y'],label:'贷款市场报价利率'},
+ {operation:'fed_h15_treasury_yields',field:'treasury_yield',codes:['DGS2','DGS10'],label:'美国国债收益率'},
+];
+function rateFamily(fact,record){
+ if((record||fact)?.source!=='official')return;
+ return officialRateFamilies.find(family=>(!record||record.operation===family.operation)
+  &&fact?.field===family.field&&family.codes.includes(fact.code));
+}
+function officialReleaseCategory(fact,record){
+ if(record?.source!=='official'||record.operation!=='release_original')return;
+ const kind=(fact?.locator||fact?.record_locator)?.kind;
+ if(kind==='nbs_monthly_bulletin_cell'&&fact.field?.startsWith('nbs_'))return 'macro';
+ if(kind==='etf_interim_report_cell'&&fact.field?.startsWith('etf_reported_'))return 'fund';
+}
 function dataCategory(fact,record){
  const field=String(fact?.field||fact?.record_locator?.field||'').toLowerCase(),operation=record?.operation;
+ const releaseCategory=officialReleaseCategory(fact,record);
+ if(releaseCategory)return releaseCategory;
+ if(record?.source==='official'){
+  if(officialRateFamilies.some(family=>family.operation===operation))return 'macro';
+  if(operation==='nfra_bank_statistics')return 'industry';
+ }
  if(/^(?:pe(?:_|$)|pb(?:_|$)|ps(?:_|$)|ths_(?:pe|pb|ps)_)/.test(field)||field==='market_cap')return 'valuation';
  if(financialFields.has(field)||/^ths_(?:revenue|np_|ncf_|gross|roe|total_assets|total_liab|operating_cost)/.test(field))return 'financial';
  if(/^(?:weight|unit_nav|nav|ths_unit_nvnf_fund|fund_share|management_fee|custody_fee|etf_exchange_nav)$/.test(field)
     ||['index_file','index_profile','index_catalog','etf_pcf','etf_nav_history','fund_nav','index_weight'].includes(operation))return 'fund';
  if(/^(?:close|latest|minute_close|open|high|low|volume|vol|amount|pct_chg|turnover_rate)$/.test(field))return 'market';
- if(fact?.economic_context||['edb_service','search_edb','macro','nbs_series'].includes(operation))return 'macro';
+ if((!record&&rateFamily(fact,record))||fact?.economic_context||['edb_service','search_edb','macro','nbs_series'].includes(operation))return 'macro';
  if(['income','cashflow','balancesheet'].includes(operation))return 'financial';
  if(['smart_stock_picking','industry_classification','index_member'].includes(operation))return 'industry';
- if(['cmd_history_quotation','real_time_quotation','high_frequency','daily','fund_daily','daily_basic','etf_daily_quotes',
-    'hsi_close_history','mainland_index_close_history'].includes(operation))return 'market';
+ if(['cmd_history_quotation','real_time_quotation','high_frequency','daily','fund_daily','daily_basic','etf_daily_quotes','stock_daily_quotes',
+    'hkex_mainboard_day_close','hsi_close_history','mainland_index_close_history'].includes(operation))return 'market';
  return 'documents';
 }
 function requestedFields(record){
@@ -269,7 +313,8 @@ function groups(items,task){
   const category=dataCategory(item.fact,record);
   const rank=dataCategories.findIndex(([key])=>key===category),label=dataCategories[rank][1];
   const name=composition?'指数成分':category==='financial'?'财务对照':category==='fund'&&['unit_nav','ths_unit_nvnf_fund'].includes(item.fact.field)?'基金净值':label;
-  const object=composition?record.snapshot?.parsed?.index_code||record.snapshot?.index_code||'':item.fact.code||'';
+  const object=composition?record.snapshot?.parsed?.index_code||record.snapshot?.index_code||'':
+   rateFamily(item.fact,record)?.label||item.fact.code||'';
   const key=JSON.stringify([category,name,object,item.kind,composition?record.id:'']);
   if(!output.has(key))output.set(key,{category,name,rank,object,kind:item.kind,composition,items:[]});
   output.get(key).items.push({...item,requestStatement:requestedStatement(item,record),market:marketRequest(item,record)});
@@ -372,17 +417,24 @@ function sourceNotes(items,task,ctx){
 function recentReadings(group,task,ctx){
  const {esc}=ctx;
  if(group.composition)return '<p class="source-reading-range">'+group.items.length+'只成分</p>';
+ const rows=[...matrixRows(group).values()];
+ const periods=new Set(group.items.map(item=>dateKey(item.period)));
+ const paired=periods.size===2&&!periods.has('期间未记录')&&rows.some(row=>{
+  const values=row.items.filter(numeric);
+  return values.length===2&&dateKey(values[0].period)!==dateKey(values[1].period);
+ });
+ if(periods.size===1||paired)return '';
  const readings=[];
- for(const row of matrixRows(group).values()){
+ for(const row of rows){
   const points=row.items.filter(numeric);
-  const last=points.map(item=>dateKey(item.period)).sort().at(-1);
+  const dated=points.map(item=>dateKey(item.period)).filter(period=>period!=='期间未记录');
+  const last=dated.sort().at(-1)??'期间未记录';
   const mostRecent=points.filter(item=>dateKey(item.period)===last);
   if(mostRecent.length!==1)continue;
   const item=mostRecent[0];
-  const periods=points.map(point=>dateKey(point.period)).sort();
   readings.push('<li><div><strong>'+esc(row.label)+'</strong>'+(row.scopeLabel?'<span>'+esc(row.scopeLabel)+'</span>':'')
    +'</div><div class="source-reading-value">'+cell(item,task,ctx)+'<span>'+esc(unitText(item.unit))+'</span></div><time>'
-   +esc(periods[0]===last?last:periods[0]+' – '+last)+'</time></li>');
+   +esc(last)+'</time></li>');
  }
  return readings.length?'<ul class="source-readings">'+readings.join('')+'</ul>':'';
 }
@@ -470,7 +522,8 @@ function sourceCatalog(task,items,ctx){
   const key=record.kind==='api'?JSON.stringify([record.operation,operation,title,[...labels].sort()]):record.id;
   // Operational lookups belong in the run history unless the research uses them.
   const diagnostic=record.kind==='api'&&record.source==='ifind'&&diagnosticOperations.has(record.operation)&&!used.length&&!linked;
-  const category=record.kind!=='api'?'documents':used.length?dataCategory(used[0].fact,record):
+  const structuredCategory=used.map(item=>officialReleaseCategory(item.fact,record)).find(Boolean);
+  const category=record.kind!=='api'?structuredCategory||'documents':used.length?dataCategory(used[0].fact,record):
    dataCategory({field:requestedFields(record)[0]},record);
   if(!diagnostic&&!sections.has(category))sections.set(category,new Map());
   const catalog=diagnostic?diagnostics:sections.get(category);
@@ -488,5 +541,5 @@ function sourceCatalog(task,items,ctx){
  return {sections:new Map([...sections].map(([category,catalog])=>[category,catalogHTML(catalog)])),
   diagnostics:diagnostics.size?'<section class="desk-block source-diagnostics"><h3>接口记录</h3>'+catalogHTML(diagnostics)+'</section>':''};
 }
-global.RHResearchData=Object.freeze({list,scope,paper,researchGaps,reportCheckpoint,taskStatus,draftDataRefs,draftFacts,draftEvidence,draftExcerpts,draftExcerptHTML,binding,knowledgeEntries,validTrackingRule,reportConditions,summary,records,observations,numeric,groups,grid,cell,number,seriesData,calcButton,sourceNotes,sourceCitation,sourceCatalog,unitText,providerName,dataCategories,dataCategory,categoryNeeds,recentReadings});
+global.RHResearchData=Object.freeze({list,scope,paper,researchGaps,reportCheckpoint,taskStatus,draftDataRefs,draftFacts,draftEvidence,draftExcerpts,draftExcerptHTML,binding,knowledgeEntries,validTrackingRule,validPayoffTests,payoffConditionText,reportConditions,summary,records,observations,numeric,groups,grid,cell,number,seriesData,calcButton,sourceNotes,sourceCitation,sourceCatalog,unitText,providerName,dataCategories,dataCategory,categoryNeeds,recentReadings});
 })(window);

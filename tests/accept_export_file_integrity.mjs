@@ -49,7 +49,14 @@ try{
   await page.locator('[data-mode-switch] [data-mode=desk]').click();
   await page.locator('#view-3').click();
   await page.waitForFunction(()=>reportReader.isReady(document.querySelector('#report-frame')));
-  const button=page.locator('#content [data-action=export]');
+  const exportMenu=page.locator('#content .report-export-toggle');
+  const formatItem=format=>page.locator('#content [data-export-format="'+format+'"]');
+  const legacy=options.baseline&&!await exportMenu.isVisible();
+  const button=legacy?page.locator('#content [data-action=export]'):formatItem('html');
+  async function chooseHTML(){
+    if(!legacy)await exportMenu.click();
+    await button.click();
+  }
   const reportEndpoint='**/api/export';
   let downloads=0;
   page.on('download',()=>downloads++);
@@ -71,7 +78,7 @@ try{
         }catch(error){arrived(error)}
       };
       await page.route(reportEndpoint,handler,{times:1});
-      await button.click();
+      await chooseHTML();
       let timeout;
       const failure=await Promise.race([ready,new Promise(resolve=>{
         timeout=setTimeout(()=>resolve(Error('Delayed export did not reach the server')),15000);
@@ -90,7 +97,7 @@ try{
       check('returning to the same report releases the previous export button',await button.isEnabled());
       const fresh=page.waitForEvent('download',{timeout:5000});
       const response=page.waitForResponse(response=>response.url()===base.origin+'/api/export'&&response.ok());
-      await button.click();
+      await chooseHTML();
       const saved=await fresh,receipt=await (await response).json();
       check('a new click exports the matching file before the old response is released',
         saved.suggestedFilename()===receipt.filename&&hash(await readFile(await saved.path()))===receipt.sha256);
@@ -123,26 +130,42 @@ try{
             detail:{operation_id:message.operation_id,status:'saved',name:message.name}})));
         }}}};
       });
-      await button.click();
+      await chooseHTML();
       await page.waitForFunction(()=>window.__exportDigestPending);
       await chat.click();await desk.click();await reportReady();
       await page.evaluate(()=>{window.__restoreExportDigest();window.__releaseExportDigest()});
       await page.waitForTimeout(180);
       check('leaving during file validation cannot open the native save panel',
         await page.evaluate(()=>window.__nativeSaves.length)===0&&await button.isEnabled());
-      await button.click();
+      await chooseHTML();
       await page.waitForFunction(()=>window.__nativeSaves.length===1&&!document.querySelector('[data-action=export]').disabled);
       check('the new selection can still hand verified bytes to the native save bridge',
         await page.evaluate(()=>window.__nativeSaves[0].text.includes('rh-publication-document')));
 
       const heldProfile=await delayExport();
       await page.locator('[data-report-profile=detailed]').click();await reportReady();
+      check('changing the report profile explains why the pending export was cancelled',
+        await page.locator('#notice').textContent()==='报告或图表方案已切换，导出已取消');
       await page.locator('[data-report-profile=standard]').click();await reportReady();
       check('changing and restoring the report profile releases its toolbar',await button.isEnabled());
       heldProfile();
       await page.waitForTimeout(180);
       check('restoring the original profile cannot save the earlier request',
         await page.evaluate(()=>window.__nativeSaves.length)===1);
+
+      const detailedPreview=url=>/\/api\/tasks\/[^/]+\/report\/\d+$/.test(url.pathname)&&url.searchParams.get('profile')==='detailed';
+      await page.route(detailedPreview,route=>route.fulfill({status:500,json:{error:'preview unavailable'}}),{times:1});
+      await page.locator('[data-report-profile=detailed]').click();
+      await page.waitForFunction(()=>document.querySelector('#report-reader-state').dataset.state==='error');
+      const failedFrame=await frame.elementHandle();
+      const heldPreview=await delayExport();
+      await page.locator('[data-action=retry-report]').click();await reportReady();
+      check('retry recreates the detailed preview without switching edition or profile',
+        await failedFrame.evaluate(node=>!node.isConnected)&&await page.locator('[data-report-profile=detailed]').getAttribute('aria-pressed')==='true');
+      heldPreview();
+      await page.waitForFunction(()=>window.__nativeSaves.length===2&&!document.querySelector('[data-action=export]').disabled);
+      check('the delayed verified detailed report saves once across preview replacement',
+        await page.evaluate(()=>new DOMParser().parseFromString(window.__nativeSaves[1].text,'text/html').body.dataset.reportVariant==='detailed'));
 
       await page.evaluate(()=>{
         const original=window.setTimeout.bind(window);
@@ -154,14 +177,14 @@ try{
       await page.route(reportEndpoint,route=>{requestSeen();return new Promise(resolve=>{
         setTimeout(()=>{void route.abort().catch(()=>{});resolve()},1000);
       })},{times:1});
-      await button.click();
+      await chooseHTML();
       await Promise.all([seen,page.waitForFunction(()=>document.querySelector('#notice').textContent==='报告转换超时，请重新导出')]);
       await page.evaluate(()=>window.__restoreExportTimers());
       check('a stalled local response releases export with a retry message',await button.isEnabled());
-      await button.click();
-      await page.waitForFunction(()=>window.__nativeSaves.length===2&&!document.querySelector('[data-action=export]').disabled);
+      await chooseHTML();
+      await page.waitForFunction(()=>window.__nativeSaves.length===3&&!document.querySelector('[data-action=export]').disabled);
       check('retry after the conversion deadline reaches the native save bridge once',
-        await page.evaluate(()=>window.__nativeSaves[1].text===window.__nativeSaves[0].text));
+        await page.evaluate(()=>window.__nativeSaves[2].text===window.__nativeSaves[1].text));
     }
     check('only local requests and no script errors',record.externalRequests===0&&record.errors.length===0);
   }else{
@@ -184,10 +207,11 @@ try{
     return {filename:downloaded.suggestedFilename(),bytes:await readFile(await downloaded.path())};
   };
   if(options.baseline){
+    if(!legacy)await exportMenu.click();
     const received=await download(button);
     check('before fix, changed export bytes reached a real download',hash(received.bytes)!==goodReceipt.sha256);
   }else{
-    await button.click();
+    await chooseHTML();
     await refusal('导出文件指纹校验失败');
     check('altered export bytes never reach download and the button can retry',downloads===0&&await button.isEnabled());
   }
@@ -201,20 +225,19 @@ try{
       ['visual_profile',null,'导出响应与当前图表方案不一致'],
     ]){
       await page.route(reportEndpoint,route=>route.fulfill({json:{...goodReceipt,[field]:value}}));
-      await button.click();
+      await chooseHTML();
       await refusal(error);
       check('wrong '+field+' never reaches download',downloads===0&&await button.isEnabled());
       await page.unroute(reportEndpoint);
     }
     for(const format of ['html','pdf','docx','xlsx','csv']){
-      await page.evaluate(format=>{document.querySelector('#report-format').value=format},format);
+      await exportMenu.click();
       const receiving=page.waitForResponse(row=>row.url()===base.origin+'/api/export');
-      const file=await download(button),receipt=await (await receiving).json();
+      const file=await download(formatItem(format)),receipt=await (await receiving).json();
       check(format+' saves exactly the verified bytes and name',
         receipt.format===format&&file.filename===receipt.filename&&hash(file.bytes)===receipt.sha256);
     }
     await page.evaluate(()=>{
-      document.querySelector('#report-format').value='html';
       const original=crypto.subtle.digest.bind(crypto.subtle);
       const gate=new Promise(resolve=>window.__releaseExportDigest=resolve);
       crypto.subtle.digest=async (...args)=>{
@@ -223,14 +246,18 @@ try{
       window.__restoreExportDigest=()=>{crypto.subtle.digest=original};
     });
     const before=downloads;
-    await button.click();
+    const waiting=page.waitForEvent('download');
+    await chooseHTML();
     await page.waitForFunction(()=>window.__exportDigestPending);
+    await exportMenu.click();
+    check('another format cannot replace the export during hash verification',await formatItem('pdf').isDisabled());
     await page.evaluate(()=>{
-      document.querySelector('#report-format').value='pdf';
       window.__restoreExportDigest();window.__releaseExportDigest();
     });
-    await refusal('研究或导出选择已变化，请重新导出');
-    check('changing format during hash verification cancels the previous file',downloads===before&&await button.isEnabled());
+    const finished=await waiting;
+    await page.waitForFunction(()=>!document.querySelector('[data-export-format="pdf"]').disabled);
+    check('the chosen HTML format finishes once and then releases the menu',downloads===before+1&&finished.suggestedFilename().endsWith('.html'));
+    await page.keyboard.press('Escape');
   }
 
   const zip=await context.request.get(new URL('/api/tasks/'+task.id+'/backup-package',base).href);

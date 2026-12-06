@@ -20,12 +20,12 @@ test('retained originals keep the source field and row without modifying the sna
   const record={kind:'api',source:'ifind',operation:'edb_service',snapshot:{errorcode:0,tables:[
    {id:['M002826730'],time:['2026-09-30','2026-08-31','2026-07-31'],value:['0.90',0,null],rtime:['2026-10-14 09:31:18','2026-09-09 09:31:29','2026-08-09 09:31:21'],index_name:['CPI:当月同比','CPI:当月同比','CPI:当月同比']}
   ]}};
-  const mount=async (value=record,locator={})=>{
-   await page.evaluate(({record,locator})=>{
+  const mount=async (value=record,locator={},options={})=>{
+   await page.evaluate(({record,locator,options})=>{
     window.retainedOriginal=structuredClone(record);
     window.originalFingerprint=JSON.stringify(record);
-    window.RHSourceViewer.mount(document.querySelector('#source'),{record:window.retainedOriginal,version:1,locator});
-   },{record:value,locator});
+    window.RHSourceViewer.mount(document.querySelector('#source'),{record:window.retainedOriginal,version:1,locator,...options});
+   },{record:value,locator,options});
   };
   const fields=()=>page.locator('.source-api-fields').innerText();
   await t.test('singleton ID and literal columns display as rows',async()=>{
@@ -97,6 +97,91 @@ test('retained originals keep the source field and row without modifying the sna
    assert.match(await page.locator('.source-api-feedback').textContent(),/来源定位无效/);
    assert.equal(await quoteFields.count(),0);
   });
+  await t.test('individual stock close uses the verified compact workspace view',async()=>{
+   const operation='stock_daily_quotes',code='600000.SH',day='2026-12-03',close='10.3500';
+   const verifiedStockQuote='d'.repeat(64),rows=[
+    {row:0,day:'2026-12-02',close:null,turnover:'0'},{row:1,day,close,turnover:'547112969'}];
+   const record={kind:'api',source:'official',operation,parameters:{ts_code:code},snapshot:{code,operation,
+    response_sha256:verifiedStockQuote,rows}};
+   const locator={kind:'exchange_stock_close_cell',table:0,row:1,field:'close'};
+   const observation={code,period:day,field:'close',unit:'元/股',raw_token:close};
+   await mount(record,locator,{observation,verifiedStockQuote});
+   assert.equal(await quoteFields.innerText(),close);
+   assert.match(await fields(),/收盘价（元.股）/);
+   assert.match(await fields(),/2026-12-03/);
+   await page.locator('[data-source-row=previous]').click();
+   assert.match(await fields(),/null/);
+   assert.equal(await quoteFields.count(),0);
+   for(const [source,location,fact] of [[record,{...locator,row:0},observation],[record,locator,{...observation,unit:'元/份'}],
+    [record,locator,{...observation,raw_token:'10.26'}]]) {
+    await mount(source,location,{observation:fact,verifiedStockQuote});
+    assert.equal(await quoteFields.count(),0);
+    assert.match(await page.locator('.source-api-feedback').textContent(),/来源定位无效/);
+   }
+   for(const hash of [undefined,'c'.repeat(64)]){
+    await mount(record,locator,{observation,verifiedStockQuote:hash});
+    assert.equal(await quoteFields.count(),0);
+    assert.equal(await page.locator('[data-source-browse]').count(),0);
+    assert.match(await page.locator('.source-api-feedback').textContent(),/来源定位无效/);
+   }
+  });
+  await t.test('official LPR reads the literal tenor and publication date from the retained response',async()=>{
+   const params={start:'2026-09-01',end:'2026-10-31'};
+   const original={head:{rep_code:'200'},data:{startDateCN:params.start,endDateCN:params.end,baseCurveCfgList:['1Y','5Y']},
+    records:[{showDateCN:'2026-10-20','1Y':'3.00','5Y':'3.50'},{showDateCN:'2026-09-20','1Y':'3.01','5Y':'3.51'}]};
+   const lpr={kind:'api',source:'official',operation:'lpr_history',parameters:params,snapshot:{original_text:JSON.stringify(original)}};
+   for(const [row,field] of [[1,'1Y'],[0,'5Y']]){
+    await mount(lpr,{kind:'lpr_quote',row,field});
+    assert.equal(await page.locator('.source-field-target th').getAttribute('title'),field);
+    assert.equal(await page.locator('.source-field-target td').textContent(),original.records[row][field]);
+    assert.ok((await fields()).includes(original.records[row].showDateCN));
+   }
+   for(const locator of [{kind:'lpr_quote',row:2,field:'5Y'},{kind:'lpr_quote',row:0,field:'showDateCN'},
+                         {kind:'other',row:0,field:'1Y'}]){
+    await mount(lpr,locator);
+    assert.equal(await page.locator('.source-field-target').count(),0);
+   }
+  });
+  await t.test('Hong Kong daily quotes locate the original code, day and currency without the full file',async()=>{
+   const day='2026-10-29',verifiedHkexQuote='e'.repeat(64),operation='hkex_mainboard_day_close';
+   const row={table:0,row:90,code:'00700.HK',date:day,currency:'HKD',close:'377.60'};
+   const record={kind:'api',source:'official',operation,parameters:{day,codes:[row.code],currency:'HKD'},
+     snapshot:{day,original_sha256:verifiedHkexQuote,rows:[row]}};
+   const locator={table:0,row:90,field:'close'},observation={code:row.code,period:day,field:'close',
+     unit:'港元',currency:'HKD',raw_value:row.close};
+   await mount(record,locator,{verifiedHkexQuote,observation});
+   assert.equal(await quoteFields.innerText(),'377.60');
+   assert.match(await fields(),/00700\.HK[\s\S]*2026-10-29[\s\S]*HKD[\s\S]*港元/);
+   assert.equal(await page.locator('[data-source-row]:visible').count(),0);
+   await mount(record,{...locator,field:'currency'},{verifiedHkexQuote,observation});
+   assert.equal(await quoteFields.innerText(),'HKD');
+   for(const [position,fact] of [[{...locator,row:0},observation],[{...locator,table:1},observation],
+     [locator,{...observation,code:'02800.HK'}],[locator,{...observation,period:'2026-10-28'}],
+     [locator,{...observation,currency:'CNY'}],[locator,{...observation,raw_value:'377.00'}]]){
+    await mount(record,position,{verifiedHkexQuote,observation:fact});
+    assert.equal(await quoteFields.count(),0);
+   }
+   for(const hash of [undefined,'a'.repeat(64)]){
+    await mount(record,locator,{verifiedHkexQuote:hash,observation});
+    assert.equal(await quoteFields.count(),0);
+    assert.match(await page.locator('.source-api-summary').innerText(),/无法核对原值/);
+   }
+   const second={...row,code:'02800.HK',row:102,close:'23.90'};
+   const multi={...record,parameters:{...record.parameters,codes:[row.code,second.code]},
+    snapshot:{...record.snapshot,rows:[row,second]}};
+   await mount(multi,{...locator,row:second.row},{verifiedHkexQuote});
+   assert.equal(await quoteFields.innerText(),second.close);
+   await page.locator('[data-source-row=previous]').click();
+   assert.match(await fields(),/377\.60/);
+   assert.equal(await quoteFields.count(),0);
+   const cny={...record,parameters:{day,codes:[row.code],currency:'CNY'},
+    snapshot:{...record.snapshot,rows:[{...row,currency:'CNY'}]}};
+   await mount(cny,locator,{verifiedHkexQuote,observation:{...observation,currency:'RMB',unit:'人民币元'}});
+   assert.match(await fields(),/CNY[\s\S]*人民币元/);
+   assert.equal(await quoteFields.innerText(),row.close);
+   await mount({...record,snapshot:{...record.snapshot,rows:[]}},{},{verifiedHkexQuote});
+   assert.match(await page.locator('.source-api-summary').innerText(),/无所问币种的有效收盘/);
+  });
   await t.test('event source viewer locates a close by the original table and row',async()=>{
    const prices={kind:'api',source:'official',operation:'hsi_close_history',snapshot:{rows:[
     {table:0,row:80,code:'HSTECH.HI',date:'2026-10-28',close:'5321.17'},
@@ -107,6 +192,53 @@ test('retained originals keep the source field and row without modifying the sna
    assert.match(await fields(),/HSI\.HI/);
    await mount(prices,{table:0,row:79,field:'close'});
    assert.match(await page.locator('.source-api-feedback').textContent(),/来源定位无效/);
+  });
+  await t.test('Treasury observations bind CSV line, series, date and literal rate',async()=>{
+   const snapshot={url:'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2%2CDGS10&cosd=2025-12-08&coed=2025-12-10',
+    original_text:'observation_date,DGS2,DGS10\n2025-12-05,3.58,4.13\n2025-12-08,.,4.12\n2025-12-09,3.61,4.18\n'};
+   const rates={kind:'api',source:'official',operation:'fed_h15_treasury_yields',parameters:{series:['DGS2','DGS10'],start:'2025-12-08',end:'2025-12-10'},snapshot};
+   const loc={kind:'treasury_yield',row:3,field:'DGS2'},obs={field:'treasury_yield',code:'DGS2',period:'2025-12-09',raw_value:'3.61',unit:'%'};
+   await mount(rates,loc,{observation:obs});assert.equal(await quoteFields.textContent(),'3.61');
+   for(const [l,o] of [[{...loc,field:'DGS10'},obs],[{...loc,row:2},undefined],[loc,{...obs,period:'2025-12-08'}],[loc,{...obs,raw_value:'3.60'}]]){
+    await mount(rates,l,{observation:o});assert.equal(await quoteFields.count(),0);
+   }
+  });
+  await t.test('NFRA locates only a signed-off workbook cell for the displayed quarter',async()=>{
+   const hash='a'.repeat(64),field='bank_sector_net_interest_margin';
+   const rec={kind:'api',source:'official',operation:'nfra_bank_statistics',parameters:{stage:'table'},snapshot:{original_sha256:hash}};
+   const cell={field,sheet:'商业银行季度',row:31,column:4,period:'2026-09-30',raw_ratio:'0.01413',raw_value:'1.41300',unit:'%'};
+   const proof={original_sha256:hash,cells:[cell]},loc={kind:field,sheet:cell.sheet,row:31,column:4,raw_ratio:cell.raw_ratio};
+   await mount(rec,{}, {verifiedWorkbook:proof});assert.match(await fields(),/0\.01413/);
+   await mount(rec,loc,{verifiedWorkbook:proof,observation:cell});assert.equal(await quoteFields.textContent(),'1.41300');
+   for(const [l,v,o] of [[loc,undefined,cell],[loc,{...proof,original_sha256:'b'.repeat(64)},cell],[{...loc,column:3},proof,cell],
+     [{...loc,raw_ratio:'0.01414'},proof,cell],[loc,proof,{...cell,period:'2026-06-30'}],[loc,{...proof,cells:[cell,cell]},cell]]){
+    await mount(rec,l,{verifiedWorkbook:v,observation:o});assert.equal(await quoteFields.count(),0);
+   }
+  });
+  await t.test('Shanghai index reconciles the original decimal literal and market session',async()=>{
+   const parameters={ts_code:'000300.SH',start:'2026-10-26',end:'2026-10-26'};
+   const row={table:0,row:0,code:'000300.SH',date:parameters.start,close:'4103.5430'};
+   const record={kind:'api',source:'official',operation:'mainland_index_close_history',parameters,
+    snapshot:{url:'https://yunhq.sse.com.cn:32042/v1/sh1/dayk/000300?select=date%2Cclose&begin=-200&end=-1',rows:[row],original_text:'{"code":"000300","kline":[[20261026,4103.5430]]}'}};
+   const loc={table:0,row:0,field:'close'};
+   await mount(record,loc);assert.equal(await quoteFields.textContent(),row.close);
+   for(const snapshot of [{...record.snapshot,rows:[{...row,close:'4103.5400'}]},{...record.snapshot,url:'https://invalid.example/'},
+                           {...record.snapshot,rows:[row,row]}]){
+    await mount({...record,snapshot},loc);assert.equal(await quoteFields.count(),0);
+   }
+   await mount(record,loc,{observation:{period:'2026-10-25'}});assert.equal(await quoteFields.count(),0);
+  });
+  await t.test('NBS locators use the exact source character span and bulletin month',async()=>{
+   const quote='制造业PMI为49.3%',field='manufacturing_pmi',text='😀'+quote+'；'+quote;
+   const material={kind:'material',source:'official',operation:'release_original',snapshot:{official_origin:{title:'2026年10月中国采购经理指数运行情况'},parts:[{locator:'段落1',text}]}};
+   const start=[...text].length-[...quote].length,loc={kind:'nbs_monthly_bulletin_cell',field,part:'段落1',part_index:0,start,end:[...text].length,quote};
+   const observation={period:'2026-10',field:'nbs_'+field};
+   await mount(material,loc,{observation});assert.equal(await page.locator('mark').textContent(),quote);
+   assert.equal(await page.locator('mark').evaluate(m=>m.previousSibling.textContent),'😀'+quote+'；');
+   for(const [l,o] of [[{...loc,start:start-1},observation],[{...loc,part_index:1},observation],[loc,{...observation,period:'2026-09'}],[loc,{...observation,field:'nbs_cpi'}]]){
+    await mount(material,l,{observation:o});assert.equal(await page.locator('mark').count(),0);
+    assert.match(await page.locator('.source-api-feedback').innerText(),/来源定位无效/);
+   }
   });
   await t.test('one-day historical quotation retains scalar string, zero and explicit null',async()=>{
    const single=quote(['2026-10-14'],{close:'107.2500',open:0,low:null});

@@ -1,11 +1,13 @@
 from __future__ import annotations
 from base64 import b64encode
 import gzip
+import hashlib
 import importlib.metadata
 import importlib.util
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +38,28 @@ def embed_file_startup(public):
     index.write_text(html.replace(entry, startup + entry), encoding='utf-8')
 
 
+def copy_report_showcase(target):
+    """Copy the approved publication assets to both offline entry points."""
+    archive = ROOT / 'packaging/demo/examples'
+    if not archive.is_dir():
+        return []
+    records = json.loads((archive / 'catalog.json').read_text(encoding='utf-8'))
+    seen = set()
+    entries = []
+    for record in records:
+        ident = record['id']
+        if not re.fullmatch(r'example-[a-z0-9-]+', ident) or ident in seen:
+            raise RuntimeError('报告案例标识无效')
+        seen.add(ident)
+        data = gzip.decompress((archive / (ident + '.html.gz')).read_bytes())
+        if hashlib.sha256(data).hexdigest() != record['sha256']:
+            raise RuntimeError('报告案例摘要不符')
+        for directory in ('public/reports', 'app/data/reports'):
+            (target / directory / (ident + '.html')).write_bytes(data)
+        entries.append({key: record[key] for key in ('id', 'title', 'category', 'period')})
+    return entries
+
+
 def demo(output=None, *, pdf_renderer=None):
     global OUTPUT
     OUTPUT = Path(output) if output is not None else OUTPUT
@@ -50,6 +74,9 @@ def demo(output=None, *, pdf_renderer=None):
     from researchhelper.research_methods import catalogue as research_method_catalogue
     from researchhelper.report_examples import render_example
     target = OUTPUT / "demo"
+    # The manifest inventories this entire directory. Reusing it could certify files
+    # left over from an earlier release, even when the new inputs exclude them.
+    target.mkdir(parents=True, exist_ok=False)
     copy_tree(ROOT / 'products/app/frontend', target / 'public')
     embed_file_startup(target / 'public')
     copy_report_design(target / 'public', root=ROOT)
@@ -63,7 +90,11 @@ def demo(output=None, *, pdf_renderer=None):
     copy_tree(ROOT / "assets/vendor", target / "assets/vendor")
     notices = copy_browser_notices(target, root=ROOT)
     (target / 'licenses/inventory.json').write_text(json.dumps(notices, indent=2))
-    report_catalogue = json.loads((target / 'app/data/report_catalog.json').read_text(encoding='utf-8'))
+    catalogue_path = target / 'app/data/report_catalog.json'
+    report_catalogue = json.loads(catalogue_path.read_text(encoding='utf-8'))
+    showcase = copy_report_showcase(target)
+    report_catalogue['showcase'] = showcase
+    catalogue_path.write_text(json.dumps(report_catalogue, ensure_ascii=False, indent=2), encoding='utf-8')
     for key in report_catalogue['sources']:
         reading = render_example(key, ROOT)
         for directory in ('public/reports', 'app/data/reports'):
@@ -90,7 +121,7 @@ def demo(output=None, *, pdf_renderer=None):
             from researchhelper.report_designer import render_html
             tasks.append(dict(task,report_html=report['html'],report_detailed_html=render_html(report['content'],ROOT,profile='detailed')))
         payload = {"version": VERSION, "offline": True, "tasks": tasks, "cases": catalog(), "entries": ENTRIES,
-                   "intents": INTENTS, "history": report_catalogue["sources"],
+                   "intents": INTENTS, "history": report_catalogue["sources"], "report_showcase": showcase,
                    "capabilities": active_source_capabilities(), "source_catalogue": source_catalogue(),
                    "knowledge": ResearchKnowledge().catalog(), "research_methods": research_method_catalogue(),
                    "research_guides": research_library_guides(ROOT)}
@@ -99,7 +130,9 @@ def demo(output=None, *, pdf_renderer=None):
     (target / "README.md").write_text(
         f"# ResearchHelper demo\n\n版本 {VERSION}\n\n"
         "直接打开index.html可离线阅读、保存草稿与备份。需要运行共享离线引擎时，在已有Python环境运行main.py。"
-        "演示数据保存在本文件夹的data/researchhelper。\n\n报告库提供六份脱敏历史报告。\n",
+        "演示数据保存在本文件夹的data/researchhelper。\n\n"
+        + ('首页的查看报告案例可直接打开本机编入的成稿。' if showcase else '')
+        + '报告库保留六份脱敏历史报告。\n',
         encoding="utf-8")
     (target / "manifest.json").write_text(json.dumps({"version": VERSION, "runtime": runtime_identity(ROOT), "source": "ResearchHelper", "files": hashes(target)}, ensure_ascii=False, indent=2))
     return target

@@ -325,8 +325,9 @@
     menu.hidden = false;
     trigger.setAttribute('aria-expanded', 'true');
     const items = workMenuItems(menu);
-    const destination = position === 'first' ? items[0] : position === 'last' ? items.at(-1) : trigger;
-    (destination || trigger).focus({preventScroll: true});
+    const destination = position === 'first' ? items[0] : position === 'last' ? items.at(-1) : null;
+    if (destination) destination.focus();
+    else trigger.focus({preventScroll: true});
   }
   document.addEventListener('click', event => {
     const trigger = event.target.closest('[data-work-menu-toggle]');
@@ -367,7 +368,7 @@
       const index = items.indexOf(document.activeElement);
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
         : (index + menuNavigation[event.key] + items.length) % items.length;
-      items[next]?.focus({preventScroll: true});
+      items[next]?.focus();
     }
   });
   window.RHWorkspaceControls = {

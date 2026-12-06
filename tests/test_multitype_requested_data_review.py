@@ -3,6 +3,7 @@ import hashlib
 import json
 import unittest
 
+from tests.historical_data_archive_fixture import historical_folder
 from tests import ROOT
 from tests.review_multitype_requested_data import load_task
 
@@ -46,7 +47,7 @@ class MultitypeRequestedDataReviewTests(unittest.TestCase):
 
     def test_name_and_price_download_does_not_hide_wrong_daily_period_requirement(self):
         from pathlib import Path
-        task = load_task(Path(self.cases['hk']['receipt']).parent)
+        task = load_task(historical_folder(Path(self.cases['hk']['receipt']).parent.name))
         self.assertEqual(len(task['evidence']), 0)
         self.assertTrue(any(s['operation'] == 'cmd_history_quotation' for s in task['source_records']))
         needs = task['questions'][0]['evidence_need_constraints']

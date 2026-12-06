@@ -13,12 +13,9 @@ from researchhelper.economic_sources import ECONOMIC_REQUEST_REGISTRY, declared_
 from researchhelper.engine import ResearchAgent
 from researchhelper.evidence import (CAPABILITIES, FIELD_REGISTRY, FILING_REQUEST_REGISTRY, IDENTITY_REQUEST_REGISTRY,
     EvidenceCollector, data_request_contract, snapshot_record, _source_extract)
-from researchhelper.financial_sources import FINANCIAL_REQUEST_REGISTRY, FINANCIAL_QUERY_REGISTRY, IFIND_METADATA_REGISTRY
-from researchhelper.market_series import SERIES_REQUEST_REGISTRY
-from researchhelper.market_calendar import REGISTRY as CALENDAR_REQUEST_REGISTRY
-from researchhelper.index_sources import INDEX_REQUEST_REGISTRY
-from researchhelper.official_sources import REGISTRY as OFFICIAL_REQUEST_REGISTRY
+from researchhelper.financial_sources import FINANCIAL_REQUEST_REGISTRY
 from researchhelper.reasoning import evidence_contract, extractable_source_views, validate_plan
+from tests.test_source_capability_inventory_offline import TASK_BOUND_FIELD_TOOLS, registered_operations
 
 ROOT = Path(__file__).resolve().parents[2]
 PARAMS = {'indicators': 'M001620253', 'startdate': '2025-01-01', 'enddate': '2026-10-02'}
@@ -42,12 +39,8 @@ class EconomicSourceTests(unittest.TestCase):
                 'parameters': copy.deepcopy(params or PARAMS), 'question_ids': ['q1']}
 
     def test_public_operations_match_all_executable_registries(self):
-        expected = set().union(FIELD_REGISTRY, IDENTITY_REQUEST_REGISTRY, FILING_REQUEST_REGISTRY,
-            FINANCIAL_REQUEST_REGISTRY, ECONOMIC_REQUEST_REGISTRY, SERIES_REQUEST_REGISTRY,
-            INDEX_REQUEST_REGISTRY, FINANCIAL_QUERY_REGISTRY, IFIND_METADATA_REGISTRY,
-            CALENDAR_REQUEST_REGISTRY, OFFICIAL_REQUEST_REGISTRY)
         actual = [source + '.' + item['operation'] for source, cap in CAPABILITIES.items() for item in cap['registered_operations']]
-        self.assertEqual(set(actual), expected);self.assertEqual(len(actual), len(set(actual)))
+        self.assertEqual(set(actual), registered_operations());self.assertEqual(len(actual), len(set(actual)))
         tool = next(item for item in CAPABILITIES['ifind']['registered_operations'] if item['operation'] == 'edb_service')
         self.assertTrue(tool['raw_only']);self.assertFalse(tool['internal']);self.assertEqual(tool['fields'], [])
         self.assertNotIn('edb_service', [item['operation'] for item in CAPABILITIES['ifind']['documented_only']])
@@ -64,8 +57,8 @@ class EconomicSourceTests(unittest.TestCase):
         actual = [tool['qualified_id_for_lookup_only'] for tool in contract['tools']]
         # Request shapes depend on task scope. A macro task cannot use ETF
         # PCF or index-file selectors with no declared fund/index.
-        expected -= {'official.index_file', 'official.etf_pcf'}
-        self.assertTrue(expected.issubset(actual))
+        expected -= TASK_BOUND_FIELD_TOOLS
+        self.assertFalse(expected.difference(actual), expected.difference(actual))
         self.assertEqual(len(actual), len(set(actual)))
         registered = {source + '.' + tool['operation'] for source, capability in CAPABILITIES.items()
                       for tool in capability['registered_operations']}

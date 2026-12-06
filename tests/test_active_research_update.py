@@ -173,7 +173,12 @@ class ActiveHongKongUpdateTests(unittest.TestCase):
         def transport(task,source,operation,params,credentials):
             self.calls.append(dict(version=task['version'],operation=operation))
             if operation=='get_thscode':return base(task,source,operation,params,credentials)
-            payload=deepcopy(next(row['snapshot'] for row in self.sources if row['operation']==operation))
+            if operation == 'get_trade_dates':
+                self.assertEqual((params['marketcode'], params['startdate'], params['enddate']),
+                                 ('212200', '2026-10-29', '2026-10-30'))
+                payload = dict(errorcode=0, tables=dict(time=['2026-10-29', '2026-10-30']))
+            else:
+                payload=deepcopy(next(row['snapshot'] for row in self.sources if row['operation']==operation))
             charge(task['ledger'],'data_requests',1);record=snapshot_record(task,source,operation,params,payload)
             event=dict(kind='data_requests',source=source,operation=operation,batch=task['batch'],fingerprint=record['request_hash'],status='成功',time=now(),transport_isolated=True,network_request_started=True,network_worker_reaped=True,synthetic_test_transport=True)
             task['ledger']['dispatches'].append(event);_record_current_acquisition(task,record,event);return record
@@ -188,6 +193,8 @@ class ActiveHongKongUpdateTests(unittest.TestCase):
         self.agent.model=SimpleNamespace(reason=self.model)
         first=self.agent.start(self.control.task['id']);self.assertTrue(first.get('delivery'));frozen=deepcopy(self.agent.archive.report(first['id'],1))
         done=self.agent.update(first['id']);self.assertTrue(done.get('delivery'))
+        self.assertEqual([row['operation'] for row in self.calls if row['version']==1],
+                         ['get_thscode', 'cmd_history_quotation', 'get_trade_dates'])
         self.assertEqual([row['operation'] for row in self.calls if row['version']==2],
                          ['get_thscode', 'cmd_history_quotation'])
         self.assertEqual(len(done['draft_report']['facts']),8)

@@ -16,7 +16,7 @@ import time
 import urllib.error
 from urllib.parse import urlencode, urlsplit
 
-from .contracts import ContractError, DuplicateJSONField, fingerprint, market_date, timepoint, unique_json_object
+from .contracts import ContractError, DuplicateJSONField, fingerprint, market_date, now, timepoint, unique_json_object
 
 _CNINFO = dict(lookup='https://www.cninfo.com.cn/new/information/topSearch/query',
                query='https://www.cninfo.com.cn/new/hisAnnouncement/query',
@@ -47,10 +47,11 @@ HONG_KONG = timezone(timedelta(hours=8))
 MAX_JSON_BYTES = 4 * 1024 * 1024
 MAX_PDF_BYTES = 25 * 1024 * 1024
 HKEX_MAX_PAGES = 10
+DIRECTORY_FALLBACK_POLICY = 'official_directory_fallback_version'
 _ALL_ANNOUNCEMENTS = re.compile(r'查齐|查全|找全|(?:全部|所有)(?:公告|披露)')
 _NO_OFFICIAL = re.compile(
     r'(?:不|不要|无需|不用|禁止|别)(?:使用|用|查询|查)?'
-    r'(?P<source>官方(?:渠道|公告|目录|来源)?|巨潮(?:资讯)?|披露易)')
+    r'(?P<source>官方(?:渠道|公告|目录|来源)?|巨潮(?:资讯)?|披露易|上交所|上海证券交易所)')
 
 
 def exhaustive_directory(task, code):
@@ -66,25 +67,69 @@ def exhaustive_directory(task, code):
         for clause in re.split(r'[，,。；;！？!?\n]', text))
 
 
-def directory_query(task, parameters):
-    from .draft_sources import _unquoted_local_scope, validate_stated_source
-
+def directory_query(task, parameters, *, primary_status):
     code = parameters['codes']
-    if task.get('official_source_expansion_version') != 1 or not exhaustive_directory(task, code):
+    exhaustive = exhaustive_directory(task, code)
+    fallback = task.get(DIRECTORY_FALLBACK_POLICY) == 1 and primary_status in ('unavailable', 'partial')
+    if task.get('official_source_expansion_version') != 1 or not (fallback or exhaustive):
         return None
-    channel = 'hkex' if code.endswith('.HK') else 'cninfo'
-    aliases = ('巨潮', '巨潮资讯') if channel == 'cninfo' else ('披露易',)
-    if any(match['source'].startswith('官方') or match['source'] in aliases
-           for match in _NO_OFFICIAL.finditer(_unquoted_local_scope(task['question']))):
+    channels = ('hkex', 'sse_fund', 'cninfo_fund', 'cninfo')
+    channel = next((name for name in channels if re.fullmatch(CHANNELS[name]['code_pattern'], code)), None)
+    if channel is None:
         return None
     query = dict(channel=channel, code=code, start_date=parameters['beginrDate'],
                  end_date=parameters['endrDate'], page='1', keyword='')
     try:
-        validate_stated_source(task, 'official')
+        _validate_directory_source(task, channel)
         validate_parameters(query, task['cutoff'])
     except ContractError:
         return None
+    if (not exhaustive and _primary_directory_unconfirmed(task, parameters)
+            and retained_response(task, query, 'catalogue') is None):
+        return None
     return query
+
+
+def _validate_directory_source(task, channel):
+    from .draft_sources import _unquoted_local_scope, validate_stated_source
+
+    aliases = {'hkex': ('披露易',), 'sse_fund': ('上交所', '上海证券交易所'),
+               'cninfo_fund': ('巨潮', '巨潮资讯'), 'cninfo': ('巨潮', '巨潮资讯')}[channel]
+    if any(match['source'].startswith('官方') or match['source'] in aliases
+           for match in _NO_OFFICIAL.finditer(_unquoted_local_scope(task['question']))):
+        raise ContractError('用户已排除该官方公告来源。')
+    validate_stated_source(task, 'official')
+
+
+def _primary_directory_unconfirmed(task, parameters):
+    """Honor an ambiguous upstream send before trying an automatic alternative."""
+    digest = fingerprint(dict(source='ifind', operation='report_query', parameters=parameters))
+    events = task['ledger']['dispatches']
+    attempt = task.get('source_attempts', {}).get(digest, {})
+    offset = attempt.get('dispatch_offset')
+    start = offset if type(offset) is int and 0 <= offset <= len(events) else 0
+    dispatch = next((event for event in reversed(events[start:])
+                     if event.get('kind') == 'data_requests' and event.get('fingerprint') == digest), None)
+    if dispatch is None and start == offset and start < len(events):
+        prerequisite = events[start]
+        if (prerequisite.get('source'), prerequisite.get('operation'), prerequisite.get('batch')) == (
+                'ifind', 'get_access_token', attempt.get('batch')):
+            dispatch = prerequisite
+    return bool(dispatch and dispatch.get('status') in ('已派发', '传输失败', '鉴权传输失败'))
+
+
+def _cninfo_page_count_matches(snapshot, expected, total):
+    pages = snapshot['coverage']['publisher_reported_pages']
+    if pages == expected:
+        return True
+    if pages != 0 or expected != 1:
+        return False
+    # Some single-page CNINFO replies leave totalpages at zero. The verified
+    # response must independently agree on the record total. The caller still
+    # checks the returned row count, hasMore and unique usable entries.
+    original = _json(base64.b64decode(snapshot['original_base64'], validate=True))
+    record_total = original.get('totalRecordNum')
+    return type(record_total) is int and record_total == total
 
 
 def directory_coverage(task, query):
@@ -123,7 +168,7 @@ def directory_coverage(task, query):
         expected_more = total > page * size
         if (coverage['publisher_reported_total'] != total or coverage['returned_rows'] != expected_rows
                 or coverage['has_more'] != expected_more
-                or channel == 'cninfo' and coverage['publisher_reported_pages'] != ceil(total / size)):
+                or channel == 'cninfo' and not _cninfo_page_count_matches(snapshot, ceil(total / size), total)):
             result.update(next_page=None, gap=f'第{page}页的返回条数或分页状态不一致。')
             break
         if not expected_more:
@@ -140,6 +185,7 @@ def directory_coverage(task, query):
 
 CHECKPOINT_FIELDS = ('task_id', 'research_version', 'channel', 'code', 'role',
                      'sha256', 'original_base64', 'dispatch_fingerprint')
+TRANSPORT_RECEIPT_FIELDS = ('transport_isolated', 'network_request_started', 'network_worker_reaped')
 
 
 def response_checkpoint_payload(task, checkpoint):
@@ -191,8 +237,69 @@ def retained_response(task, parameters, role):
         try:raw, events=response_checkpoint_payload(task,checkpoint)
         except ContractError:continue
         complete=any(event.get('status')=='成功' or all(event.get(key) is True for key in
-            ('transport_isolated','network_request_started','network_worker_reaped')) for event in events)
+            TRANSPORT_RECEIPT_FIELDS) for event in events)
         if complete:return dict(checkpoint=checkpoint,payload=raw)
+    return None
+
+
+def _completed_checkpoint_dispatch(task, checkpoint):
+    _, events = response_checkpoint_payload(task, checkpoint)
+    if len(events) != 1:
+        raise ContractError('公告原始响应须对应唯一派发。')
+    event, = events
+    if (type(event.get('batch')) is not int or event['batch'] < 1
+            or not all(event.get(key) is True for key in TRANSPORT_RECEIPT_FIELDS)
+            or not timepoint(task['created_at']) <= timepoint(event['time']) <= timepoint(checkpoint['obtained_at']) <= timepoint(now())):
+        raise ContractError('公告原始响应的派发、完成或取得时间尚未核对。')
+    return event
+
+
+def recovered_catalogue_query(task, record):
+    """Prove a recovered publisher response for query lineage, without a new send."""
+    from .official_sources import verified_catalogue
+
+    recovery, parameters = record.get('response_recovery'), record.get('parameters')
+    if (task.get('research_mode') != 'current' or record.get('kind') != 'api'
+            or (record.get('source'), record.get('operation')) != ('official', 'release_catalog')
+            or not isinstance(parameters, dict) or parameters.get('channel') not in CHANNELS
+            or not isinstance(recovery, dict) or set(recovery) != {
+                'checkpoint_id', 'original_dispatch_fingerprint', 'recovered_batch',
+                'new_network_requests', 'financial_approval'}
+            or type(recovery['recovered_batch']) is not int or type(recovery['new_network_requests']) is not int
+            or recovery['new_network_requests'] != 0 or recovery['financial_approval'] is not False):
+        return None
+    try:
+        _validate_directory_source(task, parameters['channel'])
+        if (snapshot := verified_catalogue(task, record)) is None:
+            return None
+        checkpoints = task.get('official_response_checkpoints', [])
+        matches = [row for row in checkpoints if row['id'] == recovery['checkpoint_id']]
+        if len(matches) != 1:
+            return None
+        checkpoint, = matches
+        digest = record['request_hash']
+        if (checkpoint['role'] != 'catalogue' or checkpoint['channel'] != parameters['channel']
+                or checkpoint['code'] != parameters.get('code')
+                or checkpoint['obtained_at'] != record['obtained_at']
+                or checkpoint['dispatch_fingerprint'] != digest or recovery['original_dispatch_fingerprint'] != digest
+                or checkpoint['sha256'] != snapshot['original_sha256']
+                or checkpoint['original_base64'] != snapshot['original_base64']):
+            return None
+        dispatch = _completed_checkpoint_dispatch(task, checkpoint)
+        if not dispatch['batch'] < recovery['recovered_batch'] <= task['batch']:
+            return None
+        # Code-based issuer lookups may be reused across pages of the same security.
+        issuers = [row for row in checkpoints if row['role'] == 'issuer_lookup' and row['channel'] == checkpoint['channel']
+                   and row.get('code') == checkpoint['code'] and row['sha256'] == snapshot['issuer_original_sha256']
+                   and row['original_base64'] == snapshot['issuer_original_base64']]
+        for issuer in issuers:
+            event = _completed_checkpoint_dispatch(task, issuer)
+            if (event['batch'] <= dispatch['batch'] and timepoint(issuer['obtained_at']) <= timepoint(dispatch['time'])
+                    and ('name' not in parameters or event.get('parent_request_hash') == digest)):
+                return dict(recovery, dispatch_batch=dispatch['batch'], issuer_checkpoint_id=issuer['id'],
+                            response_sha256=checkpoint['sha256'])
+    except (ContractError, KeyError, TypeError, ValueError):
+        return None
     return None
 
 

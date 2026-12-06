@@ -52,8 +52,9 @@
   }
   const field = (id,label,value = '',type = 'text',extra = '') =>
     '<div class="field"><label for="'+id+'">'+label+'</label><input id="'+id+'" type="'+type+'" value="'+escape(value)+'" '+extra+'></div>';
-  const secret = (id,label,saved) => field(id,label,'','password','autocomplete="new-password" placeholder="'+(saved?'已保存，留空保留':'尚未保存')+'"') +
-    '<label class="settings-check"><input id="clear-'+id+'" type="checkbox" '+(saved?'':'disabled')+'>清除已保存的'+label+'</label>';
+  const secret = (id,label,saved,unreadable=false) => field(id,label,'','password','autocomplete="new-password" placeholder="'+(unreadable?'无法读取，请重新保存':saved?'已保存，留空保留':'尚未保存')+'"') +
+    '<label class="settings-check"><input id="clear-'+id+'" type="checkbox" data-clear-secret="'+id+'" '+(saved?'':'disabled')+'>清除已保存的'+label+'</label>';
+  const unreadableToken = (source, name) => source.unreadable_fields?.includes(name) === true;
   const foot = title => '<div class="form-foot"><p class="form-result" role="status" aria-live="polite"></p><button class="button-primary" type="submit">'+title+'</button></div>';
   function feedback(node, message, state) {
     node.classList.toggle('notice--error', state === 'error');
@@ -83,9 +84,17 @@
       '<div class="field"><label for="model-planning">规划推理强度</label><select data-choice id="model-planning">'+
       [['inherit','沿用默认强度'],['none','关闭思考'],['low','低'],['high','高'],['max','最高']].map(([value,label])=>'<option value="'+value+'" '+((model.planning_effort||'inherit')===value?'selected':'')+'>'+label+'</option>').join('')+'</select></div></div>'+
       '<div class="field"><label for="model-extraction">原文提取方式</label><select data-choice id="model-extraction"><option value="default" '+(model.extraction_mode!=='direct'?'selected':'')+'>沿用默认强度</option><option value="direct" '+(model.extraction_mode==='direct'?'selected':'')+'>直接提取，不启用思考</option></select></div></div>'+foot('保存模型配置')+'</form>';
-    if (name === 'data-form') return '<form class="setup-form" id="data-form"><h3>iFinD</h3><p class="field-help">优先使用Refresh Token，也可仅填Access Token。</p>'+
-      secret('ifind-access-token','Access Token',sources.ifind?.has_access_token)+secret('ifind-refresh-token','Refresh Token',sources.ifind?.has_refresh_token)+
-      '<h3>Tinyshare</h3>'+secret('tinyshare-token','Tinyshare Token',sources.tinyshare?.has_token)+foot('保存数据源配置')+'</form>';
+    if (name === 'data-form') {
+      const ifind = sources.ifind || {}, tinyshare = sources.tinyshare || {};
+      const usableAccess = ifind.has_access_token && !unreadableToken(ifind, 'access_token');
+      const note = ifind.refresh_token_expired
+        ? 'Refresh Token标注已过期。请在iFinD超级命令的账号详情查看。'+(usableAccess?'查询暂用已保存的Access Token。':'')
+        : '优先使用Refresh Token，也可仅填Access Token。';
+      return '<form class="setup-form" id="data-form"><h3>iFinD</h3><p class="field-help">'+note+'</p>'+
+        secret('ifind-access-token','Access Token',ifind.has_access_token,unreadableToken(ifind,'access_token'))+
+        secret('ifind-refresh-token','Refresh Token',ifind.has_refresh_token,unreadableToken(ifind,'refresh_token'))+
+        '<h3>Tinyshare</h3>'+secret('tinyshare-token','Tinyshare Token',tinyshare.has_token,unreadableToken(tinyshare,'token'))+foot('保存数据源配置')+'</form>';
+    }
     return '<form class="setup-form" id="execution-form"><p class="field-help">明确的取数问题可直接查询。需要推理时，相关材料会发送至已配置的模型服务。</p>'+
       '<label class="settings-check"><input id="execution-enabled" type="checkbox" '+(live()?'checked':'')+'>启用在线研究</label>'+
       '<label class="settings-check"><input id="execution-confirm" type="checkbox" required>确认应用此运行模式</label>'+foot('应用运行模式')+'</form>';
@@ -95,8 +104,21 @@
     const modelStatus = !apiMode?'离线示例':manager()?(model.has_key&&model.endpoint&&model.model?'已保存，连接未验证':'未配置'):
       (readiness.model_configured===true?'已保存配置':'由admin管理');
     const rows = [['运行模式',live()?'在线研究':'离线研究'],['模型',modelStatus]];
-    const dataStatus = configured => configured ? (readiness.data_credentials_available===false?'凭据需重新保存':'已保存，连接未验证') : '未配置';
-    if (manager()) rows.push(['iFinD',dataStatus(sources.ifind?.has_access_token||sources.ifind?.has_refresh_token)],['Tinyshare',dataStatus(sources.tinyshare?.has_token)]);
+    if (manager()) {
+      const ifind = sources.ifind || {}, tinyshare = sources.tinyshare || {};
+      let ifindStatus = '未配置';
+      if (ifind.has_refresh_token && !ifind.refresh_token_expired && !unreadableToken(ifind,'refresh_token')) {
+        ifindStatus = '已保存，连接未验证';
+      } else if (ifind.has_access_token && !unreadableToken(ifind,'access_token')) {
+        ifindStatus = 'Access Token已保存，连接未验证';
+      } else if (ifind.unreadable_fields?.length) {
+        ifindStatus = '凭据需重新保存';
+      } else if (ifind.refresh_token_expired) {
+        ifindStatus = 'Refresh Token标注已过期';
+      }
+      const tinyshareStatus = unreadableToken(tinyshare,'token') ? '凭据需重新保存' : tinyshare.has_token ? '已保存，连接未验证' : '未配置';
+      rows.push(['iFinD',ifindStatus],['Tinyshare',tinyshareStatus]);
+    }
     return '<dl class="runtime-status-list">'+rows.map(([label,value])=>'<div><dt>'+label+'</dt><dd><strong>'+value+'</strong></dd></div>').join('')+'</dl>';
   }
   function capabilitiesHTML() {
@@ -156,8 +178,9 @@
   function payloadFor(form) {
     const value = id => form.querySelector('#'+id)?.value || '';
     const checked = id => form.querySelector('#'+id)?.checked === true;
-    if (form.id==='model-form')return ['/api/settings/model',{endpoint:value('model-endpoint'),model:value('model-name'),api_key:value('model-key'),clear_key:checked('clear-model-key'),extraction_mode:value('model-extraction'),reasoning_effort:value('model-reasoning')||'default',planning_effort:value('model-planning')||'inherit'}];
-    if (form.id==='data-form')return ['/api/settings/data',{ifind:{access_token:value('ifind-access-token'),refresh_token:value('ifind-refresh-token'),clear_access_token:checked('clear-ifind-access-token'),clear_refresh_token:checked('clear-ifind-refresh-token')},tinyshare:{token:value('tinyshare-token'),clear_token:checked('clear-tinyshare-token')}}];
+    const clear = id => checked('clear-'+id) && !value(id).trim();
+    if (form.id==='model-form')return ['/api/settings/model',{endpoint:value('model-endpoint'),model:value('model-name'),api_key:value('model-key'),clear_key:clear('model-key'),extraction_mode:value('model-extraction'),reasoning_effort:value('model-reasoning')||'default',planning_effort:value('model-planning')||'inherit'}];
+    if (form.id==='data-form')return ['/api/settings/data',{ifind:{access_token:value('ifind-access-token'),refresh_token:value('ifind-refresh-token'),clear_access_token:clear('ifind-access-token'),clear_refresh_token:clear('ifind-refresh-token')},tinyshare:{token:value('tinyshare-token'),clear_token:clear('tinyshare-token')}}];
     if (form.id==='execution-form')return ['/api/settings/execution',{enabled:checked('execution-enabled'),confirm:checked('execution-confirm')}];
     throw Error('未知设置操作');
   }
@@ -190,6 +213,11 @@
   }
   document.addEventListener('submit',event=>{event.preventDefault();if(event.target.matches('.setup-form'))save(event.target)});
   document.addEventListener('change',event=>{
+    const clearTarget = event.target.dataset?.clearSecret;
+    if (clearTarget && event.target.checked) {
+      const input = event.target.form.elements.namedItem(clearTarget);
+      if (input) input.value = '';
+    }
     if(event.target.id==='interface-scale')send('zoom',{scale:Number(event.target.value)});
     if(event.target.id==='model-preset' && ['deepseek-flash','deepseek-v4-pro'].includes(event.target.value)) {
       const form=event.target.closest('form');
@@ -199,6 +227,10 @@
     }
   });
   document.addEventListener('input',event=>{
+    if (event.target.matches('.setup-form input[type=password]') && event.target.value.trim()) {
+      const clear = event.target.form.elements.namedItem('clear-'+event.target.id);
+      if (clear) clear.checked = false;
+    }
     if(!['model-endpoint','model-name'].includes(event.target.id))return;
     const form=event.target.closest('form'),preset=form?.querySelector('#model-preset');
     if(!preset)return;

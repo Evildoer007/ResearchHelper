@@ -1,30 +1,39 @@
 """Navigation offers unresolved source questions, not the entire research graph."""
 import copy
-import json
 import socket
 import unittest
 from unittest.mock import patch
 
-from tests import ROOT
+from tests.monthly_pmi_fixture import monthly_pmi_task
 from researchhelper.acquisition import (initial_acquisition_coverage, navigation_question_projection,
                                        validate_navigation_question_scope)
 from researchhelper.contracts import ContractError
 from researchhelper.evidence import data_request_contract
-from researchhelper.planning import question_specs
-
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-k36b86du/task.json'
+from researchhelper.planning import input_fingerprint, question_specs
 
 
 class NavigationQuestionProjectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original = RETAINED.read_bytes()
-        cls.saved = json.loads(cls.original)
-
-    @classmethod
-    def tearDownClass(cls):
-        if RETAINED.read_bytes() != cls.original:
-            raise AssertionError('Closed research changed')
+        # Synthetic question routing with an actual retained public release.
+        cls.saved = monthly_pmi_task()
+        cls.saved.update(initial_acquisition_scope_version=1, navigation_question_scope_version=1)
+        pending, price = cls.saved['questions']
+        pending.update(question='核对另一批月度发布的统计口径', evidence_needs=['指定发布原件'])
+        price.update(question='核对独立行情问题', evidence_needs=['独立行情收盘记录'])
+        cls.saved['questions'].extend([
+            dict(price, id='q3', question='核对独立背景问题', evidence_needs=['背景来源']),
+            dict(pending, id='q5', question='核对已留存的制造业PMI公告', evidence_needs=['统计局原件']),
+        ])
+        catalogue = next(item for item in cls.saved['source_records'] if item['operation'] == 'release_catalog')
+        for item in cls.saved['source_records']:
+            item['question_ids'] = ['q5']
+        cls.saved['data_need_specs'] = [
+            dict(id='catalogue_'+ident, source='official', operation='release_catalog',
+                 parameters=copy.deepcopy(catalogue['parameters']), question_ids=[ident])
+            for ident in ('q1', 'q5')
+        ]
+        cls.saved['input_hash'] = input_fingerprint(cls.saved)
 
     def setUp(self):
         self.task = dict(copy.deepcopy(self.saved), navigation_question_scope_version=1)
@@ -34,10 +43,12 @@ class NavigationQuestionProjectionTests(unittest.TestCase):
         guard.start()
         self.addCleanup(guard.stop)
 
-    def test_real_failed_navigation_offers_only_its_pending_questions(self):
+    def test_navigation_offers_only_questions_without_their_original(self):
         before = copy.deepcopy((self.task, self.contract))
         contract, questions = navigation_question_projection(self.task, self.contract, self.coverage)
         expected = self.coverage['pending_original_question_ids']
+        self.assertEqual(expected, ['q1'])
+        self.assertEqual(len(self.coverage['available_original_ids']), 1)
         self.assertEqual(contract['question_ids'], expected)
         self.assertEqual([q['id'] for q in questions], expected)
         self.assertLess(len(questions), len(self.task['questions']))

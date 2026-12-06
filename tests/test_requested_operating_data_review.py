@@ -10,6 +10,7 @@ import hashlib
 import json
 import unittest
 
+from tests.historical_data_archive_fixture import historical_folder
 from tests import ROOT
 from tests.test_asset_data_acceptance_review import load_retained_task, verify_source
 from researchhelper.contracts import fingerprint
@@ -19,8 +20,15 @@ CASES = {'battery_operations': 'r91uw48x', 'broker_financials': 'pfoiaixv'}
 PERIOD = '2026-01-01/2026-06-30'
 
 
+# Frozen original receipt hashes recorded in requested-operating-data-review.json.
+RECEIPT_DIGESTS = {
+    'battery_operations': '3bc2f613cea0b7588f9955363b023ed21ff5dca2834724f0acc0d6703cc995c5',
+    'broker_financials': 'edf3a7c30a247aa1f7a3044b4e5495d7100e75ef5579e009c6348f1df098d68c',
+}
+
+
 def retained(name):
-    folder = ROOT / 'result/acceptance' / ('autonomous-data-phase-' + CASES[name])
+    folder = historical_folder('autonomous-data-phase-' + CASES[name], RECEIPT_DIGESTS[name])
     task = load_retained_task(folder)
     receipt_bytes = (folder / 'receipt.json').read_bytes()
     return task, json.loads(receipt_bytes), hashlib.sha256(receipt_bytes).hexdigest()
@@ -35,14 +43,18 @@ def numeric_matches(task, value, unit, object_code):
             and item.get('period') == PERIOD]
 
 
-def review():
-    battery, battery_receipt, battery_hash = retained('battery_operations')
-    broker, broker_receipt, broker_hash = retained('broker_financials')
-    battery_fields = {
+def battery_numeric_fields(battery):
+    return {
         'battery_capacity': numeric_matches(battery, '525', 'GWh', '300750.SZ'),
         'battery_production': numeric_matches(battery, '498', 'GWh', '300750.SZ'),
         'capacity_utilization': numeric_matches(battery, '94.86', '%', '300750.SZ'),
     }
+
+
+def review():
+    battery, battery_receipt, battery_hash = retained('battery_operations')
+    broker, broker_receipt, broker_hash = retained('broker_financials')
+    battery_fields = battery_numeric_fields(battery)
     broker_fields = {
         'company_revenue': numeric_matches(broker, '49691932907.10', '元', '600030.SH'),
         'parent_net_profit': numeric_matches(broker, '23343231403.68', '元', '600030.SH'),
@@ -94,7 +106,7 @@ class RequestedOperatingDataReviewTests(unittest.TestCase):
         task, _, _ = retained('battery_operations')
         expected = '项目\t产能\t在建产能\t产能利用率\t产量\n电池系统（GWh）\t525\t764\t94.86%\t498'
         self.assertTrue(any(expected in e.get('text', '') for e in task['evidence']))
-        fields = review()['cases']['battery_operations']['checked_numeric_fields']
+        fields = battery_numeric_fields(task)
         self.assertEqual(fields['battery_capacity'], [])
         self.assertEqual(fields['battery_production'], [])
         self.assertEqual(fields['capacity_utilization'], ['s3'])
@@ -109,7 +121,9 @@ class RequestedOperatingDataReviewTests(unittest.TestCase):
                          ['company_revenue', 'parent_net_profit'])
 
     def test_unrelated_share_percentages_cannot_satisfy_requested_amounts(self):
-        task, _, _ = retained('broker_financials')
+        # A different closed broker study preserves both actual shareholder
+        # percentages. Its source is sufficient for this numeric counterexample.
+        task = load_retained_task(ROOT/'result/acceptance/autonomous-data-phase-7gu8uc_u')
         numeric = [e for e in task['evidence'] if 'value' in e]
         self.assertEqual([e['value'] for e in numeric], [19.84, 23.96])
         self.assertTrue(all(e['unit']=='%' and '持有公司股份比例' in e['text'] for e in numeric))

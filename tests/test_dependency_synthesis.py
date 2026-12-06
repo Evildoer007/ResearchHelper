@@ -1,13 +1,12 @@
 """Explicit dependency facts, not inherited conclusions or live research approval."""
 import copy
-import hashlib
-import json
-from pathlib import Path
 import socket
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from tests import ROOT
+from tests.dependency_financial_fixture import dependency_task
 from researchhelper import argument_support as support
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import (ContractError, context, evidence_applies_to_answer,
@@ -18,20 +17,11 @@ from researchhelper.output_schema import analysis_output_schema, decode_analysis
 from researchhelper.reasoning import analysis_contract
 from researchhelper.reports import compose, check_content
 
-ROOT = Path(__file__).resolve().parents[1]
-RETAINED = ROOT/'result/acceptance/one-sentence-research-tqtuu8a1/task.json'
-
 
 class DependencySynthesisTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original_hash = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.saved = json.loads(RETAINED.read_text())
-
-    @classmethod
-    def tearDownClass(cls):
-        if hashlib.sha256(RETAINED.read_bytes()).hexdigest() != cls.original_hash:
-            raise AssertionError('Retained failed study changed')
+        cls.saved = dependency_task(synthesis=True)
 
     def setUp(self):
         self.task = dict(self.saved, dependency_synthesis_version=1,
@@ -53,7 +43,7 @@ class DependencySynthesisTests(unittest.TestCase):
             theses=[])
 
     def test_new_formal_tasks_enable_policy_but_fixture_and_document_do_not(self):
-        with tempfile.TemporaryDirectory(dir=ROOT/'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory() as folder:
             agent = ResearchAgent(ResearchArchive(folder), ROOT, offline=True, require_argument_support=True)
             try:
                 task = agent.create('核对当前财务资料', research_mode='current')
@@ -63,7 +53,7 @@ class DependencySynthesisTests(unittest.TestCase):
             finally:
                 agent.close_runtime()
 
-    def test_retained_legacy_parent_remains_without_eligible_references(self):
+    def test_legacy_parent_remains_without_eligible_references(self):
         contract = analysis_contract(self.saved, ['q1'])['by_question']['q1']
         self.assertEqual(contract['evidence_ids'], [])
         self.assertEqual(contract['calculations'], [])
@@ -73,7 +63,10 @@ class DependencySynthesisTests(unittest.TestCase):
         before = copy.deepcopy((self.task['questions'], self.task['calculations'], self.task['ledger']))
         contract = analysis_contract(self.task, ['q1'])['by_question']['q1']
         self.assertEqual(len(contract['evidence_ids']), 17)
-        self.assertEqual(len(contract['calculations']), 2)
+        self.assertEqual({item['id'] for item in contract['calculations']}, {'ratio_revenue', 'ratio_operating_cash_flow'})
+        expected_scopes = {'q2': 3, 'q3': 5, 'q4': 5, 'q5': 4}
+        for owner, count in expected_scopes.items():
+            self.assertEqual(sum(item['question_ids'] == [owner] for item in self.task['evidence']), count)
         self.assertEqual(contract['dependency_inputs']['questions'], ['q2', 'q3', 'q4', 'q5'])
         self.assertEqual(before, (self.task['questions'], self.task['calculations'], self.task['ledger']))
         self.assertEqual([e['question_ids'] for e in self.task['evidence']],
@@ -189,7 +182,8 @@ class DependencySynthesisTests(unittest.TestCase):
         agent = ResearchAgent.__new__(ResearchAgent)
         agent._answer_questions(self.task, ['q1'], proposal, {})
         self.assertNotEqual(self.parent['status'], '已回答')
-        self.assertTrue(any('核心问题未回答' in gap for gap in self.task['gaps']))
+        for dependency in self.parent['dependencies']:
+            self.assertTrue(any('前置问题：' + dependency in gap for gap in self.task['gaps']))
         self.assertTrue(all(q['status']=='未回答' for q in self.task['questions']))
 
     def test_reviewed_dependency_pipeline_composes_and_freezes_report(self):
@@ -219,7 +213,7 @@ class DependencySynthesisTests(unittest.TestCase):
         check_content(content)
         self.assertEqual(content['dependency_synthesis_version'], 1)
         self.assertEqual(content['calculations'], self.task['calculations'])
-        with tempfile.TemporaryDirectory(dir=ROOT/'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory() as folder:
             archive = ResearchArchive(folder)
             archive.save(dict(self.task, revision=0))
             restored = archive.get(self.task['id'])

@@ -5,11 +5,11 @@ financial inputs. Legacy parsing must reproduce its original representation.
 """
 import base64
 import copy
+import hashlib
 from types import SimpleNamespace
 import unittest
 
-from tests import ROOT
-from tests.test_asset_data_acceptance_review import load_case
+from tests.financial_presentation_fixture import load_review_task
 from researchhelper.contracts import ContractError, fingerprint
 from researchhelper.evidence import extract_material
 from researchhelper.financial_sources import (financial_table_candidates,
@@ -20,15 +20,21 @@ from researchhelper.reasoning import extractable_source_views
 
 
 class PdfPhysicalRuleTests(unittest.TestCase):
+    parser_version = 'pdf-tables-4'
+
     @classmethod
     def setUpClass(cls):
-        cls.original_task, _ = load_case('equity_financials')
+        cls.original_task = load_review_task()
         cls.before = fingerprint(cls.original_task)
         cls.task = copy.deepcopy(cls.original_task)
-        cls.source = cls.task['source_records'][-1]
+        cls.source, = (r for r in cls.task['source_records'] if r['kind'] == 'filing')
         cls.old = cls.source['snapshot']['material']
         cls.payload = base64.b64decode(cls.old['original_base64'], validate=True)
-        cls.material = extract_material(cls.old['name'], cls.payload)
+        # Independent retained CATL 2026 interim filing. The report-presentation
+        # task preserved both the PDF and its version-4 extraction.
+        assert cls.old['extract_version'] == 'pdf-tables-4'
+        assert hashlib.sha256(cls.payload).hexdigest() == 'd96b5d49ae75bec5913d032de781873565f5405bf99fd8b011eab152549862b9'
+        cls.material = extract_material(cls.old['name'], cls.payload, extract_version=cls.parser_version)
         cls.material['original_base64'] = cls.old['original_base64']
         cls.source['snapshot']['material'] = cls.material
         cls.source['hash'] = fingerprint(cls.source['snapshot'])
@@ -37,7 +43,7 @@ class PdfPhysicalRuleTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        assert fingerprint(load_case('equity_financials')[0]) == cls.before
+        assert fingerprint(load_review_task()) == cls.before
 
     def test_backgrounds_do_not_create_phantom_rules(self):
         background = dict(width=150, height=17, stroke=False)
@@ -52,11 +58,15 @@ class PdfPhysicalRuleTests(unittest.TestCase):
 
     def test_legacy_v3_representation_is_not_changed(self):
         legacy = extract_material(self.old['name'], self.payload, extract_version='pdf-tables-3')
-        self.assertEqual(legacy['parts'], self.old['parts'])
+        # Computed independently with the published c5cb761 pdf_material.py
+        # reader against these exact retained original PDF bytes.
+        self.assertEqual(len(legacy['parts']), 397)
+        self.assertEqual(fingerprint(legacy['parts']), 'e6135e3c930e26fe3d9fe80f5e87cc22a1195dc2968f96bf6433c6fe053e3712')
         self.assertEqual(legacy['hash'], self.old['hash'])
 
     def test_new_parser_preserves_every_plain_page_and_original_byte_hash(self):
         self.assertEqual(self.material['extract_version'], 'pdf-tables-4')
+        self.assertEqual(self.material['parts'], self.old['parts'])
         self.assertEqual(self.material['hash'], self.old['hash'])
         self.assertEqual([p for p in self.material['parts'] if 'pdf_table' not in p],
                          [p for p in self.old['parts'] if 'pdf_table' not in p])

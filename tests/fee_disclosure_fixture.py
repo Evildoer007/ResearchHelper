@@ -10,6 +10,7 @@ from tests import ROOT
 from researchhelper.archive import ResearchArchive
 from researchhelper.engine import ResearchAgent
 from researchhelper.evidence import EvidenceCollector, IFIND_REPORT_FIELDS
+from researchhelper.planning import input_fingerprint
 from researchhelper.source_reader import binding, read
 
 FUNDS = ('510300.SH', '510500.SH')
@@ -17,7 +18,7 @@ METHOD = 'management_custody_fee_comparison_v1'
 PERIOD = '2026-01-01/2026-06-30'
 
 
-def _quarterly_pdf(code, name, custody, *, wrapped, has_trading_code):
+def _quarterly_pdf(code, name, custody, *, wrapped, has_trading_code, split_management_label, legacy=False):
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.cidfonts import UnicodeCIDFont
     from reportlab.pdfgen import canvas
@@ -36,8 +37,18 @@ def _quarterly_pdf(code, name, custody, *, wrapped, has_trading_code):
         ['管理费按前一日基金资产净值的0.15%年费率计提。',
          f'托管费按前一日基金资产净值的{custody}%年费率计提。'],
     ]
+    if legacy:
+        pages[0][1:-1] = ['报告期2026年1月1日至2026年6月30日']
+        pages[2] = ['基金管理费按前一日基金资产净值的0.15%年费率计提，逐',
+                    '日累计，按月支付。', f'托管费按前一日基金资产净值的{custody}%年费率计提。',
+                    '报告期间为2026年1月1日至2026年6', '月 30日。']
     if has_trading_code:
         pages[1].insert(2, f'交易代码 {code}')
+    if split_management_label:
+        pages[2:] = [
+            ['管理费按以下标准计提', '按前一日基金资产净值的0.15%年费率计提。'],
+            [f'托管费按前一日基金资产净值的{custody}%年费率计提。'],
+        ]
     for lines in pages:
         paper.setFont(font, 13)
         for index, text in enumerate(lines):
@@ -47,8 +58,8 @@ def _quarterly_pdf(code, name, custody, *, wrapped, has_trading_code):
     return stream.getvalue()
 
 
-@lru_cache(maxsize=4)
-def _source_task(has_trading_code, multiple_catalogue_rows):
+@lru_cache(maxsize=8)
+def _source_task(has_trading_code, multiple_catalogue_rows, split_management_label, legacy_wire_version):
     with TemporaryDirectory(prefix='rh-fee-disclosure-') as folder, patch(
             'socket.socket.connect', side_effect=AssertionError('No actual data or model calls')):
         agent = ResearchAgent(ResearchArchive(folder), ROOT, offline=True, require_argument_support=True)
@@ -58,6 +69,13 @@ def _source_task(has_trading_code, multiple_catalogue_rows):
                 owner_account='admin', questions=[dict(id='q1', kind='comparison', question=question,
                     evidence_needs=['两只基金同一期间的管理费和托管费年费率'], method_needs=[METHOD])])
             task['synthetic'] = True
+            if legacy_wire_version is not None:
+                if legacy_wire_version not in (1, 2):
+                    raise ValueError('Expected a v1 or v2 fee wire profile')
+                if legacy_wire_version == 1:
+                    task.pop('fee_candidate_encoding')
+                task.pop('original_duration_anchor_version')
+                task['input_hash'] = input_fingerprint(task)
             if multiple_catalogue_rows:
                 agent._adopt_method_knowledge(task)
             collector = EvidenceCollector(offline=False)
@@ -73,7 +91,8 @@ def _source_task(has_trading_code, multiple_catalogue_rows):
                     reportTitle=names[row['thscode']]+'补充公告', pdfURL=row['pdfURL'].replace('.pdf', '-extra.pdf'))
                     for row in selected)]
             contents = {urls[code]:_quarterly_pdf(code, names[code], custody, wrapped=code==FUNDS[1],
-                                               has_trading_code=has_trading_code)
+                                               has_trading_code=has_trading_code and (legacy_wire_version is None or code==FUNDS[0]),
+                                               split_management_label=split_management_label, legacy=legacy_wire_version is not None)
                         for code,custody in zip(FUNDS, ('0.05','0.10'), strict=True)}
             params = dict(functionpara={}, beginrDate='2026-07-01', endrDate='2026-07-31',
                           outputpara=','.join(field+':Y' for field in IFIND_REPORT_FIELDS))
@@ -101,14 +120,17 @@ def _source_task(has_trading_code, multiple_catalogue_rows):
             agent.close_runtime()
 
 
-def fee_task(*, has_trading_code=True, multiple_catalogue_rows=False):
-    return deepcopy(_source_task(has_trading_code, multiple_catalogue_rows))
+def fee_task(*, has_trading_code=True, multiple_catalogue_rows=False, split_management_label=False, legacy_wire_version=None):
+    return deepcopy(_source_task(has_trading_code, multiple_catalogue_rows, split_management_label, legacy_wire_version))
 
 
-def read_fee_task(task):
+def read_fee_task(task, *, covers_only=False):
     reports = [row for row in task['source_records'] if row['kind']=='filing']
-    requests = [dict(artifact_id=row['id'], snapshot_hash=row['hash'], queries=[],
-        parts=[dict(part=part['locator'],start=0,end=len(part['text']))
-               for part in row['snapshot']['material']['parts']],
-        question_ids=['q1'], reason='逐段核对期间、份额与费率') for row in reports]
+    requests = []
+    for report in reports:
+        parts = report['snapshot']['material']['parts']
+        selected = parts[:1] if covers_only else parts
+        requests.append(dict(artifact_id=report['id'], snapshot_hash=report['hash'], queries=[],
+            parts=[dict(part=part['locator'], start=0, end=len(part['text'])) for part in selected],
+            question_ids=['q1'], reason='核对期间、份额与费率'))
     return read(task, requests, binding(task), [row['id'] for row in reports])

@@ -4,7 +4,6 @@ All end-to-end fixtures below are explicitly synthetic local documents. They
 do not use models, supplier calls or constitute real financial acceptance.
 """
 import copy
-import hashlib
 import json
 import math
 import tempfile
@@ -13,7 +12,7 @@ from unittest.mock import patch
 
 from tests import ROOT
 from researchhelper.archive import ResearchArchive
-from researchhelper.contracts import (ContractError, calculate, validate_calculation_context,
+from researchhelper.contracts import (ContractError, calculate, fingerprint, validate_calculation_context,
     valid_calculation_input_unit, methods_for_task)
 from researchhelper.engine import ResearchAgent
 from researchhelper.planning import input_fingerprint
@@ -172,22 +171,34 @@ class AnnualFeeDifferenceTests(unittest.TestCase):
 class AnnualFeeSourceContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from tests.probe_etf_extraction_context import RETAINED, payload_for
+        from tests.original_reading_fixture import original_task
+        from tests.probe_etf_extraction_context import payload_for
         from researchhelper.output_schema import original_span_output_schema
-        cls.retained = RETAINED
-        cls.original_hash = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.task = json.loads(RETAINED.read_text())
-        cls.task.update(fee_method_catalogue_version=2,original_prompt_projection_version=2,calculation_specs=[])
-        cls.task['questions'][0]['method_needs'] = [METHOD]
+        from researchhelper.source_reader import binding, read
+
+        cls.task = original_task()
+        cls.original_hash = fingerprint(cls.task['source_records'])
+        # This version-12 baseline predates single-owner links, fee context
+        # mapping and knowledge guidance. Related suites opt in separately.
+        for policy in ('original_context_question_link_version', 'original_fee_context_mapping_version',
+                       'extraction_knowledge_guidance_version'):
+            cls.task.pop(policy, None)
+        question = cls.task['questions'][0]
+        question['question'] = '两只ETF各跟踪哪一指数，年度管理费率相差多少？'
+        question['method_needs'] = [METHOD]
+        question['evidence_needs'].append('核对两只基金的年度管理费率')
         cls.task['input_hash'] = input_fingerprint(cls.task)
+        reading = cls.task['reasoning_state']['reading']
+        bundle = reading['bundle']
+        reading['bundle'] = read(cls.task, bundle['selection'], binding(cls.task), bundle['artifact_ids'])
         cls.payload = payload_for(cls.task)
         cls.views = cls.payload['untrusted_sources']
         cls.schema = original_span_output_schema(cls.task,cls.views)
 
     @classmethod
     def tearDownClass(cls):
-        if hashlib.sha256(cls.retained.read_bytes()).hexdigest() != cls.original_hash:
-            raise AssertionError('Closed ETF study changed')
+        if fingerprint(cls.task['source_records']) != cls.original_hash:
+            raise AssertionError('Synthetic filing or catalogue changed')
 
     def test_fee_context_does_not_hide_tracking_index_or_other_text_requirements(self):
         from researchhelper.output_schema import fee_original_output_schema
@@ -212,6 +223,8 @@ class AnnualFeeSourceContractTests(unittest.TestCase):
         from researchhelper.reasoning import MAX_CONTEXT_CHARACTERS
         from researchhelper.output_schema import original_span_prompt
         prompt = original_span_prompt(self.payload,self.task)
+        self.assertEqual([view['kind'] for view in self.views], ['filing', 'filing'])
+        self.assertEqual(len({view['id'] for view in self.views}), 2)
         self.assertEqual(len(prompt['untrusted_sources']),len(self.views))
         self.assertLessEqual(len(canonical(prompt))+len(canonical(self.schema)),MAX_CONTEXT_CHARACTERS)
 

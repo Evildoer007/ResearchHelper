@@ -14,6 +14,7 @@ from urllib.request import Request
 import unittest
 from unittest.mock import patch
 
+from tests import ROOT
 from tests import test_authenticated_spawn_workflow_offline as transport
 from tests import test_draft_first_workflow as financial
 from researchhelper.contracts import context
@@ -231,8 +232,11 @@ class CurrentDraftTransportTests(unittest.TestCase):
         self.assertEqual(len(final['draft_report']['facts']),8)
         self.assertEqual(sum(call['path']=='/api/v1/basic_data_service' for call in self.control.calls),2)
         paper=self.control.server.agent.archive.report(final['id'],final['version'])
-        from researchhelper.draft_visuals import logic_figure_plan
-        self.assertGreaterEqual(len(logic_figure_plan(paper['content'])),3)
+        from researchhelper.report_designer import design
+        standard = design(paper['content'], ROOT)['document']
+        detailed = design(paper['content'], ROOT, profile='detailed')['document']
+        self.assertEqual(standard['dataset'], detailed['dataset'])
+        self.assertEqual(len(standard['dataset']['rows']), 8)
 
     def test_missing_financial_period_keeps_received_values_and_still_saves_a_report(self):
         self.fail_period='20250630'

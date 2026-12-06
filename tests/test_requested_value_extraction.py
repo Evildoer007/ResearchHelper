@@ -72,7 +72,7 @@ class RequestedValueExtractionTests(unittest.TestCase):
         self.assertEqual(wire['selections'][0]['number_reference']['number_ref'],tokens[0]['ref'])
 
     def test_actual_extract_prompt_targets_requested_values_even_without_methods(self):
-        for suffix in ('r91uw48x','pfoiaixv'):
+        for suffix in ('r91uw48x','7gu8uc_u'):
             task=load_retained_task(ROOT/'result/acceptance'/('autonomous-data-phase-'+suffix))
             self.assertFalse(any(q.get('method_needs') for q in task['questions']))
             views=task['reasoning_state']['reading']['bundle']['views'];calls=[]

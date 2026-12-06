@@ -145,12 +145,14 @@ def industry_chain_readout(task, facts, calculations):
     if not gaps:
         conclusion = (f'{year}年上半年，' + '，'.join(summary) + '。'
                       '评估各环节盈利时，应分别检验锂盐成本重定价、电芯出货结构和车企客户的地区敞口。')
+    if scope['uncovered']:
+        conclusion = '本报告覆盖中国锂电产业链。' + conclusion
     risks = [
         '产量、出口金额和整车销量采用各自统计口径，需结合库存及出货判断供需平衡。',
         '锂盐半年均价反映期间绝对水平。利润变化还受采购重定价、成本和电芯成交价影响。',
     ]
     return dict(title=f'{year}年上半年锂电产业链研究', conclusion=conclusion, sections=sections, risks=risks,
-                gaps=gaps)
+                gaps=gaps, unanswered_scope=[clause+'仍需独立取证和分析。' for clause in scope['uncovered']])
 
 
 def verified_chain_answer(task, draft):
@@ -159,7 +161,7 @@ def verified_chain_answer(task, draft):
     from .draft_sources import observations
 
     if (task.get('run_mode') not in ('direct', 'local_draft') or draft.get('origin') != 'data_outline'
-            or not (scope := study_scope(task)) or task['input_hash'] != input_fingerprint(task)):
+            or not (scope := study_scope(task)) or scope['uncovered'] or task['input_hash'] != input_fingerprint(task)):
         return None
     question, = task['questions']
     if not question['required'] or question.get('evidence_needs') or question.get('method_needs'):

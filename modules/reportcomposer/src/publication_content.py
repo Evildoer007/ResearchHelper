@@ -47,6 +47,18 @@ _CLIENT_STANDALONE_FILLER = re.compile(
 _CLIENT_RENDERING_NOTE = re.compile(r'(?:折线图|图表)(?:可)?(?:按|用|使用)[^。！？\n]*(?:复现|绘制|生成)[^。！？\n]*[。！？]?')
 _CLIENT_SENTENCE = re.compile(r'[^。！？\n]+[。！？]?')
 _CLIENT_CLAUSE = re.compile(r'(?P<body>[^，；。！？\n]+)(?P<end>[，；。！？]|$)?')
+_CONDITION_PREFIX = re.compile(
+    r'^\s*(?:若|如果|一旦|只要|只有|仅当|除非|由于|鉴于|考虑到|'
+    r'(?:当|在)(?=.+(?:时|情况下|前提下)\s*$))')
+_CONSEQUENCE_PREFIX = re.compile(r'\s*(?:则|否则|因此|因而|所以|据此|由此|从而|这意味着)')
+_MISSING_READING = (
+    r'(?:尚|仍)?(?:未(?:成功)?(?:取得|获取|获得|提取|核对|核验|确认)|'
+    r'无法(?:取得|确认|核对|核验)|缺失)')
+_READING_SUBJECT_FIRST = re.compile(r'(?P<scope>.+?)' + _MISSING_READING)
+_READING_STATUS_FIRST = re.compile(
+    r'(?:本次|本版)?(?:尚|仍)?(?:未(?:成功)?(?:取得|获取|获得|提取|核对|核验|确认)|'
+    r'无法(?:取得|确认|核对|核验))(?P<scope>.+)')
+_UNSUPPORTED_READINGS = re.compile(r'(?:任何)?关于(?P<scopes>.+)的判断(?P<each>都)?缺少直接依据')
 _CONDITIONAL_RATIO_NAMES = {
     'raw_margin_v1': r'收入成本(?:原值)?差占(?:营业收入)?比(?:重)?',
     'raw_percent_v1': r'(?:报表)?净利润\s*(?:[/／]|占)\s*(?:营业)?收入(?:原值比|比重)?',
@@ -57,6 +69,26 @@ _CONDITIONAL_RATIO = re.compile(r'(?P<metric>' + '|'.join(
 ) + r')\s*(?:约为|为|约|达|[:：=])?\s*(?P<reading>(?P<number>\d+(?:\.\d+)?)\s*(?P<unit>[%％倍]))')
 _UNIT_READING = re.compile(r'(?<![A-Za-z0-9_.])[+\-−]?\d+(?:[.,]\d+)*\s*(?:%|％|倍|元|点)')
 _EVIDENCE_GAP = '该项数据缺少可核对的依据'
+_QUANTITY_REVIEW_MARKER = re.compile(r'缺少可核对的(?:读数|依据)|读数待补|数值待核对')
+_REJECTED_READING = re.compile(r'[^，；。！？\n]*缺少可核对的(?:读数|依据)$')
+_GENERIC_QUANTITY_GAPS = frozenset((
+    _EVIDENCE_GAP, '该口径的宏观读数缺少可核对的依据', '分项贡献缺少可核对的读数',
+    '同比缺少可核对的读数', '所述利率缺少可核对的读数', '读数待补', '数值待核对',
+))
+_ABANDONED_READING_INTRO = re.compile(
+    r'(?:[^“”「」]{0,60}(?:声明|公告|报告|报表|原文|公报|年报|季报)(?:载明|显示|指出|披露|记载|表明)|'
+    r'(?:较|比|对照)[^“”「」]{1,28}(?:声明|公告|报告|报表|原文|公报|年报|季报))')
+_ABANDONED_COMPARISON = re.compile(
+    r'^(?:(?:较|略|明显|显著)?(?:高于|低于|大于|小于|快于|慢于|等于|好于|差于)|'
+    r'[^“”「」]{1,24}相对(?:强势|弱势)(?:明显|显著)?$)')
+_GAP_LIMIT = re.compile(
+    r'^(?:因此|因而|所以|据此|由此)?[^。！？]{0,28}?(?:仍需|仍待|尚需|仍是待检验|'
+    r'无法|难以|不能|不足以|仅能|只说明|存在不确定性)')
+_QUANTITY_REVIEW_NOTES = frozenset((
+    '部分数值缺少可核对的依据，原稿已留存。',
+    '确定性归因缺少可核对的依据，原稿已留存。',
+    '引文未匹配对应发行人的已留存原件，原稿已留存。',
+))
 _SCALE_ASSUMPTION = '按财务原值同尺度估算，'
 _HK_EVENT_RESULT = re.compile(
     r'(?P<index>恒生科技指数|恒生指数)(?:收盘)?\s*(?P<direction>上涨|下跌|收涨|收跌|涨|跌)\s*'
@@ -64,9 +96,11 @@ _HK_EVENT_RESULT = re.compile(
 _POLICY_DOCUMENT_GAP = (
     r'(?:(?:FOMC|美联储)\s*)?声明(?:正文|原文)(?:尚|仍)?'
     r'(?:未(?:成功)?(?:提取|取得|获得|读取)|缺失)')
+_POLICY_CUTOFF_CONTEXT = r'截至\d{4}-\d{2}-\d{2}已取得材料[，,]'
 _POLICY_ABSENCE = re.compile(
-    r'(?:截至\d{4}-\d{2}-\d{2}已取得材料[，,])?(?:\d{4}-\d{2}-\d{2}\s*)?(?:但)?'
+    r'(?:' + _POLICY_CUTOFF_CONTEXT + r')?(?:\d{4}-\d{2}-\d{2}\s*)?(?:但)?'
     + _POLICY_DOCUMENT_GAP + r'(?:(?:[，,])(?:目标利率区间(?:及其较前次变化)?无法核对|无法确认目标利率区间变化))?(?:[，,；;]|且)')
+_ISO_DAY = re.compile(r'\d{4}-\d{2}-\d{2}')
 _POLICY_CONFIRMED_EASING = (
     (r'若(?:后续确认|声明确认)政策宽松且', '若'),
     (r'需要看到声明正文确认目标利率区间下调、且', '需要观察'),
@@ -75,6 +109,10 @@ _POLICY_CONFIRMED_EASING = (
     (r'[，、]或声明未降息、', '，或'),
     (r'均需以声明正文、', '均需以'),
 )
+_TREASURY_CURVE_CONDITION = re.compile(
+    r'(?:若|如果|一旦)(?P<scenario>(?P<tenor>长端|10年期|短端|2年期)(?:美债)?(?:收益率|利率)?'
+    r'(?:因[^，。；]{1,32}?)?(?P<change>上行|上升|下行|下降|回落)(?:得)?(?:更快|幅度更大)'
+    r'[，,]?(?:从而|导致|使得?|令)(?:曲线|(?:期限)?利差)(?P<slope>变平|平坦化|收窄|变陡|陡峭化|走阔))')
 
 _VALUATION_STATUS = (
     r'(?:估值(?:数据|读数|序列)?\s*(?:缺失|缺项|未(?:取得|获得|获取)|尚未(?:取得|获得|获取))|'
@@ -94,7 +132,8 @@ _REPEATED_DATE = re.compile(r'(?P<iso>\d{4}-(?P<month>\d{2})-(?P<day>\d{2}))'
 _RISK_LABEL = re.compile(r'^\s*(?:风险(?:提示|因素)?|失效条件|反证条件)[：:]\s*')
 _RISK_BREAK = re.compile(r'[。！？；;\n]|[，,](?=\s*(?:若|如果|一旦|否则|反之|风险[：:]|失效条件[：:]))')
 _INVALIDATION = re.compile(r'^(?:否则|条件不成立)|(?:^(?:若|如果|一旦|反之)|则)'
-                           r'[^，。！？；]{0,90}(?:(?:判断|逻辑|观点|策略)(?:失效|不成立)|复核失效|确认失败|判断被推翻)')
+                           r'[^，,。！？；]{0,90}(?:[，,]\s*(?:则)?(?:原|该|本条|上述)?)?'
+                           r'(?:(?:判断|逻辑|观点|策略)(?:失效|不成立)|复核失效|确认失败|判断被推翻)')
 _GENERIC_INVALIDATION = re.compile(r'[，,]?则(?:判断|复核)失效$')
 
 
@@ -113,7 +152,10 @@ def _risk_key(text):
 
 def _risk_comparison_key(text):
     key = _risk_key(text)
-    return _GENERIC_INVALIDATION.sub('则判断失效', key.removeprefix('若')) if _GENERIC_INVALIDATION.search(key) else key
+    if not _GENERIC_INVALIDATION.search(key):
+        return key
+    key = re.sub(r'^(?:若|如果|一旦)', '', key)
+    return _GENERIC_INVALIDATION.sub('则判断失效', key)
 
 
 def risk_clause_keys(statements):
@@ -137,13 +179,131 @@ def _replace_prose_span(value, links, span, replacement):
     return value[:start] + replacement + value[end:], retained
 
 
-def reconcile_policy_prose(value, links, *, easing=False):
-    """Retire obsolete FOMC availability diagnostics after binding the originals."""
+def reconcile_treasury_curve_conditions(value, links):
+    """Keep the stated risk scenario when its prose reverses the spread arithmetic."""
+    for match in reversed(list(_TREASURY_CURVE_CONDITION.finditer(value))):
+        longer = match['tenor'] in ('长端', '10年期')
+        rises = match['change'] in ('上行', '上升')
+        widening = match['slope'] in ('变陡', '陡峭化', '走阔')
+        # With a signed long-minus-short spread, a faster long-end increase
+        # and a faster short-end decrease both widen the spread.
+        if widening != (longer == rises):
+            direction = '走阔' if widening else '收窄'
+            value, links = _replace_prose_span(value, links, match.span('scenario'),
+                '10年期与2年期美债的收益率之差' + direction)
+    return value, links
+
+
+def _reading_scope(value):
+    return re.sub(r'\s+', '', value).casefold()
+
+
+def reconcile_evidence_limits(value, links, verified_scopes):
+    """Retire exact missing-reading statements. Preserve independent uncertainty."""
+    scopes = {_reading_scope(scope) for scope in verified_scopes}
+    if not scopes:
+        return value, list(links)
+
+    def replacement(body):
+        text = body.strip()
+        for pattern in (_READING_SUBJECT_FIRST, _READING_STATUS_FIRST):
+            if (match := pattern.fullmatch(text)) and _reading_scope(match['scope']) in scopes:
+                return ''
+        match = _UNSUPPORTED_READINGS.fullmatch(text)
+        if match and _reading_scope(match['scopes']) in scopes:
+            return ''
+        if match and match['each']:
+            subjects = match['scopes']
+            listed = subjects.split('、') if '、' in subjects else subjects.split('与', 1)
+            remaining = [scope for scope in listed if _reading_scope(scope) not in scopes]
+            if len(remaining) < len(listed):
+                return '关于' + '、'.join(remaining) + '的判断缺少直接依据' if remaining else ''
+        return body
+
+    edits = []
+    for sentence in _CLIENT_SENTENCE.finditer(value):
+        before = missing = None
+        for clause in _CLIENT_CLAUSE.finditer(value, sentence.start(), sentence.end()):
+            body = clause['body']
+            revised = replacement(body)
+            if not revised:
+                if missing is None:
+                    missing = clause
+                continue
+            if missing is not None:
+                edits.append(((missing.start(), clause.start()), ''))
+                missing = None
+            if revised != body:
+                edits.append((clause.span('body'), revised))
+            before = clause
+        if missing is not None:
+            start = before.end('body') if before is not None else missing.start()
+            end = sentence.end()
+            terminal = value[end - 1] if before is not None and value[end - 1] in '。！？' else ''
+            edits.append(((start, end), terminal))
     retained = list(links)
+    for span, revised in reversed(edits):
+        value, retained = _replace_prose_span(value, retained, span, revised)
+    return value, retained
+
+
+def verified_observation_scopes(facts, bound_refs):
+    """Name only original-backed, unambiguous object/period/metric readings."""
+    from .draft_visuals import UNKNOWN_FINANCIAL_UNITS
+
+    if not bound_refs:
+        return set()
+    by_scope = {}
+    for row in facts:
+        keys = tuple(row.get(field) for field in ('code', 'period', 'label'))
+        if all(isinstance(key, str) and key.strip() for key in keys):
+            by_scope.setdefault(keys, []).append(row)
+    scopes = set()
+    for (code, period, label), rows in by_scope.items():
+        identities = {(row.get('field'), row.get('series_basis'), row.get('period_basis'),
+                       row.get('currency'), observation_raw_unit(row), observation_value(row)) for row in rows}
+        if (len(identities) == 1 and any(row['id'] in bound_refs and row.get('value') is not None
+                and observation_raw_unit(row) not in (None, *UNKNOWN_FINANCIAL_UNITS) for row in rows)):
+            scopes.update((f'{code}{period}{label}', f'{code}在{period}的{label}', f'{period}的{code}{label}'))
+    return scopes
+
+
+def reconcile_policy_prose(value, links, *, statement_dates, easing=False):
+    """Retire obsolete FOMC availability diagnostics after binding the originals."""
+    scopes = {'FOMC声明正文', 'FOMC声明原文', '美联储声明正文', '美联储声明原文', '目标利率区间',
+              '目标利率区间变化', '目标利率区间及其前次比较', '目标利率区间及其较前次变化'}
+    if easing:
+        scopes.add('降息幅度')
+    dates = set(statement_dates)
+    dated = {day + separator + scope for day in dates for scope in scopes for separator in ('', '的')}
+    scopes.update(dated)
+    # Released statements cannot resolve another meeting's evidence or scenario.
+    retained = list(links)
+    for match in reversed(list(_CLIENT_SENTENCE.finditer(value))):
+        # A report's material cutoff is not a date of the meeting it discusses.
+        meeting_text = re.sub(_POLICY_CUTOFF_CONTEXT, '', match[0])
+        if set(_ISO_DAY.findall(meeting_text)) - dates:
+            continue
+        start, end = match.span()
+        local = [dict(link, start=link['start'] - start, end=link['end'] - start) for link in retained
+                 if start <= link['start'] and link['end'] <= end]
+        text, local = _reconcile_policy_sentence(match[0], local, scopes, easing)
+        if text != match[0]:
+            value, retained = _replace_prose_span(value, retained, (start, end), text)
+            retained.extend(dict(link, start=link['start'] + start, end=link['end'] + start) for link in local)
+    return value, sorted(retained, key=lambda link: link['start'])
+
+
+def _reconcile_policy_sentence(value, links, scopes, easing):
+    value, retained = reconcile_evidence_limits(value, links, scopes)
     scope_edits = (
         (r'[，；;]' + _POLICY_DOCUMENT_GAP + r'[，,]不能据此确认目标利率区间变化[。！？]?', '。'),
         (r'声明(?:原件)?HTML仅解析出[^；。]+[，,]正文目标利率区间缺失[；;]', '目标利率区间已按声明原文核对。'),
         (r'前版历史结论[^。！？\n]*本版未重新取得声明正文[^。！？\n]*[。！？]?', ''),
+        (r'(?:若|如果)(?:(?:FOMC|美联储)\s*)?声明确认的目标利率区间(?:及其较前次)?变化'
+         r'与当前(?:尚)?无法核对的状态不同[，,]或(?:者)?', '若'),
+        (r'(?:' + _POLICY_CUTOFF_CONTEXT + r')?本版也未取得会议前市场隐含政策路径[，,]无法判断降息在多大程度上(?:已)?被定价',
+         '会前市场对降息的定价程度仍有不确定性'),
         (r'本版也未取得会议前市场隐含政策路径', '会前隐含政策路径尚待核对'),
     )
     for pattern, replacement in scope_edits:
@@ -252,18 +412,42 @@ def split_report_risks(value, known_risks, links=()):
 
 
 def distinct_report_risks(statements, moved=()):
-    unique = {}
-    for text in statements:
-        if isinstance(text, str) and (key := _risk_key(text)):
-            unique.setdefault(key, _RISK_LABEL.sub('', text).strip())
-    result = list(unique.values())
-    covered = {_risk_comparison_key(clause) for clause in risk_clause_keys(result)}
-    for text in moved:
-        key = _risk_comparison_key(text)
-        if key and key not in covered:
-            result.append(text)
-            covered.add(key)
+    result, seen, covered = [], set(), set()
+    for group in (statements, moved):
+        for text in group:
+            key = _risk_comparison_key(text) if isinstance(text, str) else ''
+            if not key or key in seen or key in covered:
+                continue
+            result.append(_RISK_LABEL.sub('', text).strip())
+            seen.add(key)
+            covered.update(_risk_comparison_key(clause) for clause in risk_clause_keys([text]))
     return result
+
+
+def draft_report_risks(draft, reconcile, additional_readings=(), *, internal=False):
+    """Collect risk clauses from the parts each report edition can show."""
+    declared = [reconcile(value)[0] for value in draft_risk_statements(draft) if isinstance(value, str)]
+    known = risk_clause_keys(declared)
+    readings = [draft['conclusion'], *additional_readings]
+    if internal:
+        readings.extend(draft.get('workpaper_notes', ()))
+    for item in draft['logics']:
+        readings.extend(item.get(field) for field in ('analysis', 'implication', 'detail_analysis'))
+        if isinstance(argument := item.get('argument'), dict):
+            readings.extend(argument.values())
+        if internal:
+            readings.extend(item.get('workpaper_notes', ()))
+            readings.extend(item.get('reference_notes', ()))
+    moved = []
+    for value in readings:
+        if isinstance(value, str):
+            moved.extend(split_report_risks(reconcile(value)[0], known)[2])
+    return distinct_report_risks(declared, moved)
+
+
+def _status_qualifies_conclusion(body, text, following):
+    return bool(_CONDITION_PREFIX.match(body) or _CONSEQUENCE_PREFIX.match(text, following)
+                or _QUANTITY_REVIEW_MARKER.search(body) and _GAP_LIMIT.match(text[following:].lstrip()))
 
 
 def _client_status_edits(text, section):
@@ -275,6 +459,8 @@ def _client_status_edits(text, section):
     for clause in _CLIENT_CLAUSE.finditer(text):
         body, end = clause['body'].strip(), clause['end']
         if _CLIENT_STATUS.search(body):
+            if _status_qualifies_conclusion(body, text, clause.end()):
+                continue
             # Drop the affected clause as a unit. Erasing the warning alone
             # would turn a qualified or unsupported reading into a fact.
             yield clause.span(), end if end in ('。', '！', '？') else ''
@@ -284,6 +470,23 @@ def _client_status_edits(text, section):
             # Price and turnover can peak on different dates. A combined
             # superlative without separate readings supplies neither fact.
             yield clause.span(), end if end in ('。', '！', '？') else ''
+
+
+def internal_risk_notes(statements):
+    """Keep source and comparability limits omitted from the shared risk copy."""
+    notes = []
+    for text in statements:
+        groups = []
+        for span, replacement in _client_status_edits(text, 'risk'):
+            if replacement not in ('', '。', '！', '？'):
+                continue
+            start, end = span
+            if groups and groups[-1][1] == start:
+                groups[-1] = (groups[-1][0], end)
+            else:
+                groups.append(span)
+        notes.extend(text[start:end].strip(' ，；。！？') + '。' for start, end in groups)
+    return list(dict.fromkeys(notes))
 
 
 def _client_calculation_mentions(text, ids):
@@ -331,6 +534,19 @@ def requested_strategy_count(question):
     counts = {int(_number(match['count'])) for pattern in _STRATEGY_COUNT_REQUESTS
               for match in pattern.finditer(question)}
     return next(iter(counts)) if len(counts) == 1 and 0 not in counts else None
+
+
+def without_trailing_strategy_count(question):
+    """Separate an independent final layout request from a research question."""
+    if requested_strategy_count(question) is None:
+        return question
+    tail = r'\s*(?:以内|就够|即可)?\s*[。！？?!]?\s*'
+    for pattern in _STRATEGY_COUNT_REQUESTS:
+        for match in pattern.finditer(question):
+            if re.fullmatch(tail, question[match.end():]):
+                return question[:match.start()].rstrip()
+    return question
+
 
 _LEGACY_DIMENSIONS = '每条要写清比较后多知道了什么。财务研究分开看经营规模、利润率和现金回收；事件研究连起事实、传导路径和可观测结果；市场比较解释基准和差异来自哪里。'
 _QUESTION_DRIVEN_ARGUMENT = (
@@ -408,6 +624,7 @@ SCOPED_REPORT_COMMON = (
 DRAFT_TRACKING_BRIEF = (
     '需要后续验证时，可在相应logic中附tracking对象，含indicator、source、window、condition，可附benchmark；'
     '每项为非空文字，source说明今后核对的资料渠道，window给出观察期间或事件，condition说明什么变化需要复核本判断。'
+    'tracking保留参与或复核的先决条件及其来源；按期检验每种头寸收益方向时使用独立的payoff_tests。'
     '跟踪安排写在tracking中，由工作台和详细报告呈现。分析正文保留具体的判断依据和风险。'
     '它是拟定的观察规则，不是当前事实、收益预测、已验证信号或自动监控；不写状态、任务或论点编号。'
     '阈值须说明来自已有依据、登记方法还是本次提出的待验证观察设定；没有依据不制造阈值或比较基准。'
@@ -418,6 +635,11 @@ DRAFT_TRACKING_BRIEF = (
 _INVESTMENT_OPPORTUNITY_BRIEF = (
     '投资机会要回答标的在用户所问期限内可能怎样走、谁能从什么变化中获利、何时有条件参与及什么情况推翻判断。'
     '先辨认现价可能已经反映的预期，再说明尚待兑现的驱动如何改变价格或相对表现。理由从本题和已取得的证据出发，论点按独立收益来源取舍。'
+    '区分参与条件最早可见的时点、用户关心的期限与收益复核期。财报或政策披露日期未经核实时，作为后续验证条件，不把它算作所问期限内可确认的驱动。'
+    '同一驱动可以对应不同收益方向。若一种头寸有利时另一种可能受损，分别写清二者的观察指标和推翻条件。'
+    '对于有登记变动计算的收益来源，在logic的payoff_tests中逐项填写position、calculation_ref、favorable_sign和window。'
+    'position照录本条正文中的具体头寸，window照录正文或tracking中的观察期限。calculation_ref必须出现在本条calculation_refs中，favorable_sign填positive或negative，指观察窗内该变动的有利符号。'
+    '绝对涨跌与相对基准表现、收益率变动与期限利差变动分别绑定；一个指标的有利变化不能代替另一项。无可比计算时保留文字假设。'
     '同一驱动的不同指标放在同一条。若只是历史表现、资产质量或回撤缓冲，说明它如何形成可参与机会，或保留为背景。'
     '判断相对强弱须用相同起终日期和明确价格口径的基准证据，证据不足时只写待验证的假设。累计财务比率不能直接说明单季盈利趋势。'
     '用claim写方向和期限，evidence写最能区别其他解释的依据，reasoning写预期与价格的传导，condition写可观察的参与条件。'
@@ -484,6 +706,7 @@ def report_writing_example(task=None):
             dict(label='条件成立时的可能影响', kind='hypothesis', data_refs=[])])
     if (task is not None and task.get(DRAFT_EDITORIAL_POLICY) == DRAFT_EDITORIAL_VERSION
             and mode in ('research', 'by_question')):
+        logic['payoff_tests'] = []
         logic['implication'] = '投资研究中，说明哪种收益可能来自哪项变化、适用于什么期限。'
         logic['risk'] = '指出哪项可观察变化会削弱收益路径或推翻行情判断。'
     if task is not None and type(task.get('draft_tracking_version')) is int and task['draft_tracking_version'] == 1:
@@ -517,7 +740,9 @@ def client_research_text(value, links=(), *, hide_unverified_amounts=False, edit
     if hide_unverified_amounts:
         for match in reversed(list(_CASH_REPORT_PROCESS_SENTENCE.finditer(value))):
             apply(match.span(), '')
-    while match := _EDITORIAL_CLAUSE.search(value):
+    while match := next((item for item in _EDITORIAL_CLAUSE.finditer(value)
+                        if not _status_qualifies_conclusion(value[item.end('lead'):item.start('tail')],
+                                                            value, item.end())), None):
         lead, tail = match['lead'], match['tail']
         delimiter = tail if lead in ('，', '；') and tail in ('。', '！', '？') else lead
         apply(match.span(), delimiter)
@@ -543,6 +768,61 @@ def client_research_text(value, links=(), *, hide_unverified_amounts=False, edit
         for match in reversed(list(re.finditer(r'[，；]+(?=[。！？]|\n|$)|(?:(?<=\n)|^)[，；。！？]+|(?<=[。！？])[。]+', value))):
             apply(match.span(), '')
     return value, projected
+
+
+def quantity_review_fragments(draft):
+    return {replacement.strip() for edit in draft.get('copy_adjustments', ())
+            if isinstance(edit, dict) and edit.get('reason') == 'draft_quantity_unsubstantiated'
+            and isinstance(replacement := edit.get('replacement'), str)
+            and _REJECTED_READING.fullmatch(replacement.strip())}
+
+
+def quantity_review_note(value):
+    return value.strip() in _QUANTITY_REVIEW_NOTES
+
+
+def compact_quantity_review(value, links=(), *, reviewed=()):
+    """Remove rejected readings and dependent fragments from the reader's copy."""
+    if not _QUANTITY_REVIEW_MARKER.search(value):
+        return value, list(links)
+    edits = []
+    for sentence in _CLIENT_SENTENCE.finditer(value):
+        clauses = list(_CLIENT_CLAUSE.finditer(value, *sentence.span()))
+        bodies = [clause['body'].strip() for clause in clauses]
+        omitted = set()
+        for index, body in enumerate(bodies):
+            if body not in _GENERIC_QUANTITY_GAPS and body not in reviewed:
+                continue
+            clause = clauses[index]
+            if any(link['start'] < clause.end() and link['end'] > clause.start() for link in links):
+                continue
+            following = bodies[index + 1] if index + 1 < len(bodies) else ''
+            if _CONDITION_PREFIX.match(body) or _GAP_LIMIT.match(following):
+                continue
+            omitted.add(index)
+            if index and _ABANDONED_READING_INTRO.fullmatch(bodies[index - 1]):
+                omitted.add(index - 1)
+            if following and _ABANDONED_COMPARISON.match(following) and not _CONDITION_PREFIX.match(following):
+                omitted.add(index + 1)
+        if omitted and len(omitted) == len(clauses):
+            edits.append((sentence.span(), ''))
+            continue
+        for index in sorted(omitted):
+            if index > 0 and index - 1 in omitted:
+                continue
+            last = index
+            while last + 1 in omitted:
+                last += 1
+            start, end = clauses[index].start(), clauses[last].end()
+            replacement = ''
+            if last == len(clauses) - 1 and index > 0 and clauses[index - 1]['end'] in ('，', '；'):
+                start = clauses[index - 1].start('end')
+                replacement = clauses[last]['end'] or ''
+            edits.append(((start, end), replacement))
+    copy = list(links)
+    for span, replacement in reversed(edits):
+        value, copy = _replace_prose_span(value, copy, span, replacement)
+    return value, copy
 
 
 def draft_logic_title(title, claim):
@@ -663,9 +943,84 @@ def calculation_title(calculation, *, include_scope=True):
     if not include_scope:
         return title
     code, period = calculation.get('code'), calculation_period(calculation)
-    if code:
+    if code and not title.startswith(str(code)):
         title = str(code) + '：' + title
     return title + '，' + period if period else title
+
+
+def rmb_amount_readings(first, *other_amounts):
+    """Display confirmed yuan amounts at a common scale that preserves their differences."""
+    from .financial_data import UNIT_FACTORS
+
+    amounts = (first, *other_amounts)
+    distinct = len(set(amounts))
+    largest = max(map(abs, amounts))
+    with localcontext() as context:
+        context.prec = max(40, largest.adjusted() + 8, max(len(value.as_tuple().digits) for value in amounts) + 8)
+        for unit, precision in (('亿元', '0.1'), ('万元', '0.1'), ('元', '0.01')):
+            scale = UNIT_FACTORS[unit]
+            if unit != '元' and largest < scale:
+                continue
+            rounded = tuple((value / scale).quantize(Decimal(precision), rounding=ROUND_HALF_UP) for value in amounts)
+            preserves_nonzero = all(shown or not value for shown, value in zip(rounded, amounts, strict=True))
+            if preserves_nonzero and len(set(rounded)) == distinct:
+                break
+        else:
+            rounded = amounts
+
+    labels = []
+    for value in rounded:
+        whole, _, fraction = format(value if value else Decimal(0), ',f').partition('.')
+        fraction = fraction.rstrip('0')
+        labels.append(f'{whole}.{fraction}{unit}' if fraction else f'{whole}{unit}')
+    return tuple(labels)
+
+
+def percentage_reading_digits(method, value):
+    """Use the registered NAV precision and more places for small percentages."""
+    digits = 4 if method in ('etf_nav_premium_v1', 'etf_daily_nav_premium_v1') else 2
+    value = Decimal(str(value))
+    while value and abs(value) < Decimal(1).scaleb(-digits) and digits < 8:
+        digits += 1
+    return digits
+
+
+def calculation_number(value, *, unit, method):
+    """Format the same registered scalar in prose, figures and calculation notes."""
+    if type(value) not in (int, float, Decimal):
+        return None
+    number = Decimal(str(value))
+    if not number.is_finite():
+        return None
+    from .draft_analysis import format_calculation_value
+
+    places = 4 if unit in ('元/股', '%/年') else 2
+    if unit == '%':
+        places = percentage_reading_digits(method, number)
+    label = format_calculation_value(number, places=places)
+    if unit not in ('%', '百分点/年') and '.' in label and 'e' not in label:
+        return label.rstrip('0').rstrip('.')
+    return label
+
+
+def calculation_result_reading(calculation):
+    output = calculation.get('output', {})
+    unit = calculation.get('unit', output.get('unit', ''))
+    shown = calculation.get('display')
+    if not isinstance(shown, str) or not shown:
+        shown = calculation_number(calculation.get('value', output.get('value')),
+                                   unit=unit, method=calculation.get('method'))
+    return shown + (unit or '') if shown else ''
+
+
+def event_price_reading(calculation):
+    rate = Decimal(calculation['exact'])
+    if rate == 0:
+        return '持平'
+    direction = '上涨' if rate > 0 else '下跌'
+    if abs(rate) < Decimal('0.005'):
+        return f'微{direction[-1]}，幅度不足0.01%'
+    return f'{direction}{abs(rate):.2f}%'
 
 
 def observation_value(row):
@@ -853,7 +1208,7 @@ def observation_raw_unit(row):
     return observation_unit(row)
 
 
-def observation_presentation(row):
+def observation_presentation(row, *, exact_index_points=False):
     """A client reading plus the unchanged original in its evidence link."""
     from .draft_visuals import display_observation
     shown = display_observation(row)
@@ -862,10 +1217,30 @@ def observation_presentation(row):
         if value is not None:
             shown = _valuation_label(value) or shown
     unit = observation_unit(row)
-    if unit == '点' and type(row.get('value')) in (int, float) and abs(row['value']) >= 1:
-        shown = f"{row['value']:,.2f}".rstrip('0').rstrip('.')
+    if unit == '点' and type(row.get('value')) in (int, float):
+        if (exact_index_points and row.get('field') in ('open', 'high', 'low', 'close')
+                and observation_raw_unit(row) == unit):
+            raw = row.get('raw_value', row['value'])
+            if type(raw) in (int, float):
+                shown = format(raw, ',').removesuffix('.0')
+        elif abs(row['value']) >= 1:
+            shown = f"{row['value']:,.2f}".rstrip('0').rstrip('.')
     return dict(value=shown, period=reader_period_label(row.get('period', '')),
                 unit='未确认' if unit == '原始单位待核对' else unit)
+
+
+def detailed_observation_reading(row):
+    """Format a report reading. The evidence panel and dataset keep the recorded input."""
+    value = observation_value(row)
+    unit = observation_raw_unit(row)
+    if row.get('field') in _VALUATION_FIELDS and (number := _valuation_value(row)) is not None:
+        value = _valuation_label(number) or value
+    if unit in ('', '原始单位待核对', '接口原值', '原值'):
+        unit = ''
+        if re.fullmatch(r'[+-]?\d{4,}(?:\.0+)?', value):
+            prefix = '+' if value.startswith('+') else ''
+            value = prefix + format(int(Decimal(value)), ',')
+    return value, unit
 
 
 def draft_quantity_presentation(text, rows):
@@ -919,10 +1294,36 @@ def _basic_unit_cell_matches(row, record, claims):
         return False
 
 
+def _daily_quote_unit_matches(record, row, locator, unit_locator):
+    """The HKEX price and currency are separate fields of the same quote."""
+    from .event_market import event_close_unit
+    from .hkex_quotes import OPERATION, validated_snapshot
+
+    if (record['operation'] != OPERATION or locator.get('field') != 'close'
+            or unit_locator != dict(locator, field='currency')):
+        return False
+    parameters = record['parameters']
+    code, currency = row['code'], parameters.get('currency')
+    if (row.get('unit') != event_close_unit(code, currency)
+            or row.get('currency') != ('RMB' if currency == 'CNY' else currency)):
+        return False
+    try:
+        return any((quote['code'], quote['date'], quote['table'], quote['row'], quote['currency']) ==
+                   (code, row['period'], locator.get('table'), locator.get('row'), currency)
+                   for quote in validated_snapshot(record['snapshot'], parameters))
+    except ContractError:
+        return False
+
+
 def unit_basis_table(rows,records,*,compact=False):
     """Compact provenance for the existing inspector and internal report only."""
+    from .draft_visuals import UNKNOWN_FINANCIAL_UNITS
+    from .source_catalogue import official_record_label
+
+    records = tuple(records)
     known={record['id']:record for record in records};result=[];seen=set();cohorts={}
     filing_snapshots = {}
+    time_bases, time_sources = set(), {}
     labels={'literal_source':'原件字面标注','source_metadata':'iFinD指标目录',
             'registered_field':'已登记字段口径','calibrated_definition':'限定范围的原件校准'}
     from .contracts import fingerprint
@@ -988,6 +1389,37 @@ def unit_basis_table(rows,records,*,compact=False):
             label=(label+'；'+basis['locator']) if valid else '单位依据待定位'
         cohort=None
         record=known.get(row.get('artifact_id'),{})
+        if compact and row.get('axis_role') == 'time' and kind == 'literal_source':
+            artifact = row.get('artifact_id')
+            unit = row.get('unit')
+            series = row.get('series_basis')
+            period_basis = row.get('period_basis')
+            if (record.get('source') == row.get('source') == 'official'
+                    and reference.get('artifact_id') == artifact and isinstance(locator, dict) and locator
+                    and all(isinstance(value, str) and value for value in
+                            (row.get('code'), row.get('field'), row.get('period'), unit, series, period_basis))
+                    and unit not in (*UNKNOWN_FINANCIAL_UNITS, '未确认', '未标注')):
+                if artifact not in time_sources:
+                    publisher = official_record_label(record, records)
+                    operation = record.get('operation')
+                    channel = None
+                    if publisher and operation == 'release_original':
+                        catalogue = known[record['parameters']['catalog_id']]
+                        channel = catalogue['parameters']['channel']
+                    time_sources[artifact] = ((fingerprint(record['snapshot']), (operation, channel, publisher))
+                                              if publisher else (None, None))
+                snapshot_hash, source_scope = time_sources[artifact]
+                unit_locator = reference.get('locator')
+                if (source_scope and snapshot_hash == reference.get('snapshot_hash')
+                        and (unit_locator == locator or _daily_quote_unit_matches(record, row, locator, unit_locator))):
+                    scope = [row.get(key) for key in ('code', 'object_label', 'field', 'label', 'currency', 'period_kind')]
+                    basis = {key: value for key, value in reference.items()
+                             if key not in ('artifact_id', 'snapshot_hash', 'locator')}
+                    key = canonical([source_scope, scope, series, period_basis, unit, row.get('raw_unit', unit),
+                                     locator.get('kind'), locator.get('field'), unit_locator.get('field'), basis])
+                    if key in time_bases:
+                        continue
+                    time_bases.add(key)
         if (compact and row.get('axis_role')=='cross_section' and kind=='literal_source'
                 and reference.get('artifact_id')==row.get('artifact_id')
                 and reference.get('snapshot_hash')==fingerprint(record.get('snapshot'))):
@@ -1105,6 +1537,53 @@ def _filing_calculation_blocks(members, target):
     ]
 
 
+def _retail_contribution_groups(selected, verified, inspectable_refs):
+    """Share a formula only where the same strategy retains its exact inputs."""
+    from .draft_analysis import RETAIL_CONTRIBUTION
+
+    groups = {}
+    for item in selected:
+        calc = verified.get(item['id'])
+        if (not calc or calc['method'] != RETAIL_CONTRIBUTION or calc.get('conditional_equal_scale')
+                or not set(calc['data_refs']) <= inspectable_refs):
+            continue
+        key = (calc['code'], calc['method_version'], calc['unit'], calc['condition'],
+               calc['inputs']['residual'])
+        groups.setdefault(key, []).append(calc)
+    return {members[0]['id']: members for members in groups.values() if len(members) > 1}
+
+
+def _calculation_condition_reading(calculation):
+    from .draft_analysis import METHODS, RETAIL_CONTRIBUTION
+
+    method = calculation['method']
+    registered = METHODS[method]['condition']
+    condition = calculation.get('condition') or registered
+    if method != RETAIL_CONTRIBUTION or condition != registered:
+        return condition
+    if calculation.get('inputs', {}).get('residual') is True:
+        return '用公布的社零同比增速扣除非汽车消费的贡献，估算汽车零售对增速的影响。'
+    return '用公布的金额和同比增速反推上年同期金额，计算各分项的贡献。结果受公报数据舍入影响。'
+
+
+def _retail_contribution_blocks(members, target):
+    from .draft_analysis import formula_mathml
+
+    first = members[0]
+    residual = first['inputs']['residual']
+    title = '汽车对社零同比的贡献' if residual else '社零分项同比贡献'
+    return [
+        dict(kind='heading', level=4, text=title),
+        dict(kind='formula', mathml=formula_mathml(first['method'], residual=residual)),
+        dict(kind='paragraph', text=_calculation_condition_reading(first)),
+        dict(kind='table', rows=[['分项','月份','贡献']]+[
+            [calc['component'], calculation_period(calc), calculation_result_reading(calc)] for calc in members],
+            calculation_rows=[dict(id=calc['id'], data_refs=calc['data_refs'],
+                inspection_label='查看'+calc['component']+calculation_period(calc)+'的计算输入') for calc in members],
+            inspection_target=target),
+    ]
+
+
 def _peer_profit_detail_blocks(logic, verified, target):
     """Show each filing line once, with its group-statement inputs."""
     from .draft_analysis import PEER_NET_AFTER_GROSS, peer_profit_components
@@ -1143,27 +1622,32 @@ def _peer_profit_detail_blocks(logic, verified, target):
     return blocks, covered_calcs, covered_inputs
 
 
-def project_content(content,profile='standard',bindings=None,*,presented_data_refs=(),policy_statement=None):
+def project_content(content,profile='standard',bindings=None,*,presented_data_refs=(),draft_note_reader=None):
     if not isinstance(profile,str) or profile not in PROFILES:raise ContractError('请选择标准报告或详细报告')
     groups={};draft=content.get('draft');bindings=bindings or {}
     known_risks = risk_clause_keys(draft_risk_statements(draft)) if draft else set()
 
     def workpaper_note(value):
-        if policy_statement:
-            value = reconcile_policy_prose(value, [], easing=policy_statement=='easing')[0]
+        if draft_note_reader is not None:
+            return draft_note_reader(value)[0].strip()
         return split_report_risks(value, known_risks)[0].strip()
     scope_labels=financial_scope_labels(content,draft.get('facts',[]) if draft else content.get('evidence',[]))
     if profile=='detailed':
+        readable = bool(draft)
         facts={r['id']:r for r in (draft.get('facts',[]) if draft else content.get('evidence',[]))}
         calculations={r['id']:r for r in (draft.get('calculations',[]) if draft else content.get('calculations',[]))}
         source_records={r['id']:r for r in content.get('source_records',[]) if r.get('task_id')==content.get('task_id') and r.get('research_version')==content.get('research_version')}
         labels=publication_source_labels(content)
-        validated, verified_filing = {}, {}
-        if draft and any(logic.get('stock_quality_readout') or logic.get('peer_profit_details')
-                         for logic in draft.get('logics', [])):
+        from .draft_analysis import RETAIL_CONTRIBUTION
+
+        validate_filing = draft and any(logic.get('stock_quality_readout') or logic.get('peer_profit_details')
+                                        for logic in draft.get('logics', []))
+        validated, verified = {}, {}
+        if draft and (validate_filing
+                      or any(calc.get('method') == RETAIL_CONTRIBUTION for calc in calculations.values())):
             from .draft_visuals import _calculation_dependencies
 
-            verified_filing = _calculation_dependencies(content)
+            verified = _calculation_dependencies(content)
         if draft and draft.get('visual_layout_version') == 2:
             from .draft_visuals import _validated
             validated = {row['id']: row for row in _validated(content)}
@@ -1202,7 +1686,7 @@ def project_content(content,profile='standard',bindings=None,*,presented_data_re
                 # adjacent answer already presents those observations.
                 printed.difference_update(ref for calc in selected for ref in calc['input_refs'])
             if draft and logic.get('peer_profit_details'):
-                detail_verified = {ref: item for ref, item in verified_filing.items() if set(item['data_refs']) <= allowed}
+                detail_verified = {ref: item for ref, item in verified.items() if set(item['data_refs']) <= allowed}
                 profit_blocks, component_calcs, component_inputs = _peer_profit_detail_blocks(
                     logic, detail_verified, 'draft-basis-'+str(index))
                 blocks.extend(profit_blocks)
@@ -1220,8 +1704,17 @@ def project_content(content,profile='standard',bindings=None,*,presented_data_re
                 referenced={row['id'] for group in shared for row in group}
                 inline=[row for row in unshown if row['id'] not in referenced]
                 blocks.append(dict(kind='heading',level=3,text='数据依据'))
-                if inline:blocks.append(dict(kind='table',data_refs=[row['id'] for row in inline],rows=[['对象与指标',observation_period_heading(inline),'原值','单位']]+[
-                    [observation_title(r)+('，'+scope_labels[r['id']] if r['id'] in scope_labels else ''),reader_period_label(r.get('period','')),observation_value(r),observation_raw_unit(r)] for r in inline]))
+                if inline:
+                    headers = ['对象与指标', observation_period_heading(inline), '读数' if readable else '原值', '单位']
+                    readings = []
+                    for row in inline:
+                        label = observation_title(row)
+                        if row['id'] in scope_labels:
+                            label += '，' + scope_labels[row['id']]
+                        value, unit = (detailed_observation_reading(row) if readable else
+                                       (observation_value(row), observation_raw_unit(row)))
+                        readings.append([label, reader_period_label(row.get('period', '')), value, unit])
+                    blocks.append(dict(kind='table', data_refs=[row['id'] for row in inline], rows=[headers, *readings]))
                 for group in shared:
                     source=source_records.get(group[0].get('artifact_id'),{})
                     parent=source.get('snapshot',{}).get('parsed',{}).get('index_code','')
@@ -1240,15 +1733,19 @@ def project_content(content,profile='standard',bindings=None,*,presented_data_re
                     dict(kind='paragraph',text='来源：'+entry.get('source',''))])
             if selected:
                 from .draft_analysis import formula_mathml,METHODS
-                grouped, filing_groups = {}, {}
-                if validated or verified_filing:
+                grouped, filing_groups, retail_groups = {}, {}, {}
+                if validated or verified:
                     inspectable = {row['id'] for row in logic_basis(content, logic)[0]}
                     grouped = _financial_change_groups(content, selected, validated, inspectable)
                     booked = {calc['id'] for _, members in grouped.values() for calc in members}
-                    filing_groups = _filing_calculation_groups(selected, verified_filing, inspectable, booked)
+                    if validate_filing:
+                        filing_groups = _filing_calculation_groups(selected, verified, inspectable, booked)
+                    retail_groups = _retail_contribution_groups(selected, verified, inspectable)
                 collapsed = {calc['id'] for _, members in grouped.values() for calc in members[1:]}
-                collapsed.update(calc['id'] for members in filing_groups.values() for calc in members[1:])
-                if grouped or filing_groups:
+                for groups_by_method in (filing_groups, retail_groups):
+                    collapsed.update(calc['id'] for members in groups_by_method.values() for calc in members[1:])
+                has_groups = bool(grouped or filing_groups or retail_groups)
+                if has_groups:
                     blocks.append(dict(kind='heading',level=3,text='计算依据'))
                 for calc_index, calc in enumerate(selected):
                     if calc['id'] in collapsed:
@@ -1259,13 +1756,18 @@ def project_content(content,profile='standard',bindings=None,*,presented_data_re
                     if calc['id'] in filing_groups:
                         blocks.extend(_filing_calculation_blocks(filing_groups[calc['id']], 'draft-basis-'+str(index)))
                         continue
+                    if calc['id'] in retail_groups:
+                        blocks.extend(_retail_contribution_blocks(retail_groups[calc['id']], 'draft-basis-'+str(index)))
+                        continue
                     first=len(blocks)
-                    if calc_index == 0 and not grouped and not filing_groups:
+                    if calc_index == 0 and not has_groups:
                         blocks.append(dict(kind='heading',level=3,text='计算依据'))
                     blocks.append(dict(kind='paragraph',text=calculation_title(calc)))
                     if calc['method'] in METHODS:
-                        blocks.append(dict(kind='formula',mathml=formula_mathml(calc['method'])))
-                        blocks.append(dict(kind='paragraph',text=calc.get('condition') or METHODS[calc['method']]['condition']))
+                        residual = calc['method'] == RETAIL_CONTRIBUTION and calc.get('inputs', {}).get('residual') is True
+                        blocks.append(dict(kind='formula', mathml=formula_mathml(calc['method'], residual=residual,
+                            comparison_kind=calc.get('comparison_kind'))))
+                        blocks.append(dict(kind='paragraph',text=_calculation_condition_reading(calc)))
                         if calc.get('conditional_equal_scale'):
                             blocks.append(dict(kind='paragraph',text='原始单位未明确，比较以各输入尺度一致为前提。'))
                     elif not draft:
@@ -1279,11 +1781,11 @@ def project_content(content,profile='standard',bindings=None,*,presented_data_re
                             limitations = '；'.join(limitations)
                         if limitations:
                             blocks.append(dict(kind='paragraph',text=limitations))
-                    output=calc.get('output',{})
-                    blocks.append(dict(kind='paragraph',text='结果：'+str(calc.get('display',output.get('value','')))+str(calc.get('unit',output.get('unit','')))))
+                    if result := calculation_result_reading(calc):
+                        blocks.append(dict(kind='paragraph', text='结果：' + result))
                     for block in blocks[first:]:block['calculation_ref']=calc['id']
             notes = [text for note in logic.get('workpaper_notes', [])
-                     if (text := workpaper_note(note))]
+                     if (text := workpaper_note(note)) and not quantity_review_note(text)]
             if notes:
                 blocks.append(dict(kind='heading',level=3,text='研究备注'))
                 blocks.extend(dict(kind='paragraph',text=note) for note in notes)
@@ -1335,9 +1837,9 @@ def reader_notes(content, *, client=False, comparison_refs=None):
             consolidated = research_market_inputs_enabled(content) and all(row['method'] == 'raw_change_v1'
                 and requested_financial_statement(content, row['rows']) == '合并报表' for row in comparisons)
             if consolidated:
-                notes.append('财务同比按两期合并报表的同名项目测算。')
+                notes.append('财务同比按两期合并报表的同名项目测算。若计量单位不一致，同比增速须统一口径后重算。')
             else:
-                notes.append('同比与比率以计量口径一致为比较前提。' if comparison_refs is not None
+                notes.append('若计量单位不一致，同比和比率须统一口径后重算。' if comparison_refs is not None
                              else '若报表披露口径不同，同比和比率需重新计算。')
         elif any(analysis_field(row) in FINANCIAL and observation_raw_unit(row) in UNKNOWN_FINANCIAL_UNITS
                  for comparison in comparisons for row in comparison['rows']):
@@ -1364,13 +1866,18 @@ def _publication_calculation_context(calc, positions, rows, *, draft):
     refs = calc.get('data_refs' if draft else 'input_refs')
     if not isinstance(refs, list):
         refs = []
+    event_spread = False
     if draft:
-        from .draft_analysis import GROSS_BRIDGE_INPUTS, GROSS_BRIDGE_METHODS, PEER_NET_AFTER_GROSS, PEER_PROFIT_INPUTS
+        from .draft_analysis import (EVENT_MARKET_SPREAD, EVENT_SPREAD_INPUTS, GROSS_BRIDGE_INPUTS,
+                                     GROSS_BRIDGE_METHODS, PEER_NET_AFTER_GROSS, PEER_PROFIT_INPUTS)
 
         method = calc.get('method')
+        event_spread = method == 'raw_percentage_points_v1' and calc.get('comparison_kind') == EVENT_MARKET_SPREAD
         roles = GROSS_BRIDGE_INPUTS if method in GROSS_BRIDGE_METHODS else _DRAFT_CALCULATION_INPUT_LABELS.get(method, ())
         if method == PEER_NET_AFTER_GROSS:
             roles = PEER_PROFIT_INPUTS
+        if event_spread:
+            roles = EVENT_SPREAD_INPUTS
         if len(roles) != len(refs):
             roles = ['原值'] * len(refs)
         bindings = list(zip(roles, refs))
@@ -1399,6 +1906,17 @@ def _publication_calculation_context(calc, positions, rows, *, draft):
         condition = '以原值单位一致为前提。' + condition
     result = {key: value for key, value in (('code', subject), ('period', period), ('condition', condition))
               if isinstance(value, str) and value}
+    if event_spread:
+        benchmark = calc.get('benchmark_code')
+        if isinstance(period, str):
+            before, _, after = period.partition('至')
+            expected = [(code, day) for code in (calc.get('code'), benchmark) for day in (before, after)]
+            if (isinstance(benchmark, str) and benchmark and before < after
+                    and [(row[0], row[2]) for row in input_rows] == expected):
+                result.update(benchmark_code=benchmark, comparison_kind=EVENT_MARKET_SPREAD, base_period=before)
+        if 'benchmark_code' not in result:
+            for item in inputs:
+                item['label'] = '原值'
     if inputs:
         result['input_rows'] = inputs
         if (len(inputs) == 2 and inputs[0]['label'] == '基期'

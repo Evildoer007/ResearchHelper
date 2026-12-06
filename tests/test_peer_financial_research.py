@@ -355,3 +355,126 @@ def test_natural_operating_prompt_can_name_covered_metrics_without_narrowing_oth
     bank = task(phrase.replace('半导体板块', '银行板块'))
     assert not operating_report_question(bank)
     assert industry_operating_scope(bank, direct=True) is None
+
+
+@pytest.mark.parametrize(('changes', 'expected', 'small_cash'), [
+    ((-10, -20, -30), '样本公司营业收入均同比下降，合成样本1降幅最小', False),
+    ((0, 0, 0), '样本公司营业收入均同比持平。', False),
+    ((-10, -10, -10), '样本公司营业收入均同比下降10.0%。', False),
+    ((10, 10, 10), '样本公司营业收入均同比增长10.0%。', False),
+    ((10, 10, 10), '样本公司营业收入均同比增长10.0%。', True),
+])
+def test_peer_revenue_direction_matches_filing_returns_in_both_editions(tmp_path, monkeypatch, changes, expected, small_cash):
+    """Synthetic consolidated statements exercise normal reading, ranking and both report editions."""
+    from io import BytesIO
+    import json
+    from unittest.mock import patch
+    from lxml import html
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+    from reportlab.pdfgen import canvas
+    from researchhelper.draft_analysis import analyze
+    from researchhelper.draft_sources import observations
+    from researchhelper.drafts import compose, normalize_report, source_binding
+    from researchhelper.evidence import EvidenceCollector, IFIND_REPORT_FIELDS
+    from researchhelper.report_designer import design
+
+    archive = ResearchArchive(tmp_path)
+    engine = ResearchAgent(archive, ROOT, offline=True, require_argument_support=True, draft_first=True)
+    try:
+        task = engine.create(QUESTION, entry='行业', research_mode='current')
+        task['synthetic'] = True
+        scope = peer_financial_scope(task)
+        if small_cash:
+            from researchhelper import financial_sources
+            active_scope = dict(scope, operating_drivers=True)
+            monkeypatch.setattr(financial_sources, 'peer_financial_scope', lambda current: active_scope
+                                if current['id'] == task['id'] else peer_financial_scope(current))
+        codes = scope['codes']
+        collector = EvidenceCollector(offline=False)
+        pdfmetrics.registerFont(UnicodeCIDFont('STSong-Light'))
+        for index, (code, change) in enumerate(zip(codes, changes, strict=True), 1):
+            raw = BytesIO()
+            document = canvas.Canvas(raw, invariant=1)
+            document.setFont('STSong-Light', 12)
+            lines = ['合并及母公司利润表', '2026 年 1 月 1 日至 6 月 30 日止期间', '本集团 本公司',
+                     '2026 年 1-6 月', '人民币元', '2025 年 1-6 月', '人民币元',
+                     '2026 年 1-6 月', '人民币元', '2025 年 1-6 月', '人民币元',
+                     f'一、营业总收入 {(100+change)*1000000:,}.00 100,000,000.00 900.00 800.00',
+                     '归属于母公司股东的净利润 16,000,000.00 13,000,000.00 100.00 80.00']
+            if small_cash:
+                lines = ['合并利润表', '2026年1—6月', '单位：人民币元', '项目 2026年半年度 2025年半年度',
+                         f'营业收入 {(100+change)*1000000:,} 100,000,000', '营业成本 55,000,000 50,000,000',
+                         '归属于母公司股东的净利润 16,000,000 13,000,000']
+            for row, line in enumerate(lines):
+                document.drawString(30, 775-row*20, line)
+            if small_cash:
+                document.showPage()
+                document.setFont('STSong-Light', 12)
+                cash_lines = ['合并现金流量表', '单位：人民币元', '项目 2026年半年度 2025年半年度',
+                              '一、经营活动产生的现金流量：', '销售商品、提供劳务收到的现金 980 1,020',
+                              '经营活动产生的现金流量净额 -20 70', '二、投资活动产生的现金流量：']
+                for row, line in enumerate(cash_lines):
+                    document.drawString(30, 775-row*20, line)
+            document.save()
+            item = dict(reportDate='2026-08-01', thscode=code, secName=f'合成样本{index}',
+                reportTitle=f'合成样本{index}2026年半年度报告', seq=f'peer_{index}', ctime=None,
+                pdfURL=f'https://static.cninfo.com.cn/finalpage/synthetic-peer-{index}.pdf')
+            def sent(task, request, timeout, event):
+                event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
+                assert json.loads(request.data)['codes'] == code
+                return dict(errorcode=0, tables=[item])
+            def download(task, url, timeout, event, source_id=None):
+                event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
+                assert url == item['pdfURL']
+                return raw.getvalue()
+            with patch.object(collector, '_http_json', side_effect=sent), patch.object(collector, '_download_original', side_effect=download):
+                directory = collector.external(task, 'ifind', 'report_query', dict(codes=code, functionpara={},
+                    beginrDate='2026-07-01', endrDate='2026-08-31', outputpara=','.join(f+':Y' for f in IFIND_REPORT_FIELDS)),
+                    {'access_token':'OFFLINE_TEST'})
+                task['source_records'].append(directory)
+                original = collector.external(task, 'ifind', 'filing_original', dict(catalog_id=directory['id'],
+                    source_id=item['seq']), {})
+                task['source_records'].append(original)
+        facts = observations(task)
+        task['draft_analysis'] = analyze(task, facts)
+        calcs = task['draft_analysis']['results']
+        report = normalize_report({}, task, facts, retained_data_only=True)
+        task['draft_report'] = dict(report, facts=facts, calculations=calcs, source_binding=source_binding(task))
+        content = compose(task)
+        for profile in ('standard', 'detailed'):
+            edition = design(content, ROOT, profile=profile)
+            paper = html.document_fromstring(edition['html'])
+            visible = paper.find('.//main').text_content()
+            assert expected in visible, report['conclusion']
+            assert '本次结论限于所选可比公司' in visible
+            if small_cash:
+                assert '经营现金流净额由70元降至-20元' in visible
+                assert '销售收款同比减少40元' in visible
+                assert '其余经营收支净额同比减少50元' in visible
+                assert '0.0亿元' not in visible
+            chart = next(view for view in edition['document']['visual_sources'].values() if view['kind'] == 'peer_growth')
+            series = chart['auto_visual']['data']['series'][0]
+            assert series['name'] == '营业收入' and series['values'] == list(changes)
+            facts_by_id = {row['id']: row for row in facts}
+            for code, change, refs in zip(codes, changes, chart['series_point_refs'][0], strict=True):
+                before, after = [facts_by_id[ref] for ref in refs]
+                assert before['code'] == after['code'] == code
+                assert (before['period'], after['period']) == ('2025-06-30', '2026-06-30')
+                assert before['value'] == 100000000
+                assert after['value'] == (100 + change) * 1000000
+    finally:
+        engine.close_runtime()
+
+
+@pytest.mark.parametrize(('amounts', 'expected'), [
+    (('0', '0.01'), ('0元', '0.01元')),
+    (('0.0001', '-0.0001'), ('0.0001元', '-0.0001元')),
+    (('23450000', '23550000'), ('2,345万元', '2,355万元')),
+    (('120000000', '130000000'), ('1.2亿元', '1.3亿元')),
+    (('120000000', '120000001'), ('120,000,000元', '120,000,001元')),
+])
+def test_client_rmb_precision_preserves_direction_and_distinct_readings(amounts, expected):
+    from researchhelper.publication_content import rmb_amount_readings
+
+    assert rmb_amount_readings(*map(Decimal, amounts)) == expected

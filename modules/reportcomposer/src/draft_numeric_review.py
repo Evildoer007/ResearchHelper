@@ -9,18 +9,21 @@ from .draft_sources import (CLIENT_COPY_ATTRIBUTION_VERSION, CLIENT_COPY_MARKET_
                             CLIENT_COPY_MARKET_LEVEL_VERSION, CLIENT_COPY_POLICY, CLIENT_COPY_VERSIONS,
                             _sequence_day, client_observation_links_enabled,
                             disclosure_excerpt_hash, historical_original_scope, writing_context)
-from .draft_analysis import FINANCIAL, NAV_FIELDS, VALUATION_ATTRIBUTION, VALUATION_POSITION, _day
+from .draft_analysis import (FINANCIAL, NAV_FIELDS, VALUATION_ATTRIBUTION, VALUATION_POSITION,
+                             YIELD_BASIS_POINTS, YIELD_CURVE_SHIFT, _day)
 from .draft_economic_scope import (DraftEconomicScope, continuation_window, generic_reading, preceding_comparison_window,
                                   observation_window, reading_change, reading_pair)
 from .draft_filing_amounts import is_filing_amount, segment_field
 from .draft_financial_scope import DraftFinancialScope, _SCOPE_LIMITATION, financial_document_matches, has_financial_scope
 from .market_series import VALUATION_HISTORY_POLICY, VALUATION_HISTORY_VERSIONS, valuation_attribution_enabled
-from .numeric_integrity import (DRAFT_CLAUSE_BOUNDARY, _DRAFT_CODE, _DRAFT_FULL_DAY, _OTHER_RETURN_LABEL, _RETURN_LABEL,
-                                _draft_periods, _matches, _same_unit, draft_day_intervals, draft_quantities,
+from .numeric_integrity import (DRAFT_CLAUSE_BOUNDARY, DraftPeriod, _DRAFT_CODE, _DRAFT_FULL_DAY, _NUMBER,
+                                _OTHER_RETURN_LABEL, _RETURN_LABEL, _draft_periods, _matches, _number,
+                                _same_unit, CALCULATION_RESULT_UNIT_POLICY, calculation_result_labels,
+                                calculation_result_matches, draft_day_intervals, draft_quantities,
                                 draft_quantity_scope, draft_quantity_scopes_match,
                                 draft_quantity_source_matches, literal_quantity_qualifiers,
                                 literal_quantity_ranges, quantity_qualifiers_enabled,
-                                quantity_ranges_enabled, split_draft_clauses)
+                                quantity_ranges_enabled, split_draft_clauses, unitless_calculation_results)
 from .tinyshare_sources import analysis_field
 
 
@@ -31,7 +34,8 @@ _VALUATION_CONTRIBUTION = re.compile(
     r'隐含(?:的)?滚动(?:每股)?盈利|隐含盈利)[^，,。；;]{0,10}?'
     r'(?P<action>贡献|拉动|拖累)(?:了|为|约|达|\s)*$', re.I)
 _VALUATION_HISTORY_LENGTH = re.compile(r'(?:近|过去|此前)\s*(\d+|[一二两三四五六七八九十]+)\s*个?(月|年)')
-_ASSUMPTION = re.compile(r'^\s*(?:若|假如|假定|假设|如果|倘若|压力情景|情景假设|用户(?:设定|要求)|观察阈值)')
+_ASSUMPTION = re.compile(r'^\s*(?:(?:未来|后续)\s*)?(?:若|假如|假定|假设|如果|倘若|压力情景|情景假设|'
+                         r'用户(?:设定|要求)|观察阈值)')
 _CONSEQUENCE = re.compile(r'则|那么|预计|预测|可推得|将(?=上涨|下跌|升至|降至|达到|获得)')
 _CONDITION_END = re.compile(r'\s*(?:时|的情况下|的情景)(?:$|[的为可需则])')
 _PROJECTED_READING = re.compile(r'预计|预估|预测|预期(?:将|会)|假设|假定|情景假设|目标(?:为|值)')
@@ -72,6 +76,13 @@ _EXPLICIT_CAUSAL_ATTRIBUTION = re.compile(
 _CONDITIONAL_LEAD = re.compile(r'(?:或可|有助于|推测|情景下|条件下|前提是|取决于|若|如果|倘若)')
 _CAUSAL_NEGATION = re.compile(r'(?:并非|并不是|不是|不能说是|否认|不(?:会|足以|一定|必然)?\s*$)')
 _SOURCE_QUOTE = re.compile(r'(?:原文|公告|文件|声明)(?:称|写道|指出|披露|提到)[:：]?\s*[“「](?P<quote>[^”」]+)[”」]')
+# Aggregate trading volume cannot identify the holders who sold or their motives.
+_VOLUME_MOTIVE = re.compile(
+    r'(?P<observation>(?:(?:成交量|成交额|量能)(?:放大|扩大|收缩|萎缩|增加|下降)|'
+    r'(?:放量|缩量)(?:下跌|回落|上涨|反弹|冲高|回踩|企稳)?))'
+    r'(?P<separator>[，,]?)'
+    r'(?P<inference>(?:说明|表明|反映|证明|意味着)(?:了)?'
+    r'(?P<motive>获利盘(?:兑现|出逃|离场)|投资者获利了结|资金关注(?:未散|不减)|主力(?:出逃|吸筹|洗盘)))(?=$|[，,。；;！!\n”」])')
 _CAUSAL_GAP = '该变化的原因仍需验证'
 _PATH_CAUSAL_GAP = '影响待验证'
 _DISCLOSED_VALUE = re.compile(r'(?:读数|数值)?(?:为|约为|约|是|报|录得|[:：=])?\s*$')
@@ -125,6 +136,133 @@ _MARKET_PREFACE = re.compile(r'(?:(?:截至|截止(?:到|至)?)\s*)?' + _MARKET_
 _BARE_MARKET_LEVEL = re.compile(r'(?P<label>' + '|'.join(sorted((*_MARKET_LEVELS, '单位净值'), key=len, reverse=True))
                                 + r')(?:\s*' + _MARKET_STAMP + r')?' + _MARKET_LEVEL_LEAD
                                 + r'(?P<value>\d+(?:\.\d+)?)(?![\d.,%％A-Za-z])')
+RATE_CALCULATION_METHODS = {
+    'treasury_event_move': YIELD_BASIS_POINTS,
+    'treasury_term_spread': YIELD_BASIS_POINTS,
+    'treasury_curve_shift': YIELD_CURVE_SHIFT,
+    'lpr_move': YIELD_BASIS_POINTS,
+}
+_RATE_INSTRUMENTS = {
+    'treasury': re.compile(r'美债|美国国债|美国公债|(?<![A-Za-z0-9])DGS\d{1,2}(?![A-Za-z0-9])', re.I),
+    'lpr': re.compile(r'(?<![A-Za-z])LPR(?![A-Za-z])|贷款(?:市场)?报价利率', re.I),
+}
+RATE_OBSERVATION_FIELDS = {'treasury': 'treasury_yield', 'lpr': 'lpr_quote'}
+_RATE_TERM = re.compile(r'(?<![\dA-Za-z])(?:DGS(?P<code>\d{1,2})(?![A-Za-z0-9])|'
+                        r'(?P<tenor>\d{1,2}|[一二两三四五六七八九十]{1,3})'
+                        r'(?:年期|年(?=及|和|与|、|减|利差|美债|收益率)|Y(?![A-Za-z])))', re.I)
+_RATE_MEASURE = re.compile(r'收益率|利差|报价|短端|长端|\bLPR\b', re.I)
+_OTHER_RATE_MEASURE = re.compile(r'实际收益率|通胀保值|总收益|总回报|持有回报|收益预期|风险溢价|期限溢价|'
+                                 r'信用利差|中美利差|期货|盘中|债券价格|房贷利率|净息差')
+_RATE_UP = re.compile(r'(?:扩大|走阔|走陡|增厚|变陡|上调|上升|上行|上涨|升高)(?:了|约|近|为)?\s*$')
+_RATE_DOWN = re.compile(r'(?:缩小|缩窄|收窄|走窄|变平|下调|下行|下降|下跌|回落)(?:了|约|近|为)?\s*$')
+_RATE_LEVEL = re.compile(r'(?:由|从|至|到|变为|保持在|为|是)\s*$')
+_RATE_UP_TO = re.compile(r'(?:升|上涨|上升|上行|扩大|走阔)(?:至|到)\s*$')
+_RATE_DOWN_TO = re.compile(r'(?:降|下跌|下降|下行|收窄|缩小)(?:至|到)\s*$')
+_RATE_COMPARISONS = {'treasury_event_move': {'session'}, 'treasury_curve_shift': {'session'},
+                     'lpr_move': {'month', 'sequential'}}
+_RATE_SHORT_DATE = re.compile(r'(?<![\d年])(?P<month>\d{1,2})月(?P<day>\d{1,2})日'
+                              r'(?:(?:至|到)(?:(?P<end_month>\d{1,2})月)?(?P<end_day>\d{1,2})日)?')
+_BASIS_POINT_END = r'(?=' + _NUMBER + r'\s*个?基点(?![A-Za-z0-9/／]))'
+_SHARED_BASIS_POINTS = re.compile(r'(?P<number>' + _NUMBER + r')\s*个?\s*(?:和|与|及|、)\s*' + _BASIS_POINT_END)
+_SHARED_BASIS_POINT_LEVELS = re.compile(r'(?:由|从)\s*(?P<number>' + _NUMBER + r')\s*个?\s*'
+    r'(?:(?:升|降|上升|下降|上行|下行|扩大|收窄|走阔|缩小)?(?:至|到)|变为)\s*' + _BASIS_POINT_END)
+
+
+def _rate_tenors(value):
+    tenors = []
+    for match in _RATE_TERM.finditer(value):
+        try:
+            tenors.append(int(_number(match['code'] or match['tenor'])))
+        except ContractError:
+            return []
+    return tenors
+
+
+def _rate_period(text, scope):
+    """Use the latest written anchor within the same statement."""
+    if scope.period or scope.base:
+        return scope
+    anchors = [(end, period) for _, end, period in _draft_periods(text)]
+    for match in _RATE_SHORT_DATE.finditer(text):
+        month = int(match['month'])
+        day = f'{month:02d}{int(match["day"]):02d}'
+        end = f'{int(match["end_month"] or month):02d}{int(match["end_day"]):02d}' if match['end_day'] else day
+        anchors.append((match.end(), DraftPeriod(None, end, day if match['end_day'] else '')))
+    if anchors:
+        return scope._replace(period=max(anchors, key=lambda item: (item[0], bool(item[1].year)))[1])
+    return scope
+
+
+def _rate_candidates(clause, before, scope, title, number_index, numbers, rows, calculations):
+    """Select the instrument, tenor and window before comparing any magnitude."""
+    number, comparison, previous_end = numbers[number_index]
+    if number['unit'] not in ('基点', '%') or 'interval' in number:
+        return None
+    prefix = clause[:number['start']]
+    local = prefix[previous_end:]
+    families = [family for family, pattern in _RATE_INSTRUMENTS.items() if pattern.search(prefix)]
+    if not families and (_RATE_MEASURE.search(prefix) or (_RATE_TERM.search(prefix) and _RATE_LEVEL.search(local))):
+        families = [family for family, pattern in _RATE_INSTRUMENTS.items() if pattern.search(before + ' ' + (title or ''))]
+    if not families:
+        return None
+    if len(families) != 1:
+        return number['unit'] == '%', [], prefix
+    if _OTHER_RATE_MEASURE.search(prefix):
+        return None
+    family, = families
+    tenors = _rate_tenors(prefix)
+    level = number['unit'] == '%'
+    down, up = bool(_RATE_DOWN.search(local)), bool(_RATE_UP.search(local))
+    if family == 'treasury' and '利差' in prefix:
+        if level or (tenors and set(tenors) != {2, 10}) or ('减' in prefix and tenors[:2] != [10, 2]):
+            return level, [], prefix
+        kind = 'treasury_curve_shift' if down or up else 'treasury_term_spread'
+        code = None
+    else:
+        if len(tenors) > 1 and '分别' in prefix and len(numbers) == len(tenors):
+            tenors = [tenors[number_index]]
+            if not (down or up):
+                first = clause[:numbers[0][0]['start']]
+                down, up = bool(_RATE_DOWN.search(first)), bool(_RATE_UP.search(first))
+        if len(set(tenors)) != 1 or level and (down or up):
+            return level, [], prefix
+        kind = 'treasury_event_move' if family == 'treasury' else 'lpr_move'
+        code = f'DGS{tenors[0]}' if family == 'treasury' else f'LPR{tenors[0]}Y'
+    if scope.base is not None or down and up:
+        return level, [], prefix
+    scope = _rate_period(before + prefix, scope)
+    period = scope.period
+    is_point = level or kind == 'treasury_term_spread'
+    if comparison and (is_point or comparison not in _RATE_COMPARISONS.get(kind, ())):
+        return level, [], prefix
+    if is_point and len(numbers) == 2 and numbers[0][0]['unit'] == numbers[1][0]['unit']:
+        left, right = (item for item, _, _ in numbers)
+        transition = clause[left['end']:right['start']]
+        if ((_RATE_UP_TO.search(transition) and left['value'] >= right['value'])
+                or (_RATE_DOWN_TO.search(transition) and left['value'] <= right['value'])):
+            return level, [], prefix
+    if is_point and len(numbers) == 2 and period and period.start and _RATE_LEVEL.search(local):
+        if number_index == 0:
+            start = period.start
+            period = DraftPeriod(start[:4] if len(start) == 8 else period.year, start[-4:])
+        else:
+            period = period._replace(start='')
+    if is_point and period and period.start:
+        return level, [], prefix
+    scope = scope._replace(period=period)
+    if level:
+        return True, [row for row in rows if row['field'] == RATE_OBSERVATION_FIELDS[family]
+                       and row['code'] == code and row['unit'] == '%' and draft_quantity_source_matches(row, scope)], prefix
+    matching = []
+    for calc in calculations:
+        if (calc.get('comparison_kind') != kind or calc.get('method') != RATE_CALCULATION_METHODS[kind]
+                or calc.get('unit') != '基点' or code is not None and calc.get('code') != code):
+            continue
+        window = calc['period']
+        observed = draft_quantity_scope(window, len(window))._replace(code=calc.get('code'))
+        if draft_quantity_scopes_match(scope, observed):
+            matching.append(calc)
+    return False, matching, '下行' if down else '上行' if up else prefix
 
 
 def _market_measure_span(prefix, label, family):
@@ -465,6 +603,16 @@ def _draft_numbers(clause, *, market_preface=False, dated_market_levels=False, m
     from .publication_content import _VALUATION_QUOTE
 
     found = draft_quantities(clause, scaled_counts=check_qualifiers)
+    shared = list(_SHARED_BASIS_POINT_LEVELS.finditer(clause))
+    if (respective := clause.find('分别')) >= 0:
+        shared.extend(_SHARED_BASIS_POINTS.finditer(clause, respective + len('分别')))
+    for match in shared:
+        start, end = match.span('number')
+        if any(number['start'] < end and start < number['end'] for number in found):
+            continue
+        token = match['number']
+        found.append(dict(start=start, end=end, text=token, value=_number(token), unit='基点',
+                          digits=len(token.partition('.')[2]) if '.' in token and 'e' not in token.lower() else None))
     intervals = list(literal_quantity_ranges(clause)) if check_ranges else []
     if intervals:
         found = [number for number in found if not any(
@@ -537,7 +685,8 @@ def _point_subject(prefix, suffix, rows, market_codes):
 def review_draft_quantities(task, proposal, facts, calculations, *, financial_scope=None, quantity_links=None,
                             logic_exclusions=None):
     """Review new prose only. Retain the original in the submission and adjustment log."""
-    from .publication_content import _FINANCIAL_NAMES, _VALUATION_FIELDS, draft_logic_data_refs, observation_unit
+    from .publication_content import (_FINANCIAL_NAMES, _VALUATION_FIELDS, calculation_result_reading,
+                                      draft_logic_data_refs, observation_unit)
 
     check_qualifiers = quantity_qualifiers_enabled(task)
     check_ranges = quantity_ranges_enabled(task)
@@ -797,6 +946,43 @@ def review_draft_quantities(task, proposal, facts, calculations, *, financial_sc
                 text = text[:start] + replacement + text[end:]
         verified_quotes, quoted_links = quote_links(text, source_ids,
             link=extended_causality and link_observations and not causal_only) if check_causality else ([], [])
+        if check_causality and extended_causality:
+            replacements = []
+            for match in _VOLUME_MOTIVE.finditer(text):
+                start, end = match.span('inference')
+                prefix = _STATEMENT_END.split(text[:match.start()])[-1]
+                context = re.split(r'[，,]', prefix)[-1]
+                if (any(left <= start < right for left, right in verified_quotes)
+                        or _CAUSAL_QUALIFIER.search(context) or _CAUSAL_NEGATION.search(context)
+                        or _ASSUMPTION.match(prefix) or re.search(r'一种(?:可能的)?解释是', prefix)):
+                    continue
+                replacement = '投资者动机仍待验证'
+                if match['motive'].startswith('资金关注'):
+                    replacement = '资金关注程度仍待验证'
+                if causal_only:
+                    replacement = _PATH_CAUSAL_GAP
+                if not match['separator']:
+                    replacement = '，' + replacement
+                replacements.append((start, end, replacement))
+                edits.append(dict(path=path, original=match['inference'], replacement=replacement,
+                    data_refs=[], calculation_refs=[], reason='draft_causal_attribution_unsubstantiated',
+                    financial_approval=False))
+            if replacements:
+                for start, end, replacement in reversed(replacements):
+                    text = text[:start] + replacement + text[end:]
+                verified_quotes, quoted_links = quote_links(text, source_ids,
+                    link=link_observations and not causal_only)
+        scalar_calcs = []
+        bare_results = ()
+        if task.get(CALCULATION_RESULT_UNIT_POLICY) == 1 and public_text and not causal_only:
+            candidates = (calc for calc in calcs if not limited or calc['id'] in calculation_ids
+                          or not calculation_ids and set(calc['data_refs']).issubset(row_ids))
+            scalar_calcs = [(calc, calculation_result_labels(calc)) for calc in candidates
+                            if calc.get('exact') is not None and not calc.get('conditional_equal_scale')
+                            and calc.get('unit') not in (None, '', '原值', '不适用', '原始单位待核对')
+                            and calc['data_refs'] and all(ref in rows for ref in calc['data_refs'])]
+            labels = set().union(*(names for _, names in scalar_calcs))
+            bare_results = tuple(unitless_calculation_results(text, labels))
         clauses = split_draft_clauses(text, protect_ranges=check_ranges)
         linked_clauses = {}
         removed_attribution = set()
@@ -826,6 +1012,13 @@ def review_draft_quantities(task, proposal, facts, calculations, *, financial_sc
                 if len(linked_days) == 1:
                     prior_period, _ = _market_day_header(next(iter(linked_days)))
             numbers = list(qualified_numbers(clause, market_preface=preface is not None, market_day=prior_period))
+            if bare_results:
+                for match in bare_results:
+                    start, end = match['start']-clause_start, match['end']-clause_start
+                    if 0 <= start < end <= len(clause) and not any(
+                            item['start'] < end and start < item['end'] for item, _, _ in numbers):
+                        numbers.append((dict(match, unit=None, start=start, end=end), None, 0))
+                numbers.sort(key=lambda item: item[0]['start'])
             if check_causality:
                 cause = (_EXPLICIT_CAUSAL_ATTRIBUTION if extended_causality else _CAUSAL_ASSERTION).search(clause)
                 causal_preface = _ATTRIBUTION_PREFACE.fullmatch(clause)
@@ -872,7 +1065,10 @@ def review_draft_quantities(task, proposal, facts, calculations, *, financial_sc
             unsupported = []
             dated_edits = {}
             extreme_edits = {}
+            scalar_edits = {}
             links = clause_links
+            rate_matches = []
+            rate_failures = 0
             pair = reading_pair(clause, numbers, previous) if all('interval' not in number for number, _, _ in numbers) else None
             for number_index, (number, basis, phrase_start) in enumerate(numbers):
                 interval = 'interval' in number
@@ -880,12 +1076,43 @@ def review_draft_quantities(task, proposal, facts, calculations, *, financial_sc
                 if (consequence and number['start'] < consequence.start()) or _CONDITION_END.match(suffix):
                     continue
                 scope = draft_quantity_scope(text, clause_start + number['start'])
+                if 'measure' in number and number['unit'] is None:
+                    if heading and heading.code and scope.code is None:
+                        scope = scope._replace(code=heading.code)
+                    matching = [calc for calc, names in scalar_calcs
+                                if (number['measure'] is None or number['measure'] in names)
+                                and draft_quantity_source_matches(calc, scope,
+                                    financial=calc['id'] in financial_calculations,
+                                    inputs=calculation_inputs[calc['id']])]
+                    reading = matching[0] if len(matching) == 1 else None
+                    if reading is None or not calculation_result_matches(Decimal(reading['exact']), number):
+                        unsupported.append((number, '所述计算结果'))
+                    else:
+                        scalar_edits[number['start'], number['end']] = reading
+                        if evidence_scope is not None:
+                            evidence_scope['refs'].update(reading['data_refs'])
+                        if bound_calculations is not None:
+                            bound_calculations.append(reading['id'])
+                    continue
                 prefix = scope.list_context or clause[:number['start']]
                 if scope.list_context:
                     basis = _comparison_basis(prefix)
                 family = number.get('valuation')
                 name, field = measure(prefix, number, suffix, title)
                 local = scope.list_context or clause[phrase_start:number['start']]
+                before = text[statement_start:clause_start]
+                rate = _rate_candidates(clause, before, scope, title, number_index, numbers, chosen, calcs)
+                if rate is not None and not _projected(before + prefix):
+                    is_rate_level, matching, direction = rate
+                    reading = matching[0] if len(matching) == 1 else None
+                    value = reading['raw_value' if is_rate_level else 'exact'] if reading else None
+                    if (reading is None or not _measure_matches(value, reading['unit'], number, direction)
+                            or not is_rate_level and Decimal(value) == 0 and direction in ('下行', '上行')):
+                        unsupported.append((number, '所述利率'))
+                        rate_failures += 1
+                    else:
+                        rate_matches.append((number, is_rate_level, reading))
+                    continue
                 valuation_kind = None
                 if (history_review and not interval and number['unit'] == '%' and _VALUATION_PREFIX.search(prefix + ' ' + title)
                         and (_VALUATION_PERCENTILE.search(local) or re.match(r'^\s*分位', suffix))):
@@ -991,6 +1218,7 @@ def review_draft_quantities(task, proposal, facts, calculations, *, financial_sc
                         else not field or analysis_field(row) == field
                         or field in NAV_FIELDS and analysis_field(row) in NAV_FIELDS)
                     and row.get('field') != 'pct_chg'
+                    and row.get('field') not in RATE_OBSERVATION_FIELDS.values()
                     and (not basis or _comparison_matches(basis, row_bases[row['id']]))
                 ]
                 if attributed:
@@ -1074,6 +1302,7 @@ def review_draft_quantities(task, proposal, facts, calculations, *, financial_sc
                     if (not field or any(analysis_field(row) == field for row in calculation_inputs[calc['id']]))
                     and (number['unit'] not in _ATTRIBUTION_UNITS or attribution_rows.isdisjoint(calc['data_refs']))
                     and calc.get('comparison_kind') != 'previous_session'
+                    and calc.get('comparison_kind') not in RATE_CALCULATION_METHODS
                     and (not basis or _comparison_matches(basis, calculation_bases[calc['id']]))
                     and draft_quantity_source_matches(calc, scope, financial=calc['id'] in financial_calculations,
                                                       inputs=calculation_inputs[calc['id']])
@@ -1245,13 +1474,32 @@ def review_draft_quantities(task, proposal, facts, calculations, *, financial_sc
                     if qualifier is not None and qualifier.aggregate:
                         name = ('样本汇总' if qualifier.aggregate == 'sample' else '行业汇总') + name
                     unsupported.append((number, name + comparison if comparison and not name.endswith(comparison) else name))
+            if rate_failures and len(numbers) == rate_failures + len(rate_matches):
+                # A paired reading must state both sides correctly. Keeping an
+                # orphaned endpoint could change which rate the sentence means.
+                unsupported = [(number, '所述利率') for number, _, _ in numbers]
+                rate_matches.clear()
+            for number, is_rate_level, reading in rate_matches:
+                refs = [reading['id']] if is_rate_level else reading['data_refs']
+                calc_refs = [] if is_rate_level else [reading['id']]
+                if evidence_scope is not None:
+                    evidence_scope['refs'].update(refs)
+                    if is_rate_level:
+                        evidence_scope['observation_refs'].extend(refs)
+                if bound_calculations is not None:
+                    bound_calculations.extend(calc_refs)
+                if link_observations:
+                    identity = {'row_hash' if is_rate_level else 'calculation_hash': fingerprint(reading)}
+                    links.append(dict(start=number['start'], end=number['end'], original=number['text'],
+                        kind='rate_level' if is_rate_level else 'rate_calculation',
+                        data_refs=refs, calculation_refs=calc_refs, **identity))
             if index in omitted_valuation_claims:
                 clauses[index] = ''
                 removed_attribution.add(index)
                 edits.append(dict(path=path, original=clause, replacement='', data_refs=[], calculation_refs=[],
                     reason='draft_valuation_quantity_unsubstantiated', financial_approval=False))
                 continue
-            if not (unsupported or dated_edits or extreme_edits):
+            if not (unsupported or dated_edits or extreme_edits or scalar_edits):
                 if links:
                     linked_clauses[index] = links
                 continue
@@ -1263,11 +1511,17 @@ def review_draft_quantities(task, proposal, facts, calculations, *, financial_sc
                 revised = clause
                 replacements = {span: (replacement, False) for span, (replacement, _, _, _) in dated_edits.items()}
                 replacements.update({span: ('', False) for span in extreme_edits})
+                replacements.update({span: (calculation_result_reading(reading), False)
+                                     for span, reading in scalar_edits.items()})
                 for number, name in unsupported:
                     replacements[_qualified_span(number)] = ('读数待补' if name else '数值待核对', True)
                 for (start, end), (replacement, strip_lead) in sorted(replacements.items(), reverse=True):
                     left = _AMOUNT_WORDS.sub('', revised[:start]) if strip_lead else revised[:start]
                     links = _shift_quantity_links(links, len(left), end, replacement)
+                    if link_observations and (reading := scalar_edits.get((start, end))) is not None:
+                        links.append(dict(start=start, end=start+len(replacement), original=replacement,
+                            kind='calculation_result', data_refs=reading['data_refs'], calculation_refs=[reading['id']],
+                            calculation_hash=fingerprint(reading)))
                     revised = left + replacement + revised[end:]
                 if unsupported and revised.startswith('在') and revised.endswith('下'):
                     links = _shift_quantity_links(links, len(revised) - 1, len(revised), '')
@@ -1289,6 +1543,11 @@ def review_draft_quantities(task, proposal, facts, calculations, *, financial_sc
                 edits.append(dict(path=path, original=clause, replacement=revised, calculation_refs=[],
                     data_refs=list(dict.fromkeys(ref for refs in extreme_edits.values() for ref in refs)),
                     reason='draft_economic_extreme_contradicted', financial_approval=False))
+            if scalar_edits:
+                edits.append(dict(path=path, original=clause, replacement=revised,
+                    calculation_refs=list(dict.fromkeys(reading['id'] for reading in scalar_edits.values())),
+                    data_refs=list(dict.fromkeys(ref for reading in scalar_edits.values() for ref in reading['data_refs'])),
+                    reason='draft_calculation_result_unit_restored', financial_approval=False))
         for index in sorted(omitted_valuation_claims):
             if index and clauses[index-1] in ('，', ',', '、'):
                 clauses[index-1] = ''
@@ -1344,11 +1603,14 @@ def review_draft_quantities(task, proposal, facts, calculations, *, financial_sc
                         if revised != label and _PATH_CAUSAL_GAP in revised:
                             step.update(label=revised.rstrip('。'), kind='condition', data_refs=[])
                         continue
+                    first_step_edit = len(edits)
                     revised = revise(label, f'{prefix}mechanism.steps.{offset}.label', row_ids=_refs(step.get('data_refs')),
                                      calculation_ids=set(), source_ids=set(), heading=context['heading'], title=title,
                                      evidence_scope=evidence_scope)
                     if revised != label:
-                        step.update(label=revised, kind='condition')
+                        step['label'] = revised
+                        if any(edit['reason'] != 'draft_calculation_result_unit_restored' for edit in edits[first_step_edit:]):
+                            step['kind'] = 'condition'
                         if extended_causality and _CAUSAL_GAP in revised:
                             step['data_refs'] = []
         if logic_exclusions is not None and evidence_scope['restricted']:

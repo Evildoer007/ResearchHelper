@@ -118,7 +118,7 @@ class CurrentOfficialLiveDataReviewTests(unittest.TestCase):
         return task
 
     def test_actual_official_html_bytes_and_every_adopted_excerpt_are_bound(self):
-        for suffix in ('svv5eqtm','wbl3hv7c'):
+        for suffix in ('z0qgbocs','bbjdyut3'):
             task=self.load(suffix);before=fingerprint(task)
             for source in task['source_records']:
                 verify_source(source,task)
@@ -132,7 +132,7 @@ class CurrentOfficialLiveDataReviewTests(unittest.TestCase):
 
     def test_national_cpi_values_match_the_correct_metric_not_another_number(self):
         import re
-        task=self.load('svv5eqtm')
+        task=self.load('z0qgbocs')
         values=[e for e in task['evidence'] if isinstance(e.get('value'),(int,float))]
         self.assertEqual(len(values),2)
         for metric in ('同比','环比'):
@@ -144,10 +144,10 @@ class CurrentOfficialLiveDataReviewTests(unittest.TestCase):
             self.assertEqual(item['observation_period'],dict(frequency='month',value='2026-09'))
             self.assertEqual(item['unit'],'%')
         self.assertEqual([s['parameters']['page'] for s in task['source_records']
-                          if s['operation']=='release_catalog'],['0','1'])
+                          if s['operation']=='release_catalog'],['0','1','2','3'])
 
     def test_two_fomc_dates_and_rate_paragraphs_remain_separate_current_originals(self):
-        task=self.load('wbl3hv7c')
+        task=self.load('bbjdyut3')
         rates=[e for e in task['evidence'] if 'target range for the federal funds rate' in e.get('text','')]
         self.assertEqual(len(rates),2)
         self.assertEqual({e['period'] for e in rates},{'2026-09-16','2026-07-29'})

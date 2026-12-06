@@ -10,9 +10,14 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import stat
 import subprocess
 import sys
 import time
+
+
+def _is_cloud_placeholder(path):
+    return bool(getattr(path.lstat(), 'st_flags', 0) & getattr(stat, 'SF_DATALESS', 0x40000000))
 
 
 def digest(path):
@@ -34,6 +39,25 @@ def ordinary_path(path, root):
             not any(item.is_symlink() for item in (path, *path.parents) if item != root))
 
 
+def _tracked_paths(root):
+    def git_output(*args):
+        try:
+            return subprocess.run(['git', *args], cwd=root, check=True, capture_output=True, timeout=5).stdout
+        except subprocess.TimeoutExpired:
+            raise RuntimeError('核对Git跟踪状态超时，旧交付物已保留。') from None
+        except (OSError, subprocess.CalledProcessError):
+            raise RuntimeError('Git跟踪状态无法读取，旧交付物已保留。') from None
+
+    index = root / os.fsdecode(git_output('rev-parse', '--git-path', 'index').removesuffix(b'\n'))
+    try:
+        flags = getattr(index.stat(), 'st_flags', 0)
+    except FileNotFoundError:
+        flags = 0  # An empty repository legitimately has no index yet.
+    if flags & getattr(stat, 'SF_DATALESS', 0x40000000):
+        raise RuntimeError('Git索引仍是iCloud占位文件，旧交付物已保留。')
+    return set(os.fsdecode(git_output('ls-files', '-z')).split('\0'))
+
+
 def app_record(path):
     """Validate a generated RH bundle, including its owned framework links."""
     path = Path(path)
@@ -53,11 +77,57 @@ def app_record(path):
     return {'files': files, 'bytes': size}
 
 
-def inventory(root, record, *, include_old_demos=False, include_test_images=False, include_old_apps=False):
+def previous_macos_release(root, record, identity, replaced):
+    """Resolve one predecessor through its frozen release, even after its downloads changed."""
+    path = Path(identity['path'])
+    manifest = path.with_name('release-manifest.json')
+    if (path == record or path.parent.parent != root / 'result/build-candidates' or
+            path.name != 'candidate.json' or path.resolve() != path or not ordinary_path(manifest, root)):
+        raise RuntimeError('旧候选路径未绑定发布目录')
+    candidate = json.loads(path.read_bytes())
+    raw = manifest.read_bytes()
+    release = json.loads(raw)
+    if (candidate.get('schema') != 'researchhelper.current-build.v1' or
+            candidate.get('status') != 'built_local_candidate' or
+            candidate.get('platform') != 'macos' or release.get('platform') != 'macos' or
+            hashlib.sha256(raw).hexdigest() != identity['manifest_sha256'] or
+            candidate.get('manifest_sha256') != identity['manifest_sha256'] or
+            candidate.get('artifacts') != release.get('artifacts') or
+            candidate.get('directory_artifacts') != release.get('directory_artifacts')):
+        raise RuntimeError('旧候选与冻结发布清单不符')
+    artifacts = release['artifacts']
+    if set(artifacts) != {'dmg', 'skill'} or {row['path'] for row in artifacts.values()} != {
+            name for name in replaced if Path(name).suffix in {'.dmg', '.zip'}}:
+        raise RuntimeError('旧候选与被替换的下载不符')
+    for role, row in artifacts.items():
+        archive = Path(row['path'])
+        kind = 'app' if role == 'dmg' else 'skill'
+        base = root / 'versions' / kind
+        if (not archive.is_relative_to(base) or len(archive.relative_to(base).parts) != 3 or
+                not ordinary_path(archive, root) or
+                archive.parent.name != row['sha256'] or not re.fullmatch('[0-9a-f]{64}', row['sha256']) or
+                type(row['bytes']) is not int or row['bytes'] < 0):
+            raise RuntimeError('旧归档未绑定发布路径及内容摘要')
+    return path, release
+
+
+def inventory(root, record, *, include_old_demos=False, include_test_images=False,
+              include_old_apps=False, replaced_only=False):
     root = Path(root).resolve()
     record = Path(record).resolve()
     current = verify_candidate(record, root)
+    tracked = _tracked_paths(root)
     protected = {str(Path(item['path']).resolve()) for item in current['artifacts'].values()}
+    replaced = current.get('previous_artifacts') if replaced_only else None
+    if replaced is not None and (not isinstance(replaced, list)
+            or any(not isinstance(name, str) for name in replaced)
+            or len(set(replaced)) != len(replaced)):
+        raise RuntimeError('候选的旧下载回执格式无效，保留旧交付')
+    predecessor = None
+    bound_archives = {}
+    if replaced_only and 'previous_macos_candidate' in current:
+        predecessor = previous_macos_release(root, record, current['previous_macos_candidate'], replaced or [])
+        bound_archives = {row['path']: row for row in predecessor[1]['artifacts'].values()}
     # Keep an independently built other-platform delivery's exact archive too.
     for folder in (root / 'dist', root / 'result/windows-candidate'):
         if folder.is_symlink():
@@ -67,32 +137,44 @@ def inventory(root, record, *, include_old_demos=False, include_test_images=Fals
         for file in folder.iterdir():
             if file.is_file() and not file.is_symlink() and file.suffix in {'.dmg', '.zip', '.exe'}:
                 protected.update(str(path.resolve()) for path in (root / 'versions').glob('*/*/' + digest(file) + '/' + file.name))
-    tracked = set(subprocess.run(['git', 'ls-files', '-z'], cwd=root, check=True,
-                                capture_output=True).stdout.decode().split('\0'))
     targets, skipped = [], []
 
-    def add_file(file, category):
+    def add_file(file, category, verified_hash=None):
         relative = file.relative_to(root).as_posix()
         if not ordinary_path(file, root) or relative in tracked or str(file.resolve()) in protected:
             return
         targets.append({'path': str(file), 'category': category,
-                        'bytes': file.stat().st_size, 'sha256': digest(file)})
+                        'bytes': file.stat().st_size, 'sha256': verified_hash or digest(file)})
 
     for kind in ('app', 'skill'):
         base = root / 'versions' / kind
         if not ordinary_path(base, root):
             raise RuntimeError('Archive directory cannot be linked outside this project')
-        for file in base.glob('*/*/*'):
+        files = base.glob('*/*/*') if replaced is None else (Path(name) for name in replaced)
+        for file in files:
+            if (not file.is_relative_to(base) or len(file.relative_to(base).parts) != 3
+                    or '..' in file.parts):
+                continue
             if not file.is_file() or str(file.resolve()) in protected:
                 continue
             pattern = (r'ResearchHelper-\d+\.\d+\.\d+-arm64\.dmg' if kind == 'app'
                        else r'ResearchHelper-Skill-\d+\.\d+\.\d+\.zip')
             if not re.fullmatch(pattern, file.name):
                 continue
-            if not ordinary_path(file, root) or digest(file) != file.parent.name:
+            if not ordinary_path(file, root):
                 skipped.append({'path': str(file), 'reason': 'archive identity mismatch'})
                 continue
-            add_file(file, 'superseded_archive')
+            if _is_cloud_placeholder(file):
+                skipped.append({'path': str(file), 'reason': '旧压缩包尚未下载，无法核对内容'})
+                continue
+            actual = digest(file)
+            if predecessor and (actual != bound_archives[str(file)]['sha256'] or
+                                file.stat().st_size != bound_archives[str(file)]['bytes']):
+                raise RuntimeError('旧归档与发布清单的摘要或字节数不符')
+            if actual != file.parent.name:
+                skipped.append({'path': str(file), 'reason': 'archive identity mismatch'})
+                continue
+            add_file(file, 'superseded_archive', actual)
     if include_test_images:
         for base in (root / 'result/build-staging', root / 'result/acceptance'):
             if not ordinary_path(base, root):
@@ -113,21 +195,31 @@ def inventory(root, record, *, include_old_demos=False, include_test_images=Fals
                                 'bytes': app['bytes'], 'app': app})
             except (OSError, KeyError, ValueError, RuntimeError) as error:
                 skipped.append({'path': str(path), 'reason': str(error)})
-    if include_old_demos:
+    replaced_images = None if replaced is None else {name for name in replaced
+        if name not in protected and Path(name).suffix == '.dmg'}
+    if include_old_demos and (replaced_images is None or replaced_images):
         from artifact_integrity import verify_directory
-        for old_record in (root / 'result/build-candidates').glob('*/candidate.json'):
+        records = (predecessor[0],) if predecessor else (root / 'result/build-candidates').glob('*/candidate.json')
+        for old_record in records:
             if old_record.resolve() == record:
                 continue
             try:
                 if not ordinary_path(old_record, root):
                     raise RuntimeError('linked receipt')
-                old = json.loads(old_record.read_text())
+                old = predecessor[1] if predecessor else json.loads(old_record.read_text())
                 if not isinstance(old,dict):raise RuntimeError('candidate receipt is not an object')
+                if replaced_images is not None and old.get('artifacts', {}).get('dmg', {}).get('path') not in replaced_images:
+                    continue
                 demo = old['directory_artifacts']['demo']
                 path = Path(demo['path'])
                 if path != old_record.parent / 'demo' or not ordinary_path(path, root):
                     raise RuntimeError('demo outside its own candidate')
                 if not path.exists():
+                    continue
+                # The cloud provider may block a byte read for longer than the
+                # whole retirement window. Leave this copy for a later pass.
+                if _is_cloud_placeholder(path) or any(_is_cloud_placeholder(item) for item in path.rglob('*')):
+                    skipped.append({'path': str(path), 'reason': '旧Demo内有未下载文件，无法核对内容'})
                     continue
                 verify_directory(demo, old_record.parent)
                 relative = path.relative_to(root).as_posix()
@@ -140,7 +232,8 @@ def inventory(root, record, *, include_old_demos=False, include_test_images=Fals
                 skipped.append({'path': str(old_record), 'reason': str(error)})
     return {'root': str(root), 'candidate': str(record), 'protected_archives': sorted(protected),
             'include_old_demos': include_old_demos, 'include_test_images': include_test_images,
-            'include_old_apps': include_old_apps,
+            'include_old_apps': include_old_apps, **({'replaced_only': True} if replaced_only else {}),
+            **({'previous_macos_candidate': current['previous_macos_candidate']} if predecessor else {}),
             'targets': targets, 'skipped': skipped,
             'bytes': sum(item['bytes'] for item in targets)}
 
@@ -262,7 +355,7 @@ def _delete_inventory(plan,root):
             if not _bound_demo(root,Path(item['path']),item['directory']):
                 skipped.append(dict(path=item['path'],reason='demo未匹配发布清单，保留目录'))
                 continue
-        else:
+        elif 'previous_macos_candidate' not in plan or item['category'] != 'superseded_archive':
             from reconcile_delivery import _archive_authority
             try:_archive_authority(Path(item['path']),Path(item['path']).name,root,item['sha256'])
             except RuntimeError:
@@ -343,7 +436,8 @@ def apply_inventory(plan, *, recovery=None):
     # download, artifact or receipt invalidates this plan rather than broadening it.
     fresh = inventory(root, plan['candidate'],
                       include_old_demos=plan['include_old_demos'],
-                      include_test_images=plan['include_test_images'], include_old_apps=plan['include_old_apps'])
+                      include_test_images=plan['include_test_images'], include_old_apps=plan['include_old_apps'],
+                      replaced_only=plan.get('replaced_only', False))
     if fresh != plan:
         raise RuntimeError('Release cleanup inventory changed; nothing moved')
     if not plan['targets']:
@@ -458,7 +552,10 @@ def _retire_now(root, record):
             return {'status':'deferred_until_acceptance','deleted':0}
         from reconcile_delivery import reconcile_downloads
         reconcile_downloads(root, root / 'dist')
-        plan = inventory(root, record, include_old_demos=True, include_old_apps=True)
+        # The publish path retires what this build displaced. A full inventory
+        # is available separately for historic candidates and diagnostic trees.
+        direct = permanent_cleanup_enabled(root)
+        plan = inventory(root, record, include_old_demos=True, include_old_apps=not direct, replaced_only=direct)
         return apply_inventory(plan)
 
 

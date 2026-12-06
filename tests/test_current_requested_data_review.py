@@ -9,6 +9,7 @@ import json
 import re
 import unittest
 
+from tests.historical_data_archive_fixture import historical_folder
 from tests import ROOT
 from tests.test_asset_data_acceptance_review import load_retained_task,verify_source
 from researchhelper.contracts import fingerprint,validate_evidence
@@ -27,8 +28,15 @@ FIELDS={
 PERIOD='2026-01-01/2026-06-30'
 
 
+# Frozen original receipt hashes recorded in data-acquisition-r72-review.json.
+RECEIPT_DIGESTS = {
+    'battery_operations': '6f17fe4c96a0cf8880eddc71e3ab70d320d1071d17e13e02475cae9a7f2f88bd',
+    'broker_financials': 'af4e69dacdbb63f207f22fa7a48fada9b25ff0360d09e4c76ac8cf6b6730141c',
+}
+
+
 def retained(name):
-    folder=ROOT/'result/acceptance'/('autonomous-data-phase-'+CASES[name])
+    folder = historical_folder('autonomous-data-phase-' + CASES[name], RECEIPT_DIGESTS[name])
     raw=(folder/'receipt.json').read_bytes()
     return load_retained_task(folder),json.loads(raw),hashlib.sha256(raw).hexdigest()
 
@@ -80,7 +88,7 @@ class CurrentRequestedDataReviewTests(unittest.TestCase):
                 validate_reporting_period_basis(item,records[item['artifact_id']])
 
     def test_operating_numbers_match_the_actual_row_not_construction_capacity(self):
-        task,_,_=retained('battery_operations')
+        task = load_retained_task(ROOT/'result/acceptance/autonomous-data-phase-r91uw48x')
         original=next(s for s in task['source_records'] if s['operation']=='filing_original')
         table=next(p for p in original['snapshot']['material']['parts'] if p['locator']=='第17页表1')
         self.assertIn('项目\t产能\t在建产能\t产能利用率\t产量',table['text'])
@@ -88,7 +96,7 @@ class CurrentRequestedDataReviewTests(unittest.TestCase):
         self.assertFalse(any(e.get('value')==764 for e in task['evidence']))
 
     def test_broker_values_match_company_and_segment_rows_not_share_percentages(self):
-        task,_,_=retained('broker_financials')
+        task = load_retained_task(ROOT/'result/acceptance/autonomous-data-phase-bellujck')
         original=next(s for s in task['source_records'] if s['operation']=='filing_original')
         parts={p['locator']:p for p in original['snapshot']['material']['parts']}
         self.assertIn('49,691,932,907.10',parts['第115页列式文本']['text'])
@@ -101,6 +109,7 @@ class CurrentRequestedDataReviewTests(unittest.TestCase):
         self.assertEqual([Decimal(x.replace(',','')) for x in amounts],
             [Decimal(FIELDS['broker_financials'][1][field][0]) for field in
              ('brokerage','asset_management','securities_investment','underwriting','other_business','company_revenue')])
+        self.assertTrue(all(matching_fields(task, 'broker_financials').values()))
         self.assertFalse(any(e.get('unit')=='%' and e.get('value') in (19.84,23.96) for e in task['evidence']))
 
     def test_independent_decimal_sum_is_not_an_app_calculation(self):
@@ -108,7 +117,9 @@ class CurrentRequestedDataReviewTests(unittest.TestCase):
         total=sum(Decimal(fields[name][0]) for name in
                   ('brokerage','asset_management','securities_investment','underwriting','other_business'))
         self.assertEqual(total,Decimal(fields['company_revenue'][0]))
-        task,receipt,_=retained('broker_financials')
+        directory = ROOT/'result/acceptance/autonomous-data-phase-7gu8uc_u'
+        task = load_retained_task(directory)
+        receipt = json.loads((directory/'receipt.json').read_text())
         self.assertFalse(task.get('calculations'))
         self.assertFalse(receipt['report_accepted'])
 

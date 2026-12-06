@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PRIVATE_PARTS = {'.git', 'data', 'result', 'credentials', '.researchhelper', '__pycache__'}
 PRIVATE_FILES = {'config.local.json', 'model-settings.json', 'source-settings.json',
                  'execution-policy.json', 'local-account.json', 'local-sessions.json', 'passwords.json'}
+MACOS_DATALESS = 0x40000000  # Darwin SF_DATALESS
 
 
 def digest(path):
@@ -29,6 +30,21 @@ def ordinary(path):
 
 def directory_link(path):
     return path.is_symlink() or path.is_junction()
+
+
+def require_local_skill_entry(path):
+    if sys.platform == 'darwin' and getattr(path.lstat(), 'st_flags', 0) & MACOS_DATALESS:
+        raise RuntimeError(f'Skill安装项尚未从云端下载：{path.name}。下载或移出该项后可继续当前候选。')
+
+
+def skill_entries(directory):
+    """Check local metadata before File Provider can block a directory read."""
+    require_local_skill_entry(directory)
+    for entry in directory.iterdir():
+        require_local_skill_entry(entry)
+        yield entry
+        if not directory_link(entry) and entry.is_dir():
+            yield from skill_entries(entry)
 
 
 def payload_name(name):
@@ -71,11 +87,13 @@ def manifest_record(raw, *, legacy=False):
 def empty_extra_directories(target, record):
     expected = {parent.as_posix() for name in set(record['files']) | {'manifest.json'}
                 for parent in PurePosixPath(name).parents if parent.as_posix() != '.'}
-    extra = sorted(file.relative_to(target).as_posix() for file in target.rglob('*')
+    extra = sorted(file.relative_to(target).as_posix() for file in skill_entries(target)
                    if file.is_dir() and not directory_link(file) and file.relative_to(target).as_posix() not in expected)
     for name in extra:
         payload_name(name + '/empty-directory-marker')
-        if any((target / name).iterdir()):
+        directory = target / name
+        require_local_skill_entry(directory)
+        if any(directory.iterdir()):
             raise RuntimeError('未知目录不是空目录，保留原安装')
     return extra
 
@@ -83,15 +101,17 @@ def empty_extra_directories(target, record):
 def verify_installation(target, *, preserve_empty_directories=False):
     if directory_link(target) or not target.is_dir():
         raise RuntimeError('既有Skill不是受控普通目录，拒绝覆盖')
+    require_local_skill_entry(target)
     raw = target / 'manifest.json'
     if raw.is_symlink() or not raw.is_file():
         raise RuntimeError('既有Skill缺少受控清单，拒绝覆盖')
+    require_local_skill_entry(raw)
     record = manifest_record(raw.read_bytes(), legacy=True)
     expected_files = set(record['files']) | {'manifest.json'}
     expected_directories = {parent.as_posix() for name in expected_files for parent in PurePosixPath(name).parents
                             if parent.as_posix() != '.'}
     actual_files, actual_directories = set(), set()
-    for file in target.rglob('*'):
+    for file in skill_entries(target):
         name = file.relative_to(target).as_posix()
         if directory_link(file):
             raise RuntimeError('既有Skill含链接，拒绝覆盖')
@@ -185,7 +205,7 @@ def transfer_installation(source, destination, expected, *, preserve_empty_direc
     if verify(source)!=expected:raise RuntimeError('Skill转移前的清单已变化')
     record=manifest_record((source/'manifest.json').read_bytes(),legacy=True)
     files=dict(record['files'],**{'manifest.json':expected})
-    directories=sorted([source]+[path for path in source.rglob('*') if path.is_dir()],key=lambda path:len(path.parts))
+    directories=sorted([source]+[path for path in skill_entries(source) if path.is_dir()],key=lambda path:len(path.parts))
     destination.mkdir(exist_ok=False);moved=[]
     try:
         for directory in directories:

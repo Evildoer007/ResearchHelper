@@ -35,8 +35,7 @@ class NativeLaunchSequenceTests(unittest.TestCase):
             "guard process.isRunning",
             "self.runtimeURL = url", "self.startupTimer?.invalidate()", "self.startupTimer = nil",
             'URLQueryItem(name: "app_startup", value: UUID().uuidString)',
-            "self.window.makeKeyAndOrderFront(nil)",
-            "NSApp.activate(ignoringOtherApps: true)", "self.webView.load(URLRequest(url: launchURL?.url ?? url))",
+            "self.presentStartupWindow()", "self.webView.load(URLRequest(url: launchURL?.url ?? url))",
         ]
         positions = [body.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
@@ -45,7 +44,10 @@ class NativeLaunchSequenceTests(unittest.TestCase):
                         body.index('URLQueryItem(name: "app_startup"'))
         self.assertIn("!self.failed, !self.quitting", body)
         self.assertIn("case .rejected(let message)", body)
-        self.assertIn("if let origin = self.runtimeURL", body[:body.index("try process.run()")])
+        self.assertIn("self?.backendDidTerminate(terminated)", body[:body.index("try process.run()")])
+        termination = function_body(self.source, "func backendDidTerminate(")
+        self.assertIn("self.backend === terminated", termination)
+        self.assertIn("self.backendDisconnected(terminated, origin: origin)", termination)
 
     def test_timeout_and_early_errors_remain_visible_and_terminable(self):
         startup = function_body(self.source, "func startBackend(")
@@ -57,11 +59,19 @@ class NativeLaunchSequenceTests(unittest.TestCase):
                       "本地研究服务启动超时", "本地服务未返回有效启动状态"):
             self.assertIn(error, startup)
         failure = function_body(self.source, "func fail(_ message: String)")
-        steps = ["failed = true", "startupTimer?.invalidate()", "window.makeKeyAndOrderFront(nil)",
-                 "NSApp.activate(ignoringOtherApps: true)", "alert.beginSheetModal(for: window)"]
+        steps = ["failed = true", "startupTimer?.invalidate()", "presentStartupWindow()",
+                 "alert.beginSheetModal(for: window)"]
         positions = [failure.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("NSApp.terminate(nil)", failure)
+
+    def test_backend_readiness_respects_the_current_foreground_app(self):
+        presentation = function_body(self.source, "private func presentStartupWindow()")
+        steps = ["if NSApp.isActive", "window.makeKeyAndOrderFront(nil)", "} else {", "window.orderBack(nil)"]
+        positions = [presentation.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        for signature in ("func startBackend(", "func fail(_ message: String)", "private func presentStartupWindow()"):
+            self.assertNotIn("NSApp.activate", function_body(self.source, signature))
 
     def test_dock_and_menu_reopen_cannot_expose_hidden_startup_window(self):
         reopen = function_body(self.source, "@objc func showMainWindow()")

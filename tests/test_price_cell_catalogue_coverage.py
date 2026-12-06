@@ -1,11 +1,11 @@
 """Synthetic long-window cell catalogues, distinct from live market evidence."""
 from datetime import date, timedelta
-import json
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from tests import ROOT
+from tests.market_observation_fixtures import ETF_CLOSES, etf_close_replay, read_captures
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import fingerprint
 from researchhelper.engine import ResearchAgent
@@ -16,7 +16,7 @@ from researchhelper.reasoning import evidence_contract, extractable_source_views
 
 class PriceCellCatalogueCoverageTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix='price-catalogue-', dir=ROOT / 'result/acceptance')
+        directory = tempfile.TemporaryDirectory(prefix='price-catalogue-')
         self.addCleanup(directory.cleanup)
         self.agent = ResearchAgent(ResearchArchive(directory.name), ROOT, offline=True, require_argument_support=True)
         self.addCleanup(self.agent.close_runtime)
@@ -142,13 +142,17 @@ class PriceCellCatalogueCoverageTests(unittest.TestCase):
         self.assertIsNone(source['snapshot']['tables'][0]['table']['close'][21])
         self.assertNotIn(21, [choice['record_locator']['row'] for choice in item['cell_choices']])
 
-    def test_catalogue_metadata_does_not_mutate_retained_live_study(self):
-        path = ROOT / 'result/acceptance/one-sentence-research-ppid4ad2/task.json'
-        before = path.read_bytes()
-        task = json.loads(before)
-        evidence_contract(task)
-        self.assertEqual(path.read_bytes(), before)
-        self.assertEqual(task['status'], '已完成')
+    def test_catalogue_metadata_preserves_every_retained_close_and_the_input_task(self):
+        capture = read_captures(ETF_CLOSES.read_bytes(), grouped=False)
+        task, source = etf_close_replay(capture)
+        before = fingerprint(task)
+        table, = source['snapshot']['tables']
+        catalogue, = evidence_contract(task)['sources']
+        choices = catalogue['cell_choices']
+        self.assertEqual(len(choices), 17)
+        self.assertEqual([(row['period'], row['value']) for row in choices],
+                         list(zip(table['time'], table['table']['close'], strict=True)))
+        self.assertEqual(fingerprint(task), before)
 
     def test_two_sources_keep_separate_complete_catalogues_within_shared_limit(self):
         task, _ = self.task(22, objects=['600519.SH', '601318.SH'])

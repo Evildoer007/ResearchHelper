@@ -1,4 +1,5 @@
 """Read existing native PDFs; glyph equivalence cannot excuse lost content."""
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -20,7 +21,15 @@ class NativePDFTextCheck(unittest.TestCase):
                 self.assertNotEqual(pdf_text_key(actual), pdf_text_key('87%以上，Q1扩张100%'))
 
     def test_frozen_native_pdf_retains_all_21_client_blocks(self):
-        output = ROOT / 'result/acceptance/native-hidden-print-0bn8t8b9'
+        # Native WebKit exports and client text from native-hidden-print-riyayuta.
+        output = ROOT / 'tests/fixtures/native-print'
+        digests = {
+            'client-blocks.json': 'fcc11ccdb7507bccb013370518cdf3f4f95845856ba6e43397bc7c021f7eb31b',
+            'closed-reader.pdf': '11961fe2c1c12b983be4380252dbf56675a9e206c6438865a712b9ec8a91dedc',
+            'open-reader.pdf': 'ff54b728d127500e594f5b501da1bff3f353f8dc6f26f42367d48bfd307b8383',
+        }
+        for name, digest in digests.items():
+            self.assertEqual(hashlib.sha256((output / name).read_bytes()).hexdigest(), digest, name)
         blocks = json.loads((output / 'client-blocks.json').read_text())
         self.assertEqual(len(blocks), 21)
         for name in ('closed-reader', 'open-reader'):

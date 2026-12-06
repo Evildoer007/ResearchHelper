@@ -189,6 +189,43 @@ class CurrentDeliveryTests(unittest.TestCase):
         with self.assertRaises(RuntimeError): delivery.current_sources_match(self.root,expected)
         self.assertFalse((self.root/'versions').exists())
 
+    def test_promotion_rejects_manifest_for_a_different_frozen_source(self):
+        def mismatched(**kwargs):
+            built = self.builder(**kwargs)
+            manifest = Path(built['payload']) / 'release-manifest.json'
+            release = json.loads(manifest.read_text())
+            release['source_hashes'] = {}
+            manifest.write_text(json.dumps(release))
+            return built
+
+        with self.assertRaisesRegex(RuntimeError, '冻结源码'):
+            delivery.build_current(self.root, builder=mismatched, install_skill=False)
+        self.assertEqual(self.old.read_bytes(), b'previous image')
+        self.assertFalse((self.root / 'versions').exists())
+
+    def test_retained_runtime_requires_the_bytes_from_the_frozen_source_inventory(self):
+        from shared_payload import runtime_manifest
+        payload = self.root / 'candidate'
+        runtime = payload / 'demo/researchhelper'
+        runtime.mkdir(parents=True)
+        (runtime / 'VERSION').write_text('0.1.0')
+        module = runtime / 'service.py'
+        module.write_text('original')
+        files = {file.name: digest(file) for file in runtime.iterdir()}
+        identity = runtime_manifest('0.1.0', files)
+        component = dict(version='0.1.0', runtime=identity, platform='macos', architecture='arm64')
+        manifests = {}
+        for name in ('app', 'skill', 'demo'):
+            file = payload / (name + '-manifest.json')
+            file.write_text(json.dumps(component))
+            manifests[name] = dict(path=str(file), sha256=digest(file))
+        sources = {'VERSION': files['VERSION'], 'core/src/researchhelper/service.py': files['service.py']}
+        release = dict(component, source_hashes=sources, component_manifests=manifests)
+        delivery.verify_release_binding(release, payload, 'macos', retained=True)
+        module.write_text('changed')
+        with self.assertRaisesRegex(RuntimeError, '内核'):
+            delivery.verify_release_binding(release, payload, 'macos', retained=True)
+
     def test_journal_save_failure_preserves_previous_complete_json(self):
         record=self.root/'receipt.json';delivery.write_record(record,{'status':'old'})
         with patch.object(delivery.os,'replace',side_effect=OSError('disk full')):
@@ -210,6 +247,23 @@ class CurrentDeliveryTests(unittest.TestCase):
         self.assertTrue(all(Path(item['path']).is_file() for item in result['artifacts'].values()))
         self.assertEqual(list((self.root/'result/build-work').iterdir()),[])
 
+    def test_previous_macos_marker_is_captured_in_the_new_frozen_release(self):
+        record = self.root / 'result/build-candidates/prior/candidate.json'
+        record.parent.mkdir(parents=True)
+        sha = 'a' * 64
+        record.write_text(json.dumps(dict(platform='macos', status='built_local_candidate', manifest_sha256=sha)))
+        marker = delivery.macos_candidate_marker(self.root)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps(dict(candidate=str(record), manifest_sha256=sha)))
+        with patch.object(delivery, 'verify_release_binding'):
+            result = delivery.build_current(self.root, builder=self.builder)
+        previous = dict(path=str(record), manifest_sha256=sha)
+        self.assertEqual(result['previous_macos_candidate'], previous)
+        output = Path(result['payload'])
+        release = json.loads((output / 'release-manifest.json').read_text())
+        self.assertEqual(release['previous_macos_candidate'], previous)
+        self.assertEqual(json.loads(marker.read_text())['candidate'], str(output / 'candidate.json'))
+
     def test_windows_delivery_never_replaces_mac_dist(self):
         # Exercise platform routing without pretending to compile Windows on macOS.
         def windows_builder(**kwargs):
@@ -224,7 +278,7 @@ class CurrentDeliveryTests(unittest.TestCase):
         self.assertEqual(Path(result['delivery']),self.root/'result/windows-candidate')
         self.assertTrue((Path(result['delivery'])/'ResearchHelper-0.10.0-windows-x64-setup.exe').is_file())
 
-    def test_retained_verifier_requires_archive_download_and_source_to_match(self):
+    def test_retained_verifier_checks_download_but_is_independent_of_later_edits(self):
         with patch.object(delivery,'verify_release_binding'):
             result=delivery.build_current(self.root,builder=self.builder)
             record=Path(result['payload'])/'candidate.json'
@@ -236,8 +290,8 @@ class CurrentDeliveryTests(unittest.TestCase):
             # bypasses source/manifest binding or approves a new installation.
             self.assertEqual(delivery.verify_current_build(record,self.root,check_downloads=False)['status'],'built_local_candidate')
             (self.root/'VERSION').write_text('0.10.1')
-            with self.assertRaisesRegex(RuntimeError,'源码'):
-                delivery.verify_current_build(record,self.root,check_downloads=False)
+            self.assertEqual(delivery.verify_current_build(record,self.root,check_downloads=False), result)
+            self.assertIsNone(delivery.resumable_macos_candidate(self.root))
 
     def test_retained_verifier_rejects_mutated_archive(self):
         with patch.object(delivery,'verify_release_binding'):

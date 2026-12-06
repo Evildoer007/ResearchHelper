@@ -98,7 +98,11 @@ def runtime_identity(root=ROOT):
     root = Path(root)
     files = {source.name: hashlib.sha256(source.read_bytes()).hexdigest() for source in runtime_sources(root)}
     files['VERSION'] = hashlib.sha256((root / 'VERSION').read_bytes()).hexdigest()
-    identity = {'version': (root / 'VERSION').read_text().strip(), 'protocol_id': PROTOCOL_ID, 'files': files}
+    return runtime_manifest((root / 'VERSION').read_text().strip(), files)
+
+
+def runtime_manifest(version, files):
+    identity = {'version': version, 'protocol_id': PROTOCOL_ID, 'files': files}
     identity['sha256'] = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     return identity
 

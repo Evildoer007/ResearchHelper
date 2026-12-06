@@ -1,11 +1,14 @@
 """Independent installation guards, contained in disposable fake App bundles."""
+from contextlib import ExitStack, contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import tempfile
 import unittest
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,11 +39,15 @@ class CurrentAppInstallationTests(unittest.TestCase):
         return dict(version=version, files=installer.bundle_files(directory))
 
     def promote(self, before=True, preflight=lambda: None):
-        installer.promote(self.stage, self.old, self.after,
-            self.before if before else None, self.backup, preflight)
+        with patch.object(installer, 'signature', self.check_fixture_signature):
+            installer.promote(self.stage, self.old, self.after,
+                self.before if before else None, self.backup, preflight)
 
-    def authority(self, manifest=None):
-        output = self.root / 'result/build-candidates/exact'
+    def check_fixture_signature(self, bundle):
+        self.assertTrue((bundle / 'Contents/MacOS/ResearchHelper').is_file())
+
+    def authority(self, manifest=None, name='exact'):
+        output = self.root / 'result/build-candidates' / name
         output.mkdir(parents=True)
         app = output / 'app-manifest.json'
         app.write_text(json.dumps(manifest or self.before))
@@ -51,6 +58,98 @@ class CurrentAppInstallationTests(unittest.TestCase):
         candidate.write_text(json.dumps(dict(schema='researchhelper.current-build.v1',
             status='built_local_candidate', platform='macos', manifest_sha256=installer.digest(release))))
         return candidate
+
+    @contextmanager
+    def offline_installation(self, faults):
+        selected = self.authority(self.after, 'candidate-to-install')
+        previous = self.authority(self.before, 'previous-candidate')
+        candidate = {'artifacts': {'dmg': {'path': 'fixture.dmg', 'sha256': '0' * 64}}}
+        real_manifest = installer.recorded_manifest
+        mounted, calls = set(), []
+
+        def hdiutil(args, **kwargs):
+            action = args[1]
+            calls.append(action)
+            if action == 'attach':
+                mount = Path(args[args.index('-mountpoint') + 1])
+                source = mount / 'ResearchHelper.app'
+                shutil.copytree(self.stage, source)
+                if 'bad_image' in faults:
+                    (source / 'Contents/MacOS/ResearchHelper').write_bytes(b'invalid image')
+                mounted.add(mount)
+            elif action == 'detach':
+                if 'detach' in faults:
+                    raise OSError('fixture unmount blocked')
+                mounted.remove(Path(args[-1]))
+            else:
+                self.fail(f'Unexpected subprocess {args}')
+
+        def icon():
+            calls.append('icon')
+            if 'icon' in faults:
+                raise OSError('fixture registration blocked')
+            return {'forced_registration': True}
+
+        with ExitStack() as stack:
+            overrides = dict(ROOT=self.root, DESTINATION=self.old,
+                build_lock=lambda root: nullcontext(), verify_current_build=lambda path, root: candidate,
+                recorded_manifest=lambda path: real_manifest(path, self.root), require_closed=lambda: None,
+                signature=self.check_fixture_signature, refresh_icon_registration=icon)
+            stack.enter_context(patch.multiple(installer, **overrides))
+            stack.enter_context(patch('reconcile_delivery.reconcile_downloads'))
+            stack.enter_context(patch.object(installer.subprocess, 'run', side_effect=hdiutil))
+            stack.enter_context(patch.object(installer.os, 'statvfs', return_value=SimpleNamespace(f_flag=os.ST_RDONLY)))
+            stack.enter_context(patch.object(installer.Path, 'is_mount', lambda path: path in mounted))
+            yield selected, previous, calls
+
+    def test_followup_errors_keep_verified_install_and_can_retry_without_replacement(self):
+        faults = {'icon', 'detach'}
+        with self.offline_installation(faults) as (selected, previous, calls):
+            result = installer.install(selected, previous_candidate=previous, recovery_root=self.backup.parent)
+            receipt = Path(result.pop('receipt'))
+            self.assertEqual(json.loads(receipt.read_text()), result)
+            self.assertEqual(result['status'], 'installed_verified')
+            self.assertEqual(result['installed_files'], len(self.after['files']))
+            self.assertEqual(result['icon_registration_error'], 'fixture registration blocked')
+            self.assertEqual(result['detach_error'], 'fixture unmount blocked')
+            self.assertFalse(result['mount_detached'])
+            self.assertEqual(installer.bundle_files(self.old), self.after['files'])
+            self.assertEqual(installer.bundle_files(Path(result['recovery'])), self.before['files'])
+            faults.clear()
+            result = installer.retry_installation_followups(receipt)
+            self.assertEqual(result['status'], 'installed_verified')
+            self.assertTrue(result['mount_detached'])
+            self.assertTrue(result['icon_registration']['forced_registration'])
+            self.assertNotIn('detach_error', result)
+            self.assertNotIn('icon_registration_error', result)
+            installer.retry_installation_followups(receipt)
+            self.assertEqual(calls, ['attach', 'icon', 'detach', 'icon', 'detach'])
+            self.assertEqual(installer.bundle_files(self.old), self.after['files'])
+
+    def test_failed_install_keeps_primary_error_when_unmount_also_fails(self):
+        with self.offline_installation({'bad_image', 'detach'}) as (selected, previous, calls):
+            with self.assertRaisesRegex(RuntimeError, 'App文件缺失'):
+                installer.install(selected, previous_candidate=previous, recovery_root=self.backup.parent)
+        receipt, = (self.root / 'result/maintenance/app-installation').glob('*/receipt.json')
+        result = json.loads(receipt.read_text())
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('App文件缺失', result['error'])
+        self.assertEqual(result['detach_error'], 'fixture unmount blocked')
+        self.assertEqual(calls, ['attach', 'detach'])
+        self.assertEqual(installer.bundle_files(self.old), self.before['files'])
+
+    def test_followup_retry_will_not_refresh_or_unmount_changed_bundles(self):
+        with self.offline_installation({'icon', 'detach'}) as (selected, previous, calls):
+            result = installer.install(selected, previous_candidate=previous, recovery_root=self.backup.parent)
+            receipt = Path(result['receipt'])
+            for bundle in (self.old, Path(result['mount_path']) / 'ResearchHelper.app'):
+                with self.subTest(bundle=bundle):
+                    change = bundle / 'Contents/added.txt'
+                    change.write_text('fixture change')
+                    with self.assertRaisesRegex(RuntimeError, 'App文件缺失'):
+                        installer.retry_installation_followups(receipt)
+                    change.unlink()
+            self.assertEqual(calls, ['attach', 'icon', 'detach'])
 
     def test_exact_promotion_preserves_old_app(self):
         self.promote()
@@ -126,6 +225,24 @@ class CurrentAppInstallationTests(unittest.TestCase):
                 self.promote()
         self.assertEqual(installer.bundle_files(self.old), self.before['files'])
         self.assertEqual(installer.bundle_files(self.stage), self.after['files'])
+
+    def test_new_signature_failure_restores_old_app_before_recovery_path_is_used(self):
+        checked = []
+
+        def reject_new_signature(bundle):
+            checked.append(bundle)
+            self.assertFalse(self.backup.exists())
+            if bundle == self.old:
+                raise RuntimeError('simulated invalid new code signature')
+            self.assertEqual(installer.bundle_files(bundle), self.before['files'])
+
+        with patch.object(self, 'check_fixture_signature', reject_new_signature):
+            with self.assertRaisesRegex(RuntimeError, 'invalid new code signature'):
+                self.promote()
+        self.assertEqual(checked, [self.old, self.stage.parent / 'previous-verified.app'])
+        self.assertEqual(installer.bundle_files(self.old), self.before['files'])
+        self.assertEqual(installer.bundle_files(self.stage), self.after['files'])
+        self.assertFalse(self.backup.exists())
 
     def test_postpromotion_unknown_changes_are_not_overwritten(self):
         original = installer.verify_bundle

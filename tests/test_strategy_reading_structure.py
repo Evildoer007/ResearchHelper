@@ -16,6 +16,8 @@ SOURCE = ROOT/'result/acceptance/one-sentence-research-fclwbfts/report.json'
 class StrategyReadingStructureTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not SOURCE.exists():
+            raise unittest.SkipTest('Requires the original local ETF research report.')
         cls.raw = SOURCE.read_bytes()
         cls.content = json.loads(cls.raw)
 
@@ -55,6 +57,8 @@ class StrategyReadingStructureTests(unittest.TestCase):
 
     def test_factual_report_does_not_invent_strategy_sections(self):
         path = ROOT/'result/acceptance/one-sentence-research-8jqdx045/report.json'
+        if not path.exists():
+            self.skipTest('Requires the original local factual report.')
         content = json.loads(path.read_text())
         self.assertFalse(content['theses'])
         paper = self.paper(content)

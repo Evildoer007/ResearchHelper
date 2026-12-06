@@ -672,14 +672,23 @@
   }else if(kind==='evidence'&&d.qualitative){
    const count=d.nodes.length,columns=count<=3?count:Math.ceil(count/2),rows=Math.ceil(count/columns);
    const width=size.width||800,height=size.height||240;
-   const box=Math.min(122,Math.max(56,(width-32-20*(columns-1))/columns));
-   const characters=Math.max(3,Math.floor((box-16)/11));
-   const wrap=name=>{const letters=Array.from(String(name)),lines=[];
-    for(let i=0;i<letters.length;i+=characters)lines.push(letters.slice(i,i+characters).join(''));
-    return lines.join('\n');
+   const box=Math.min(164,Math.max(56,(width-32-20*(columns-1))/columns));
+   const labelFont='11px Arial, PingFang SC, sans-serif',labelWidth=box-14;
+   const wrap=name=>{
+    const tokens=String(name).match(/\d{4}-\d{2}-\d{2}|[+-]?\d+(?:[.,]\d+)*[A-Za-z%‰]*|[A-Za-z]+|[\s\S]/gu)||[];
+    const lines=[];let line='';
+    for(const token of tokens){
+     const pieces=textWidth(token,labelFont)<=labelWidth?[token]:Array.from(token);
+     for(const piece of pieces){
+      if(line&&textWidth(line+piece,labelFont)>labelWidth){lines.push(line.trimEnd());line=piece.trimStart()}
+      else line+=piece;
+     }
+    }
+    if(line)lines.push(line.trimEnd());
+    return lines;
    };
-   const lines=Math.max(...d.nodes.map(node=>Math.ceil(Array.from(node.name).length/characters)));
-   const nodeHeight=Math.max(54,lines*15+16),insetX=box/2+8,insetY=nodeHeight/2+8;
+   const labels=d.nodes.map(node=>wrap(node.name));
+   const nodeHeight=Math.max(54,Math.max(...labels.map(lines=>lines.length))*15+16),insetX=box/2+8,insetY=nodeHeight/2+8;
    const positions=d.nodes.map((node,index)=>{const row=Math.floor(index/columns),column=index%columns;
     return {x:columns===1?width/2:insetX+(row%2?columns-1-column:column)*(width-2*insetX)/(columns-1),
      y:rows===1?height/2:insetY+row*(height-2*insetY)/(rows-1)};
@@ -709,7 +718,7 @@
      return {type:'group',children:[
       {type:'rect',shape:{x:position.x-box/2,y:position.y-nodeHeight/2,width:box,height:nodeHeight,r:12},
        style:{fill:p.paper,stroke:node.kind==='condition'?p.primary:p.accent,lineWidth:1.2}},
-      {type:'text',style:{x:position.x,y:position.y,text:wrap(node.name),font:'11px Arial, PingFang SC, sans-serif',
+      {type:'text',style:{x:position.x,y:position.y,text:labels[params.dataIndex].join('\n'),font:labelFont,
        lineHeight:15,align:'center',verticalAlign:'middle',fill:p.ink}}
      ]};
     }

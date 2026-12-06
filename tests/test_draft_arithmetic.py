@@ -331,7 +331,13 @@ class DraftFundArithmeticTests(unittest.TestCase):
         from lxml import html
 
         main=html.document_fromstring(standard['html']).get_element_by_id('logic-1').text_content()
-        self.assertIn('单位净值原始读数为4', main)
+        self.assertIn('单位净值变化为10.00%', main)
+        tree=html.document_fromstring(standard['html'])
+        link,=tree.xpath('//*[@id="logic-1"]//*[@data-calculation-ref="A1"]//a')
+        basis=tree.get_element_by_id(link.get('href')[1:])
+        rows=basis.xpath('.//tr[@data-observation-id]')
+        self.assertEqual([(r.get('data-observation-id'),r.xpath('./td')[3].text) for r in rows],
+                         [('D1','4'),('D3','4.4')])
         self.assertNotIn('未确认', main)
 
 

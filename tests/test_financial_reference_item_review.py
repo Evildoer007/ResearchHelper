@@ -1,31 +1,38 @@
 """A rejected proposal is quarantined, not an approval or a lost valid batch."""
 import copy
-import hashlib
-import json
-from pathlib import Path
 import unittest
 
+from tests.original_reading_fixture import load_retained_financial_original
 from researchhelper.contracts import ContractError
-from researchhelper.financial_sources import expand_financial_value_references
+from researchhelper.financial_sources import (FINANCIAL_VALUE_FIELDS,
+    expand_financial_value_references, financial_table_candidates)
 from researchhelper.reasoning import validate_model_specs
 from researchhelper.source_reader import validate_read_specs
 from researchhelper.evidence import candidate_evidence
 from researchhelper.analyzer import ResearchAnalyzer
 
-ROOT = Path(__file__).resolve().parents[1]
-RETAINED = ROOT/'result/acceptance/one-sentence-research-g4bku34l/task.json'
-
-
 class FinancialReferenceItemReviewTests(unittest.TestCase):
     def setUp(self):
-        self.digest = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        self.task = json.loads(RETAINED.read_text())
-        self.specs = self.task['reasoning_state']['rejected_extraction']['proposed_specs']
-        self.bundle = self.task['reasoning_state']['reading']['bundle']
+        retained = load_retained_financial_original()
+        self.task = retained['task']
+        self.bundle = retained['reading']
+        self.task['reasoning_state']['reading'] = {'bundle': self.bundle}
         self.views = self.bundle['views']
-
-    def tearDown(self):
-        self.assertEqual(hashlib.sha256(RETAINED.read_bytes()).hexdigest(), self.digest)
+        record = next(item for item in self.task['source_records'] if item['kind'] == 'filing')
+        view = next(item for item in self.views if item['id'] == record['id'])
+        cells = financial_table_candidates(self.task, record, view)['cells']
+        self.specs = retained['financial_specs']
+        for spec in self.specs:
+            cell = next(item for item in cells if item['metric'] == spec['calculation_context']['metric']
+                        and item['proposal_fields']['period'] == spec['period'])
+            for field in FINANCIAL_VALUE_FIELDS:
+                spec.pop(field)
+            spec['record_locator'] = {key: value for key, value in spec['record_locator'].items()
+                                      if key in ('period_part', 'period_quote')}
+            spec['financial_value_reference'] = cell['candidate_id']
+        duplicate = copy.deepcopy(self.specs[0])
+        duplicate['id'] = 'duplicate_revenue'
+        self.specs.insert(1, duplicate)
 
     def review(self, specs=None):
         rejected = []
@@ -33,10 +40,10 @@ class FinancialReferenceItemReviewTests(unittest.TestCase):
             self.views, rejections=rejected)
         return result, rejected
 
-    def test_real_duplicate_is_recorded_and_three_amounts_cross_both_gates(self):
+    def test_overlapping_real_cell_is_quarantined_and_three_amounts_cross_both_gates(self):
         specs, rejected = self.review()
         self.assertEqual(len(rejected), 1)
-        self.assertEqual(rejected[0]['proposed_spec']['id'], 'fc_share_code_2026h1')
+        self.assertEqual(rejected[0]['proposed_spec']['id'], 'duplicate_revenue')
         self.assertFalse(rejected[0]['evidence_approved'])
         validate_model_specs(self.task, specs)
         validate_read_specs(self.task, specs, self.bundle)

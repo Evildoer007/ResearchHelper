@@ -38,6 +38,7 @@ class MainAnswerReader(HTMLParser):
     def __init__(self, paper):
         super().__init__()
         self.answers, self.current, self.in_part = {}, None, False
+        self.roles = {}
         self.feed(paper)
 
     def handle_starttag(self, tag, attributes):
@@ -46,6 +47,7 @@ class MainAnswerReader(HTMLParser):
             self.current = attrs['data-main-question-ref']
             assert self.current not in self.answers
             self.answers[self.current] = ''
+            self.roles[self.current] = attrs.get('data-answer-role')
         if tag == 'p' and 'data-main-answer-part' in attrs:
             self.in_part = True
 
@@ -60,7 +62,7 @@ class MainAnswerReader(HTMLParser):
             self.answers[self.current] += value
 
 
-def prepare_chain(agent, *, omit=None):
+def prepare_chain(agent, *, omit=None, supplemental_notes=()):
     """Every fact, context and date is bound to an actual retained TXT original."""
     questions = [
         dict(id='financial', kind='fact', group='financial',
@@ -111,6 +113,10 @@ def prepare_chain(agent, *, omit=None):
         '管理层展望', {key: [NEEDS[key][1]] for key in ('mechanism', 'meaning')})
     retain('overdue', f'{ENTITY}，{PERIOD}。财务说明载明部分应收账款逾期，未说明其与延期回款客户的对应关系，未披露后续收回结果。发布于2026-10-01。',
         '已实现事实', {key: [NEEDS[key][2]] for key in ('mechanism', 'meaning')})
+    for index, note in enumerate(supplemental_notes, 1):
+        retain(f'account_receivable_note_{index:02d}',
+               f'{ENTITY}，{PERIOD}。{note}发布于2026-10-01。', '已实现事实',
+               {key: [NEEDS[key][2]] for key in ('mechanism', 'meaning')})
     selected = [item for item in specifications if item['id'] != omit]
     financial_refs = [key for key in INPUTS if key != omit]
     all_refs = [item['id'] for item in selected]
@@ -175,8 +181,13 @@ class FundamentalReasoningChainTests(unittest.TestCase):
         self.assertEqual(final['tracking'][0]['status'], '待主动复核')
         delivery = self.agent.export(final['id'])
         self.assertIn('合成示例，非真实研究', delivery['html'])
-        self.assertEqual(MainAnswerReader(delivery['html']).answers,
-            {q['id']: q['answer'] for q in final['questions']})
+        answers = {q['id']: q['answer'] for q in final['questions']}
+        visible = dict(answers)
+        for original, display in (('100百万元', '1.00亿元'), ('12百万元', '1,200.00万元'),
+                                  ('12%', '12.00%'), ('-8百万元', '-800.00万元')):
+            visible['financial'] = visible['financial'].replace(original, display)
+        self.assertEqual(MainAnswerReader(delivery['html']).answers, visible)
+        self.assertEqual({q['id']: q['answer'] for q in delivery['content']['questions']}, answers)
         self.assertEqual(len(research_figures(delivery['content'])), 2)
         self.assertEqual(final['ledger']['used']['model_calls'], 0)
         self.assertEqual(final['ledger']['used']['data_requests'], 0)
@@ -238,11 +249,9 @@ class FundamentalReasoningChainTests(unittest.TestCase):
         final = self.run_chain()
         delivery = self.agent.export(final['id'])
         frozen = copy.deepcopy(delivery['content'])
-        self.assertEqual(delivery['html'].count("data-main-question-ref='financial'"), 1)
-        self.assertEqual(delivery['html'].count("data-main-question-ref='mechanism'"), 1)
-        self.assertEqual(delivery['html'].count("data-main-question-ref='meaning'"), 1)
-        self.assertEqual(delivery['content'], frozen)
-        self.assertIn("data-answer-role='prerequisite'", delivery['html'])
+        self.assertEqual(MainAnswerReader(delivery['html']).roles,
+                         {'financial': 'prerequisite', 'mechanism': 'reasoning', 'meaning': 'reasoning'})
+        self.assertEqual(self.agent.export(final['id'])['content'], frozen)
         self.assertEqual(final['theses'][0]['support'], ['revenue', 'net_profit', 'operating_cash_flow', 'management'])
 
 

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tests import ROOT
+from tests.monthly_pmi_fixture import monthly_pmi_task
 from researchhelper.contracts import ContractError, canonical
 from researchhelper.evidence import candidate_evidence, evidence_binding, validate_current_snapshot
 from researchhelper.financial_sources import original_line_index
@@ -16,19 +16,10 @@ from researchhelper.output_schema import original_span_output_schema, original_s
 from researchhelper.planning import input_fingerprint, question_specs
 from researchhelper.reasoning import evidence_contract, extractable_source_views, model_object, PHASE_FIELDS
 
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-j2jqn2i2/task.json'
-
-
 class MonthlyOriginalPeriodTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original = RETAINED.read_bytes()
-        cls.saved = json.loads(cls.original)
-
-    @classmethod
-    def tearDownClass(cls):
-        if RETAINED.read_bytes() != cls.original:
-            raise AssertionError('Original macro research changed')
+        cls.saved = monthly_pmi_task()
 
     def setUp(self):
         self.task = copy.deepcopy(self.saved)
@@ -155,7 +146,7 @@ class MonthlyOriginalPeriodTests(unittest.TestCase):
             candidate_evidence(self.task, self.record, spec)
 
     def test_actual_strict_transport_decodes_once_without_data_or_budget_expansion(self):
-        with tempfile.TemporaryDirectory(prefix='monthly-transport-', dir=ROOT / 'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory(prefix='monthly-transport-') as folder:
             settings = ModelSettings(folder)
             settings.save(dict(endpoint='https://api.deepseek.com/responses', model='deepseek-flash', api_key='FAKE_OFFLINE_KEY'))
             model = ModelService(settings, offline=False)

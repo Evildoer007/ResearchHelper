@@ -23,6 +23,7 @@ CATALOGUE = {
     'rh_k_management_custody_fee_summary', 'rh_k_inflation_transmission',
     'rh_k_daily_nav_premium', 'rh_k_annual_fee_difference', 'rh_k_price_return_measures',
     'rh_k_pmi_diffusion', 'rh_k_etf_premium_measures',
+    'rh_k_mortgage_repricing',
 }
 
 

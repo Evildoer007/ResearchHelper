@@ -1,38 +1,60 @@
 """Late executable bindings do not erase the immutable acquisition scope."""
 import copy
-import hashlib
-import json
-from pathlib import Path
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
+from tests.original_reading_fixture import load_retained_financial_original
+from researchhelper.analyzer import ResearchAnalyzer
 from researchhelper.contracts import fingerprint
-from researchhelper.planning import input_fingerprint
-from researchhelper.evidence import identity_resolutions,current_original_reference,validate_current_snapshot
+from researchhelper.evidence import (candidate_evidence, current_original_reference,
+    identity_resolutions, validate_current_snapshot)
 from researchhelper.engine import ResearchAgent
-
-ROOT=Path(__file__).resolve().parents[1]
-RETAINED=ROOT/'result/acceptance/one-sentence-research-e9v0abvi/task.json'
+from researchhelper.knowledge import ResearchKnowledge
+from researchhelper.planning import input_fingerprint
 
 
 class DerivedCalculationInputBindingTests(unittest.TestCase):
-    def setUp(self):
-        self.digest=hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        self.task=json.loads(RETAINED.read_text())
-        self.base=copy.deepcopy(self.task);self.base['calculation_specs']=[]
-        self.base['reasoning_state'].pop('initial_calculation_binding',None)
-        self.assertEqual(input_fingerprint(self.base),self.task['input_hash'])
-        state=self.task['reasoning_state']['initial_calculation_binding']
-        state.update(derived_plan_version=1,input_base_hash=self.task['input_hash'],input_calculation_specs=[],
-            registered_plan_hash=fingerprint(self.task['calculation_specs']))
+    @classmethod
+    def setUpClass(cls):
+        fixture = load_retained_financial_original()
+        task = fixture['task']
+        task['calculation_specs'] = []
+        task['reasoning_state'].pop('initial_calculation_binding')
+        assert input_fingerprint(task) == task['input_hash']
 
-    def tearDown(self):
-        self.assertEqual(hashlib.sha256(RETAINED.read_bytes()).hexdigest(),self.digest)
+        analyzer = ResearchAnalyzer()
+        filing, = (record for record in task['source_records'] if record['kind'] == 'filing')
+        with patch('socket.socket.connect', side_effect=AssertionError('Offline calculation replay')):
+            for spec in fixture['financial_specs']:
+                candidate = candidate_evidence(task, filing, spec)
+                item = analyzer.assess(task, candidate, spec['review'], task['source_records'])
+                assert (item['source_check'], item['applicability_check']) == ('通过', '通过')
+                task['evidence'].append(item)
+            cls.base = copy.deepcopy(task)
+            agent = ResearchAgent.__new__(ResearchAgent)
+            agent.knowledge = ResearchKnowledge()
+            agent.model = SimpleNamespace()
+            agent._save_model_checkpoint = Mock()
+            agent._reasoning_available = Mock(return_value=False)
+            agent._bind_initial_calculations(task)
+            receipt = task['reasoning_state']['initial_calculation_binding']
+            assert receipt['status'] == '已登记' and not receipt['receipt']['model_dispatched']
+            for spec in task['calculation_specs']:
+                agent._calculate_spec(task, spec)
+        assert task['ledger'] == cls.base['ledger']
+        cls.bound = task
+
+    def setUp(self):
+        self.task = copy.deepcopy(self.bound)
 
     def test_new_registered_bindings_keep_input_hash_and_identity_valid(self):
         self.assertEqual(input_fingerprint(self.task),self.task['input_hash'])
         self.assertEqual(identity_resolutions(self.task)[0]['status'],'代码映射已核验')
         record=next(record for record in self.task['source_records'] if record['kind']=='filing')
-        self.assertIsNotNone(current_original_reference(self.task,record))
+        original = current_original_reference(self.base, record)
+        self.assertIsNotNone(original)
+        self.assertEqual(current_original_reference(self.task, record), original)
         for item in self.task['evidence']:self.assertTrue(validate_current_snapshot(item,self.task))
 
     def test_verified_material_projection_remains_available_after_binding(self):

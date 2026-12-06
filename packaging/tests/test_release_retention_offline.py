@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -89,6 +90,30 @@ class ReleaseRetentionTests(unittest.TestCase):
         subprocess.run(['git', 'add', str(self.old.relative_to(self.root))], cwd=self.root, check=True)
         self.assertNotIn(str(self.old), {t['path'] for t in self.inventory()['targets']})
 
+    def test_cloud_only_index_stops_before_reading_tracked_files(self):
+        index = self.root / '.git/index'
+        actual_stat = Path.stat
+
+        def placeholder_status(path, *args, **kwargs):
+            if path == index:
+                return SimpleNamespace(st_flags=0x40000000)
+            return actual_stat(path, *args, **kwargs)
+
+        with (patch.object(Path, 'stat', placeholder_status),
+              patch.object(subprocess, 'run', return_value=SimpleNamespace(stdout=b'.git/index\n')) as run):
+            with self.assertRaisesRegex(RuntimeError, 'Git索引仍是iCloud占位'):
+                self.inventory()
+        self.assertEqual(run.call_count, 1)
+        self.assertTrue(self.old.is_file())
+
+    def test_tracking_timeout_leaves_older_archives_intact(self):
+        results = [SimpleNamespace(stdout=b'.git/index\n'), subprocess.TimeoutExpired(['git', 'ls-files'], 5)]
+        with patch.object(subprocess, 'run', side_effect=results) as run:
+            with self.assertRaisesRegex(RuntimeError, '核对Git跟踪状态超时'):
+                self.inventory()
+        self.assertEqual(run.call_args.kwargs['timeout'], 5)
+        self.assertTrue(self.old.is_file())
+
     def test_linked_archive_root_rejected(self):
         base = self.root / 'versions/app'
         base.rename(self.root / 'saved-app')
@@ -127,6 +152,48 @@ class ReleaseRetentionTests(unittest.TestCase):
         retention.apply_inventory(plan, recovery=self.trash)
         self.assertTrue(record.is_file())
         self.assertFalse(demo.exists())
+
+    def test_routine_retirement_binds_both_archives_without_reading_unrelated_candidates(self):
+        record = self.record.parent.parent / 'previous/candidate.json'
+        demo = record.parent / 'demo'
+        demo.mkdir(parents=True)
+        (demo / 'manifest.json').write_text('{}')
+        (demo / 'index.html').write_text('previous demo')
+        artifacts = {role: dict(path=str(path), sha256=retention.digest(path), bytes=path.stat().st_size)
+                     for role, path in [('dmg', self.old), ('skill', self.old_skill)]}
+        release = dict(platform='macos', artifacts=artifacts, directory_artifacts={'demo': directory_record(demo)})
+        manifest = record.with_name('release-manifest.json')
+        manifest.write_text(json.dumps(release))
+        sha = retention.digest(manifest)
+        record.write_text(json.dumps(dict(release, schema='researchhelper.current-build.v1',
+            status='built_local_candidate', manifest_sha256=sha)))
+        self.candidate.update(previous_artifacts=[str(self.old), str(self.old_skill)],
+                              previous_macos_candidate=dict(path=str(record), manifest_sha256=sha))
+        glob = Path.glob
+        def checked_glob(path, pattern):
+            if path == self.record.parent.parent:
+                self.fail('routine retirement scanned unrelated candidates')
+            return glob(path, pattern)
+        with patch.object(Path, 'glob', checked_glob):
+            plan = self.inventory(replaced_only=True, include_old_demos=True)
+            self.assertEqual({item['path'] for item in plan['targets']}, {str(p) for p in (self.old, self.old_skill, demo)})
+            self.candidate['previous_artifacts'].remove(str(self.old_skill))
+            with self.assertRaisesRegex(RuntimeError, '被替换'):
+                self.inventory(replaced_only=True, include_old_demos=True)
+            self.candidate['previous_artifacts'].append(str(self.old_skill))
+            manifest.write_text(json.dumps(release) + ' ')
+            with self.assertRaisesRegex(RuntimeError, '冻结发布清单'):
+                retention.apply_inventory(plan, recovery=self.trash)
+            self.assertTrue(self.old.is_file())
+            self.assertTrue(self.old_skill.is_file())
+            manifest.write_text(json.dumps(release))
+            with patch.object(retention, 'permanent_cleanup_enabled', return_value=True):
+                result = retention.apply_inventory(plan)
+            self.assertEqual(result['deleted'], 3)
+            self.assertTrue(self.current.is_file())
+            self.assertTrue(self.skill.is_file())
+            self.assertTrue(record.is_file())
+            self.assertFalse(demo.exists())
 
     def test_extra_demo_file_preserves_entire_demo(self):
         record = self.root / 'result/build-candidates/old/candidate.json'

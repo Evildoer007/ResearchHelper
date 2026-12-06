@@ -127,6 +127,8 @@ def test_unconfirmed_request_is_not_resent_on_resume(tmp_path):
     calls = []
     with ExitStack() as stack:
         stack.enter_context(patch('socket.socket.connect', side_effect=AssertionError('Use retained data only')))
+        official = stack.enter_context(patch('researchhelper.source_transport.official_announcement',
+                                             side_effect=AssertionError('No automatic alternate sender')))
         with ExitStack() as first:
             agent = open_research(first, tmp_path, 'catalogue', calls)
             with patch('researchhelper.engine.now', return_value=cutoff):
@@ -141,6 +143,7 @@ def test_unconfirmed_request_is_not_resent_on_resume(tmp_path):
         agent.recover_interrupted()
         result = agent.start(task['id'])
         assert result.get('delivery') and not calls
+        official.assert_not_called()
         assert not result['source_records'] and result['ledger']['used']['data_requests'] == 1
         assert '未取得' in agent.export(task['id'])['html']
 

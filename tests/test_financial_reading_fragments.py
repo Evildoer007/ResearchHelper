@@ -1,32 +1,35 @@
 """Disjoint read fragments remain separate literal positions, not a new page."""
 import copy
-import hashlib
-import json
-from pathlib import Path
 import unittest
+from unittest.mock import patch
 
+from tests.original_reading_fixture import load_retained_financial_original
 from researchhelper.contracts import ContractError
 from researchhelper.reasoning import evidence_contract
 from researchhelper.financial_sources import (financial_table_candidates,financial_quote_choices,
     original_line_index,selected_original_span)
 from researchhelper.output_schema import financial_selector_prompt,financial_extraction_output_schema
-
-ROOT=Path(__file__).resolve().parents[1]
-RETAINED=ROOT/'result/acceptance/one-sentence-research-jsr3c5n7/task.json'
+from researchhelper.source_reader import binding, read, validate_reading
 
 
 class FinancialReadingFragmentsTests(unittest.TestCase):
-    def setUp(self):
-        self.digest=hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        self.task=json.loads(RETAINED.read_text())
-        self.view=self.task['reasoning_state']['reading']['bundle']['views'][0]
-        self.record=next(record for record in self.task['source_records'] if record['kind']=='filing')
-        grouped={}
-        for index,part in enumerate(self.view['parts']):grouped.setdefault(part['locator'],[]).append(index)
-        self.fragments=next(indices for indices in grouped.values() if len(indices)>1)
-
-    def tearDown(self):
-        self.assertEqual(hashlib.sha256(RETAINED.read_bytes()).hexdigest(),self.digest)
+    @classmethod
+    def setUpClass(cls):
+        retained = load_retained_financial_original()
+        cls.task = retained['task']
+        requests = retained['reading']['selection']
+        # Two explicit windows on the same retained prose page with an unread gap.
+        windows = [(20, 100), (230, 315)]
+        requests[0]['parts'] = [dict(part='第3页', start=start, end=end) for start, end in windows]
+        with patch('socket.socket.connect', side_effect=AssertionError('Offline financial replay')):
+            bundle = read(cls.task, requests, binding(cls.task), retained['reading']['artifact_ids'])
+            validate_reading(cls.task, bundle)
+        cls.task['reasoning_state']['reading'] = {'bundle': bundle}
+        cls.view, = bundle['views']
+        cls.record = next(record for record in cls.task['source_records'] if record['id'] == cls.view['id'])
+        cls.fragments = [index for index, part in enumerate(cls.view['parts']) if part['locator'] == '第3页']
+        assert [(cls.view['parts'][index]['reading_start'], cls.view['parts'][index]['reading_end'])
+                for index in cls.fragments] == windows
 
     def test_disjoint_prose_fragments_do_not_block_real_financial_table_cells(self):
         cells=financial_table_candidates(self.task,self.record,self.view)['cells']

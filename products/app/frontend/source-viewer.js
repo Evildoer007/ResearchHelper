@@ -17,6 +17,10 @@
     etf_nav_history: {etf_exchange_nav:'单位净值（元/份）'},
   };
   const exchangeEtf = record => record.source==='official'&&Object.hasOwn(exchangeEtfFields,record.operation);
+  const stockQuotes = record => record.source==='official'&&record.operation==='stock_daily_quotes';
+  const hkexQuotes = record => record.source==='official'&&record.operation==='hkex_mainboard_day_close';
+  const exchangeSnapshot = record => exchangeEtf(record)||stockQuotes(record)||hkexQuotes(record);
+  const officialLpr = record => record.source==='official'&&record.operation==='lpr_history';
   const eventIndexHistory = record => record.source==='official'&&
     ['hsi_close_history','mainland_index_close_history'].includes(record.operation);
   const rawText = value => value === undefined ? '未提供' : value === null ? 'null' :
@@ -72,13 +76,207 @@
     return '<time datetime="'+escapeHTML(value)+'" title="原始获取时点：'+escapeHTML(value)+'">'+escapeHTML(display)+'，北京时间</time>';
   }
 
+  const treasuryHistory = r => r.source==='official' && r.operation==='fed_h15_treasury_yields';
+  const bankMargin = r => r.source==='official' && r.operation==='nfra_bank_statistics' && r.parameters?.stage==='table';
+  function isoDay(value) {
+    if(typeof value!=='string'||!/^\d{4}-\d\d-\d\d$/.test(value))return false;
+    const day=new Date(value+'T00:00:00Z');
+    return Number.isFinite(day.getTime())&&day.toISOString().slice(0,10)===value;
+  }
+  function uniqueRow(rows, predicate) {
+    const i=rows.findIndex(predicate);
+    return i>=0 && rows.findLastIndex(predicate)===i ? i : -1;
+  }
+  function observedCell(observation, code, day, value, field, unit) {
+    if(!observation)return true;
+    const raw=observation.raw_token??observation.raw_value;
+    return (!observation.code||observation.code===code) && (!observation.period||observation.period===day) &&
+      (!observation.field||observation.field===field) && (!observation.unit||observation.unit===unit) &&
+      (raw==null||String(raw)===value||(/^-?\d+(?:\.\d+)?$/.test(String(raw)) &&
+        String(raw).replace(/(\.\d*?[1-9])0+$|\.0+$/,'$1')===value.replace(/(\.\d*?[1-9])0+$|\.0+$/,'$1')));
+  }
+  function treasuryTable(record, observation) {
+    const {original_text:text,url}=record.snapshot, {series,start,end}=record.parameters||{};
+    if(typeof text!=='string'||text.length>750000||!Array.isArray(series)||!series.length||
+       new Set(series).size!==series.length||!series.every(v=>['DGS2','DGS10'].includes(v))||
+       !isoDay(start)||!isoDay(end)||start>end||
+       url!=='https://fred.stlouisfed.org/graph/fredgraph.csv?'+new URLSearchParams({id:series.join(','),cosd:start,coed:end}))return null;
+    const lines=text.replace(/^\uFEFF/,'').replace(/\r?\n$/,'').split(/\r?\n/);
+    if(lines.shift()!==['observation_date',...series].join(','))return null;
+    const rows=[];let previous='';
+    for(const [index,line] of lines.entries()){
+      const [day,...values]=line.split(',');
+      if(!isoDay(day)||day<=previous||values.length!==series.length)return null;
+      previous=day;
+      if(day<start||day>end)continue;
+      if(values.some(v=>!['','.'].includes(v)&&!/^[-]?\d{1,2}(?:\.\d{1,4})?$/.test(v)))return null;
+      rows.push({line:index+1,day,fields:Object.fromEntries(series.map((v,i)=>[v,values[i]]))});
+    }
+    return {name:'美债固定期限收益率（%）',length:rows.length,row:i=>({observation_date:rows[i].day,...rows[i].fields}),
+      locate:loc=>{
+        const i=uniqueRow(rows,r=>r.line===loc.row), cell=rows[i];
+        if(!cell||loc.kind!=='treasury_yield'||!series.includes(loc.field)||['','.'].includes(cell.fields[loc.field])||
+           (loc.period!==undefined&&loc.period!==cell.day)||!observedCell(observation,loc.field,cell.day,cell.fields[loc.field],'treasury_yield','%'))return null;
+        return {table:0,row:i,field:loc.field};
+      }};
+  }
+
+  function bankMarginTable(record, verified, observation) {
+    if(!verified||!(/^[a-f0-9]{64}$/).test(verified.original_sha256)||
+       verified.original_sha256!==record.snapshot.original_sha256||!Array.isArray(verified.cells))return null;
+    const rows=verified.cells, field='bank_sector_net_interest_margin';
+    if(rows.some(r=>r?.field!==field||typeof r.sheet!=='string'||!Number.isInteger(r.row)||!Number.isInteger(r.column)||
+       r.row<1||r.column<1||!isoDay(r.period)||r.unit!=='%'||typeof r.raw_value!=='string'||typeof r.raw_ratio!=='string'))return null;
+    return {name:'商业银行净息差',length:rows.length,
+      row:i=>{const r=rows[i];return {'工作表':r.sheet,'行':r.row,'列':r.column,'报告期':r.period,'单元格原值':r.raw_ratio,'净息差（%）':r.raw_value}},
+      locate:loc=>{
+        const i=uniqueRow(rows,r=>r.sheet===loc.sheet&&r.row===loc.row&&r.column===loc.column),r=rows[i];
+        if(!r||loc.kind!==field||(loc.field!==undefined&&loc.field!==field)||loc.raw_ratio!==r.raw_ratio||
+           (loc.period!==undefined&&loc.period!==r.period)||!observedCell(observation,'商业银行合计',r.period,r.raw_value,field,'%'))return null;
+        return {table:0,row:i,field:'净息差（%）'};
+      }};
+  }
+
+  function stockQuoteTable(record, verifiedHash, observation) {
+    const snapshot=record.snapshot,code=record.parameters?.ts_code;
+    if(typeof code!=='string'||!/^\d{6}\.(SH|SZ)$/.test(code)||snapshot.code!==code||
+       snapshot.operation!==record.operation||!Array.isArray(snapshot.rows)||snapshot.rows.length>300||
+       typeof verifiedHash!=='string'||!(/^[a-f0-9]{64}$/).test(verifiedHash)||verifiedHash!==snapshot.response_sha256)return null;
+    const rows=snapshot.rows,priceLabel='收盘价（元/股）',decimal=/^-?\d+(?:\.\d+)?$/;
+    if(rows.some((row,index)=>!isObject(row)||row.row!==index||!isoDay(row.day)||
+       typeof row.turnover!=='string'||!decimal.test(row.turnover)||
+       (row.close===null ? Number(row.turnover)!==0 : typeof row.close!=='string'||!decimal.test(row.close))))return null;
+    return {name:(code.endsWith('.SH')?'上交所':'深交所')+'个股日行情',length:rows.length,
+      row:i=>({'证券代码':code,'交易日':rows[i].day,[priceLabel]:rows[i].close,'成交额（元）':rows[i].turnover}),
+      locate:loc=>{
+        const i=rows.findIndex(r=>r.row===loc.row),r=rows[i];
+        if(!r||loc.kind!=='exchange_stock_close_cell'||loc.table!==0||loc.field!=='close'||
+           !(Number(r.close)>0&&Number(r.turnover)>0)||
+           (loc.period!==undefined&&loc.period!==r.day)||
+           !observedCell(observation,code,r.day,r.close,'close','元/股'))return null;
+        return {table:0,row:i,field:priceLabel};
+      }};
+  }
+
+  function hkexQuoteTable(record, verifiedHash, observation) {
+    const {rows,day,original_sha256:digest}=record.snapshot;
+    const {codes,currency,day:requestedDay}=record.parameters||{};
+    const units={HKD:'港元',CNY:'人民币元'},unit=Object.hasOwn(units,currency)?units[currency]:null;
+    const codePattern=/^(?!00000)[0-9]{5}\.HK$/;
+    if(!unit||typeof verifiedHash!=='string'||!(/^[a-f0-9]{64}$/).test(verifiedHash)||verifiedHash!==digest||
+       day!==requestedDay||!isoDay(day)||!Array.isArray(codes)||!codes.length||
+       new Set(codes).size!==codes.length||codes.some(code=>typeof code!=='string'||!codePattern.test(code))||
+       !Array.isArray(rows)||rows.length>codes.length)return null;
+    const positions=new Set(),securities=new Set(),priceLabel='收盘价（'+unit+'）';
+    for(const row of rows){
+      if(!isObject(row)||!codes.includes(row.code)||securities.has(row.code)||
+         row.date!==day||row.currency!==currency||row.table!==0||!Number.isSafeInteger(row.row)||
+         row.row<1||positions.has(row.row)||typeof row.close!=='string'||
+         !/^\d{1,9}(?:\.\d{1,8})?$/.test(row.close)||Number(row.close)<=0)return null;
+      positions.add(row.row);securities.add(row.code);
+    }
+    return {name:'香港交易所主板日报',length:rows.length,
+      row:i=>({'证券代码':rows[i].code,'交易日':day,'币种':currency,[priceLabel]:rows[i].close}),
+      locate:loc=>{
+        const i=rows.findIndex(row=>row.row===loc.row),row=rows[i];
+        const observationCurrency=observation?.currency==='RMB'?'CNY':observation?.currency;
+        if(!row||loc.table!==0||!['close','currency'].includes(loc.field)||
+           (loc.period!==undefined&&loc.period!==day)||(observationCurrency&&observationCurrency!==currency)||
+           !observedCell(observation,row.code,day,row.close,'close',unit))return null;
+        return {table:0,row:i,field:loc.field==='currency'?'币种':priceLabel};
+      }};
+  }
+
+  function parseQuoteJSON(text) {
+    // Preserve literal decimal tokens while leaving quoted strings intact.
+    return JSON.parse(text.replace(/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+      token=>token[0]==='"'?token:JSON.stringify(token)));
+  }
+
+  function eventIndexTable(record, observation) {
+    const {rows,original_text:text}=record.snapshot, p=record.parameters||{};
+    if(!Array.isArray(rows))return null;
+    const hk=record.operation==='hsi_close_history';
+    const names={'HSTECH.HI':['02083.00','Hang Seng TECH Index'],'HSI.HI':['00001.00','Hang Seng Index']};
+    let original;
+    if(text!==undefined){
+      if(typeof text!=='string'||text.length>300000||!isoDay(p.start)||!isoDay(p.end)||p.start>p.end)return null;
+      try{
+        original=parseQuoteJSON(text);
+      }catch{return null}
+      if(!isObject(original))return null;
+      if(hk){
+        if(!Array.isArray(p.codes)||!p.codes.length||!p.codes.every(code=>Object.hasOwn(names,code))||
+          new Set(p.codes).size!==p.codes.length||original.code!=='0'||!Array.isArray(original.data)||
+          original.data.length!==p.codes.length||new Set(original.data.map(v=>v?.indexCode)).size!==p.codes.length)return null;
+        const query=new URLSearchParams({data:'valueHistoryPub',language:'en-hk',indexCodes:p.codes.map(code=>names[code][0]).join(',')});
+        if(record.snapshot.url!=='https://www.hsi.com.hk/api/wsit-hsi-ddoc-ea-public-website-proxy/v1/product-data/pub/indexes/metadata/v2?'+query)return null;
+      }else{
+        if(!['399975.SZ','000300.SH','000001.SH'].includes(p.ts_code))return null;
+        const symbol=p.ts_code.slice(0,6);
+        const url=p.ts_code.endsWith('.SH')?'https://yunhq.sse.com.cn:32042/v1/sh1/dayk/'+symbol+'?select=date%2Cclose&begin=-200&end=-1':
+          'https://www.szse.cn/api/market/ssjjhq/getHistoryData?marketId=1&code='+symbol+'&cycleType=32';
+        if(record.snapshot.url!==url)return null;
+      }
+    }else if(Object.hasOwn(record.snapshot,'original_sha256'))return null;
+    const positions=new Set();
+    for(const r of rows){
+      if(!r||!Number.isInteger(r.table)||r.table<0||!Number.isInteger(r.row)||r.row<0||!isoDay(r.date)||
+        typeof r.close!=='string'||!/^\d{1,9}(?:\.\d{1,8})?$/.test(r.close)||Number(r.close)<=0)return null;
+      const pos=r.table+':'+r.row;
+      if(positions.has(pos))return null;
+      positions.add(pos);
+      if(!original)continue; // Old workspace snapshots retained only the verified rows.
+      if(r.date<p.start||r.date>p.end)return null;
+      if(hk){
+        const series=original.data[r.table],cell=series?.valueHistory?.[r.row];
+        if(!p.codes.includes(r.code)||series?.indexCode!==names[r.code][0]||
+           series?.indexName!==names[r.code][1]||cell?.date!==r.date||cell?.close!==r.close)return null;
+      }else{
+        const sh=p.ts_code.endsWith('.SH'),data=sh?original:original.data;
+        const cell=(sh?data?.kline:data?.picupdata)?.[r.row],day=cell?.[0];
+        if(r.table!==0||r.code!==p.ts_code||(!sh&&original.code!=='0')||data?.code!==p.ts_code.slice(0,6)||
+           !Array.isArray(cell)||cell.length!==(sh?2:9)||typeof day!=='string'||
+           day.replace(/^(\d{4})(\d{2})(\d{2})$/,'$1-$2-$3')!==r.date||cell[sh?1:2]!==r.close)return null;
+      }
+    }
+    return {name:'价格指数收盘',length:rows.length,row:i=>({'指数代码':rows[i].code,'交易日':rows[i].date,'收盘点位':rows[i].close}),
+      locate:loc=>{
+        const i=uniqueRow(rows,r=>r.table===loc.table&&r.row===loc.row),r=rows[i];
+        if(!r||loc.field!=='close'||(loc.period!==undefined&&loc.period!==r.date)||
+           !observedCell(observation,r.code,r.date,r.close,'close','点'))return null;
+        return {table:0,row:i,field:'收盘点位'};
+      }};
+  }
+
   // Keep references to retained columns/rows; only the selected row becomes DOM.
-  function apiTables(record) {
+  function apiTables(record, {verifiedWorkbook, verifiedStockQuote, verifiedHkexQuote, observation}) {
     const snapshot = record.snapshot;
     if (!isObject(snapshot)) return null;
+    if(treasuryHistory(record)||bankMargin(record)){
+      const table=treasuryHistory(record)?treasuryTable(record,observation):bankMarginTable(record,verifiedWorkbook,observation);
+      return table?[table]:null;
+    }
     if (record.source === 'tinyshare' || record.source==='official'&&record.operation==='etf_pcf') {
       if (!Array.isArray(snapshot.data)) return null;
       return [{name:'数据',length:snapshot.data.length,malformed:snapshot.data.some(row=>!isObject(row)),row:index => snapshot.data[index]}];
+    }
+    if(officialLpr(record)){
+      let original;
+      try{original=JSON.parse(snapshot.original_text)}catch{return null}
+      const rows=original?.records,metadata=original?.data;
+      if(original?.head?.rep_code!=='200'||!metadata||metadata.startDateCN!==record.parameters?.start||
+         metadata.endDateCN!==record.parameters?.end||!Array.isArray(rows))return null;
+      return [{name:'贷款市场报价利率',length:rows.length,malformed:rows.some(row=>!isObject(row)||typeof row.showDateCN!=='string'),
+        row:index=>rows[index]}];
+    }
+    if(stockQuotes(record)){
+      const table=stockQuoteTable(record,verifiedStockQuote,observation);
+      return table?[table]:null;
+    }
+    if(hkexQuotes(record)){
+      const table=hkexQuoteTable(record,verifiedHkexQuote,observation);
+      return table?[table]:null;
     }
     if(exchangeEtf(record)){
       if(!Array.isArray(snapshot.rows)||snapshot.code!==record.parameters?.ts_code)return null;
@@ -94,13 +292,8 @@
         }}];
     }
     if(eventIndexHistory(record)){
-      if(!Array.isArray(snapshot.rows))return null;
-      return [{name:'价格指数收盘',length:snapshot.rows.length,
-        malformed:snapshot.rows.some(row=>!isObject(row)||typeof row.date!=='string'||typeof row.close!=='string'),
-        row:index=>{
-          const row=snapshot.rows[index];
-          return isObject(row)?{'指数代码':row.code,'交易日':row.date,'收盘点位':row.close}:null;
-        }}];
+      const table=eventIndexTable(record,observation);
+      return table?[table]:null;
     }
     if(record.source==='official'&&record.operation==='index_file'){
       const rows=snapshot.parsed?.members;
@@ -154,11 +347,12 @@
   }
 
   function apiLocation(record,locator,tables){
-    if(eventIndexHistory(record)){
-      if(!Array.isArray(record.snapshot?.rows)||locator.field!=='close')return null;
-      const row=record.snapshot.rows.findIndex(item=>item?.table===locator.table&&item?.row===locator.row);
-      return row>=0?{table:0,row,field:'收盘点位'}:null;
+    if(!tables)return null;
+    if(tables[0]?.locate){
+      if(!eventIndexHistory(record)&&locator.table!==undefined&&locator.table!==0)return null;
+      return tables[0].locate(locator);
     }
+    if(officialLpr(record)&&(locator.kind!=='lpr_quote'||!['1Y','5Y'].includes(locator.field)))return null;
     const single=record.source==='tinyshare'||record.source==='official';
     const position={table:single?0:locator.table,row:locator.row,field:locator.field};
     if(single&&locator.table!==undefined&&locator.table!==0)return null;
@@ -197,7 +391,9 @@
     const snapshot=record.snapshot;
     if (snapshot === undefined || snapshot === null) return '未保留原始快照，不能补造原值。';
     if (!isObject(snapshot)) return '返回结构异常：快照不是已登记的对象结构。';
-    const code=exchangeEtf(record)?undefined:record.source==='ifind'?snapshot.errorcode:snapshot.code;
+    if(hkexQuotes(record))return !tables?'留存日报无法核对原值。':
+      tables[0].length?'收盘价已与日报核对。':'日报无所问币种的有效收盘。';
+    const code=exchangeSnapshot(record)?undefined:record.source==='ifind'?snapshot.errorcode:snapshot.code;
     if ((typeof code === 'number'||typeof code === 'string') && code !== 0 && code !== '0')
       return '业务失败，具体原因待按接口定义核查。';
     const invalidLocations=record.catalog_coverage?.invalid_location_count;
@@ -209,7 +405,10 @@
       return '返回结构异常，不能作为已核验数据。';
     if(record.status==='返回结构异常')return '响应范围或结构未通过核验，原始记录仅供核对。';
     if (!tables.some(table=>table.length)) return '接口返回为空，未保留数据行。';
-    if(exchangeEtf(record))return '交易所快照已留存。';
+    if(treasuryHistory(record))return '美联储H.15原始CSV已留存。';
+    if(bankMargin(record))return '监管统计表原始单元格已核对。';
+    if(officialLpr(record))return '中国货币网原始报价已留存。';
+    if(exchangeSnapshot(record))return '交易所快照已留存。';
     if(eventIndexHistory(record))return '行情快照已留存。';
     return code===undefined ? '业务返回码未提供，原值待核验。' : '业务成功，原值待核验。';
   }
@@ -245,8 +444,8 @@
       '<th scope="col">原值</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
   }
 
-  function apiViewer(container,record,version,locator,initialTable=0) {
-    const tables=apiTables(record),snapshot=isObject(record.snapshot)?record.snapshot:{};
+  function apiViewer(container,record,version,locator,checks,initialTable=0) {
+    const tables=apiTables(record,checks),snapshot=isObject(record.snapshot)?record.snapshot:{};
     const message=snapshot.errmsg??snapshot.msg;
     const hasMessage=message!==undefined&&message!==null&&(typeof message!=='string'||message.trim()!=='');
     let tableIndex=initialTable,rowIndex=0;
@@ -265,6 +464,8 @@
     const firstReadable=tables?.findIndex(table=>table.length||table.unbound?.length)??-1;
     const boundary=record.source==='official'&&record.operation==='etf_pcf'
       ? '净值按估值日展示，清单公告日单独保留。'
+      : hkexQuotes(record) ? ''
+      : stockQuotes(record) ? '收市前的当日K线为盘中记录。'
       : exchangeEtf(record) ? '交易所留存值，按原交易日或估值日显示。'
       : eventIndexHistory(record) ? '按价格指数所在地的交易日显示收盘读数。'
       : record.source==='official'&&record.operation==='index_file'
@@ -282,7 +483,8 @@
       : record.source==='ifind'&&record.operation==='smart_stock_picking'
       ? '财务原始记录。单位、币种、合并范围及历史版本未核验，不用于计算或投资判断。'
       : '原始接口快照，浏览不批准证据，也不改变研究结论。';
-    container.innerHTML='<p class="source-boundary">'+escapeHTML(boundary)+'</p>'+
+    const compactHkex=hkexQuotes(record)&&tables?.[0]?.length<=1?' hidden':'';
+    container.innerHTML=(boundary?'<p class="source-boundary">'+escapeHTML(boundary)+'</p>':'')+
       financialQueryIssues(record)+
       (record.source==='official'&&record.operation==='etf_pcf'?'<dl class="source-api-summary"><dt>净值所属日</dt><dd>'+escapeHTML(snapshot.exchange_origin?.valuation_date||'未记录')+'</dd><dt>清单公告日</dt><dd>'+escapeHTML(snapshot.exchange_origin?.announcement_date||'未记录')+'</dd></dl>':'')+
       '<dl class="source-api-summary"><dt>获取时间</dt><dd>'+obtainedTime(record.obtained_at)+'</dd><dt>业务状态</dt><dd>'+escapeHTML(apiStatus(record,tables))+
@@ -290,10 +492,10 @@
       (record.source==='tinyshare'&&['income','cashflow'].includes(record.operation)?'<p class="source-boundary">单位、币种及历史版本未核验；报告期不等于公告日。此处仅展示原值，不作计算。</p>':'')+
       '<p class="source-api-feedback" role="status" aria-live="polite">'+escapeHTML(invalid)+'</p>'+
       (invalid&&firstReadable>=0?'<button type="button" data-source-browse>浏览留存记录</button>':'')+
-      (!invalid&&tables?.length?'<div class="source-navigation source-api-navigation">'+
+      (!invalid&&tables?.length?'<div class="source-navigation source-api-navigation"'+compactHkex+'>'+
       (tables.length>1?'<label for="source-table">表<select id="source-table" data-choice aria-label="选择原始表">'+tables.map((table,index)=>'<option value="'+index+'">'+escapeHTML(table.name)+'</option>').join('')+'</select></label>':'')+
-      '<button type="button" data-source-row="previous">上一行</button><label for="source-row">行<input id="source-row" type="number" min="1" inputmode="numeric" aria-describedby="source-api-location"></label><button type="button" data-source-row="next">下一行</button></div><p id="source-api-location" class="source-location" aria-live="polite"></p><div class="source-api-fields"></div>':'')+metadata(record,version);
-    if(invalid){container.querySelector('[data-source-browse]')?.addEventListener('click',()=>apiViewer(container,record,version,{},firstReadable));return;}
+      '<button type="button" data-source-row="previous">上一行</button><label for="source-row">行<input id="source-row" type="number" min="1" inputmode="numeric" aria-describedby="source-api-location"></label><button type="button" data-source-row="next">下一行</button></div><p id="source-api-location" class="source-location" aria-live="polite"'+compactHkex+'></p><div class="source-api-fields"></div>':'')+metadata(record,version);
+    if(invalid){container.querySelector('[data-source-browse]')?.addEventListener('click',()=>apiViewer(container,record,version,{},checks,firstReadable));return;}
     if(!tables?.length)return;
     const input=container.querySelector('#source-row'),select=container.querySelector('#source-table'),feedback=container.querySelector('.source-api-feedback');
     function render(){
@@ -328,7 +530,7 @@
 
   function metadata(record, version) {
     const snapshot=isObject(record.snapshot)?record.snapshot:{};
-    const code=exchangeEtf(record)?undefined:record.source==='ifind'?snapshot.errorcode:snapshot.code;
+    const code=exchangeSnapshot(record)?undefined:record.source==='ifind'?snapshot.errorcode:snapshot.code;
     const origin=record.retained_from_version;
     const retained=record.research_version===version&&Number.isSafeInteger(origin)&&origin>0&&origin<version;
     return '<details class="source-metadata"><summary>内容版本与指纹</summary>' +
@@ -400,7 +602,7 @@
     render();
   }
 
-  function mount(container, {record, version, locator = {}, quote = '', relatedRecords = []}) {
+  function mount(container, {record, version, locator = {}, quote = '', relatedRecords = [], verifiedWorkbook, verifiedStockQuote, verifiedHkexQuote, observation}) {
     if(record.source==='ifind'&&record.operation==='get_trade_dates'){
       calendarSource(container,record,version);
       return;
@@ -415,7 +617,7 @@
         container.innerHTML='<p class="source-boundary">代码转换原始响应，浏览不批准证据或历史可得性。</p>'+identitySource(record)+metadata(record,version);
         return;
       }
-      apiViewer(container,record,version,locator);
+      apiViewer(container,record,version,locator,{verifiedWorkbook,verifiedStockQuote,verifiedHkexQuote,observation});
       return;
     }
     const parts = Array.isArray(material.parts) ? material.parts : [];
@@ -423,9 +625,25 @@
       container.innerHTML = '<p>' + escapeHTML(material.limitation || '原件未提取到正文，不能生成摘录。') + '</p>' + metadata(record, version);
       return;
     }
+    const bulletin=record.source==='official'&&record.operation==='release_original'&&locator.kind==='nbs_monthly_bulletin_cell';
     let partIndex = Math.max(0, parts.findIndex(part => part.locator === locator.part));
+    let bulletinOffset;
+    if(bulletin){
+      const title=material.official_origin?.title||'';
+      const date=title.match(/(20\d{2})年(?:1[—–－-])?(1[0-2]|[1-9])月/);
+      const period=date&&date[1]+'-'+date[2].padStart(2,'0');
+      const index=locator.part_index,part=parts[index];
+      const chars=typeof part?.text==='string'?[...part.text]:[];
+      if(!Number.isInteger(index)||index<0||part?.locator!==locator.part||typeof locator.quote!=='string'||!locator.quote||
+          (observation?.period&&observation.period!==period)||(observation?.field&&observation.field!=='nbs_'+locator.field)||!Number.isInteger(locator.start)||locator.start<0||
+          !Number.isInteger(locator.end)||locator.end>chars.length||chars.slice(locator.start,locator.end).join('')!==locator.quote){
+        container.innerHTML='<p class="source-api-feedback">来源定位无效：所选统计字段与原文位置不一致。</p>'+metadata(record,version);
+        return;
+      }
+      partIndex=index;quote=locator.quote;bulletinOffset=chars.slice(0,locator.start).join('').length;
+    }
     let start = 0, query = '', hitPart = -1, hitOffset = -1;
-    const initialOffset = quote ? parts[partIndex].text.indexOf(quote) : -1;
+    const initialOffset = bulletinOffset ?? (quote ? parts[partIndex].text.indexOf(quote) : -1);
     if (initialOffset >= 0) {
       start = Math.max(0,initialOffset - 400);
       hitPart = partIndex; hitOffset = initialOffset;

@@ -1,30 +1,55 @@
-"""Retained actual 46-row catalogue and isolated large-index negative cases."""
+"""Retained iFinD catalogue and isolated repeated-query and capacity cases."""
 import copy
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import fingerprint
 from researchhelper.engine import ResearchAgent
 from researchhelper.evidence import filing_candidate_choices,data_request_contract,snapshot_record
 
 ROOT=Path(__file__).resolve().parents[1]
-ORIGINAL=ROOT/'result/acceptance/default-app-investment-resume-vtrz1pya/task.json'
+CATALOGUE = ROOT / 'tests/fixtures/ifind-etf-filing-catalogue.json'
+CATALOGUE_COUNT = 36
+
+
+def retained_filing_task():
+    """Replay the same verified business response in three source versions."""
+    fixture = json.loads(CATALOGUE.read_text())
+    assert fingerprint(fixture['response']) == fixture['provenance']['business_snapshot_sha256']
+    questions = [dict(id=ident, kind='fact', question=description, evidence_needs=['基金披露原文'])
+                 for ident, description in [('q3', '核对季度报告'), ('q4', '核对中期报告'), ('q5', '核对招募说明书')]]
+    with TemporaryDirectory(prefix='rh-retained-catalogue-') as folder:
+        agent = ResearchAgent(ResearchArchive(folder), ROOT, offline=True)
+        try:
+            task = agent.create('研究510300.SH的基金披露', entry='ETF',
+                                cutoff=fixture['cutoff'], questions=questions)
+        finally:
+            agent.close_runtime()
+    task['version'] = len(questions)
+    for number, question in enumerate(questions, 1):
+        source = snapshot_record(dict(task, version=number), 'ifind', 'report_query',
+                                 fixture['request'], fixture['response'])
+        source.update(research_version=task['version'], question_ids=[question['id']])
+        task['source_records'].append(source)
+    return task
 
 
 class FilingChoiceCoverageTests(unittest.TestCase):
     def setUp(self):
-        self.before=hashlib.sha256(ORIGINAL.read_bytes()).hexdigest()
-        self.task=json.loads(ORIGINAL.read_text())
+        self.before = hashlib.sha256(CATALOGUE.read_bytes()).hexdigest()
+        self.task = retained_filing_task()
         self.agent=ResearchAgent.__new__(ResearchAgent)
         self.agent.offline=False
         guard=patch('socket.socket.connect',side_effect=AssertionError('No network calls'))
         guard.start();self.addCleanup(guard.stop)
 
     def tearDown(self):
-        self.assertEqual(hashlib.sha256(ORIGINAL.read_bytes()).hexdigest(),self.before)
+        self.assertEqual(hashlib.sha256(CATALOGUE.read_bytes()).hexdigest(),self.before)
 
     def test_actual_periodic_filings_beyond_old_prefix_are_offered(self):
         contract=data_request_contract(self.task)
@@ -33,14 +58,14 @@ class FilingChoiceCoverageTests(unittest.TestCase):
         self.assertTrue(any('2026年第2季度报告' in title for title in titles))
         self.assertTrue(any('2026年中期报告' in title for title in titles))
         self.assertTrue(any('招募说明书2026年第1号' in title for title in titles))
-        self.assertEqual(len(tool['available_selections']),46)
+        self.assertEqual(len(tool['available_selections']), CATALOGUE_COUNT)
         self.assertFalse(tool['candidate_coverage']['truncated'])
 
     def test_exact_duplicate_catalogues_are_aliases_not_independent_documents(self):
         index=filing_candidate_choices(self.task)
-        self.assertEqual(len(index['selections']),46)
+        self.assertEqual(len(index['selections']), CATALOGUE_COUNT)
         self.assertTrue(all(len(item['catalog_aliases'])==2 for item in index['details']))
-        self.assertEqual(index['coverage']['returned_catalog_rows'],138)
+        self.assertEqual(index['coverage']['returned_catalog_rows'], 3 * CATALOGUE_COUNT)
         self.assertEqual(index['coverage']['catalog_completeness'],'未证实')
 
     def test_no_automatic_selection_approval_or_timezone_repair(self):

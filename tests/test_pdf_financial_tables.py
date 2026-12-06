@@ -5,6 +5,7 @@ The original closed task and its report are never edited or reopened.
 """
 import base64
 import copy
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -18,17 +19,20 @@ from researchhelper.material_parser import verified_material, MaterialParser
 from researchhelper.pdf_material import EXTRACT_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
-RETAINED = ROOT/'result/acceptance/default-app-investment-zmljdjci/task.json'
+RETAINED = ROOT/'tests/fixtures/financial-original.json.gz'
 
 
 class PdfFinancialTableTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.before = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        task = json.loads(RETAINED.read_text())
+        fixture = json.loads(gzip.decompress(RETAINED.read_bytes()))
+        task = fixture['task']
         cls.old = next(record['snapshot']['material'] for record in task['source_records']
                        if record['kind'] == 'filing')
         cls.payload = base64.b64decode(cls.old['original_base64'], validate=True)
+        assert hashlib.sha256(cls.payload).hexdigest() == fixture['provenance']['original_sha256']
+        cls.plain_pages = [part for part in cls.old['parts'] if 'pdf_table' not in part]
         cls.material = extract_material(cls.old['name'], cls.payload)
         cls.material['original_base64'] = cls.old['original_base64']
         cls.by_id = {part['locator']: part for part in cls.material['parts']}
@@ -55,15 +59,15 @@ class PdfFinancialTableTests(unittest.TestCase):
 
     def test_every_legacy_plain_page_and_original_byte_identity_is_preserved(self):
         plain = [part for part in self.material['parts'] if 'pdf_table' not in part]
-        self.assertEqual(plain, self.old['parts'])
+        self.assertEqual(plain, self.plain_pages)
         self.assertEqual(self.material['hash'], hashlib.sha256(self.payload).hexdigest())
         self.assertEqual(self.material['extract_version'], EXTRACT_VERSION)
 
     def test_legacy_version_reproduces_the_original_without_new_tables(self):
         legacy = extract_material(self.old['name'], self.payload, extract_version='1')
-        self.assertEqual(legacy['parts'], self.old['parts'])
+        self.assertEqual(legacy['parts'], self.plain_pages)
         legacy['original_base64'] = self.old['original_base64']
-        self.assertEqual(verified_material(legacy, self.payload)['parts'], self.old['parts'])
+        self.assertEqual(verified_material(legacy, self.payload)['parts'], self.plain_pages)
 
     def test_bounded_worker_returns_the_same_table_structure_and_is_reaped(self):
         parsed = MaterialParser().parse(self.old['name'], self.payload)

@@ -20,9 +20,10 @@ configure_imports()
 from release_contract import VERSION, OUTPUT
 from shared_payload import hashes, copy_tree, copy_runtime, runtime_identity, copy_browser_notices, copy_report_design
 from icon_assets import verify_icons
-from build_progress import progress
+from build_progress import progress, run_logged
 PYTHON = Path(sys.executable)
 DMG_FILESYSTEM = "HFS+"
+SWIFT_COMPILE_TIMEOUT_SECONDS = 300
 TINYSHARE_BYTECODE = ("__init__.pyc", "config.pyc", "token_utils.pyc", "formula.pyc", "cache_utils.pyc", "device_id.pyc")
 TINYSHARE_HIDDEN_IMPORTS = ("tinyshare", "pandas", "numpy", "requests", "urllib3", "certifi",
                           "charset_normalizer", "idna", "dateutil", "pytz", "tzdata")
@@ -168,9 +169,17 @@ def macos_pdf(output=None):
         source=ROOT/'modules/artifactexporter/assets/macos/HTMLPDF.swift'
         command=['xcrun','swiftc','-parse-as-library','-swift-version','5','-O','-target','arm64-apple-macosx12.0',
             *swift_options(),str(source),'-framework','AppKit','-framework','WebKit','-o',str(executable)]
-        result=subprocess.run(command,cwd=ROOT,capture_output=True,text=True)
-        (OUTPUT/'pdf-compiler.txt').write_text(result.stdout+result.stderr)
-        if result.returncode:raise RuntimeError('HTML转PDF组件编译失败：'+result.stderr[-1800:])
+        log = OUTPUT / 'pdf-compiler.txt'
+        try:
+            with log.open('w', encoding='utf-8') as stream:
+                run_logged(command, cwd=ROOT, stdout=stream, timeout=SWIFT_COMPILE_TIMEOUT_SECONDS)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            status = f'超过{SWIFT_COMPILE_TIMEOUT_SECONDS}秒' if isinstance(error, subprocess.TimeoutExpired) else '失败'
+            # Independent component builds remove the compiler workspace on exit.
+            # Keep the tail in the error that reaches the outer build log.
+            diagnostics = log.read_text(encoding='utf-8')[-1800:].strip()
+            message = f'HTML转PDF组件编译{status}，编译日志见{log}'
+            raise RuntimeError('\n'.join(part for part in (message, diagnostics) if part)) from error
         return executable
     finally:OUTPUT=previous
 

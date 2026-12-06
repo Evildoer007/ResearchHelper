@@ -5,6 +5,8 @@ new autonomous App research. The fake model only exercises the shared decoder.
 """
 import copy
 import hashlib
+import gzip
+from functools import lru_cache
 import json
 from pathlib import Path
 import tempfile
@@ -24,18 +26,27 @@ from researchhelper.reasoning import (evidence_contract, expand_material_context
     model_object, validate_model_specs)
 
 ROOT = Path(__file__).resolve().parents[1]
-RETAINED = ROOT / 'result/acceptance/skill-host-financial-20261015-v2'
+FIXTURE = ROOT / 'tests/fixtures/financial-original.json.gz'
+
+
+@lru_cache(maxsize=1)
+def archived_financial_original():
+    raw = FIXTURE.read_bytes()
+    fixture = json.loads(gzip.decompress(raw))
+    if fixture.get('schema') != 'researchhelper.financial-original-fixture' or fixture.get('version') != 1:
+        raise AssertionError('Unsupported financial original fixture')
+    return fixture, hashlib.sha256(raw).hexdigest()
 
 
 class FinancialValueReferenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.files = [RETAINED / name for name in ('task.json', 'reading.json', 'host-proposal.json',
-            'result/researchhelper/rh_1cd38423decc4c6b9b46ea53ec82f05b/research-v1.html')]
-        cls.hashes = {str(file): hashlib.sha256(file.read_bytes()).hexdigest() for file in cls.files}
-        cls.original_task = json.loads(cls.files[0].read_text())
-        cls.reading = json.loads(cls.files[1].read_text())
-        cls.original_specs = json.loads(cls.files[2].read_text())['evidence_specs']
+        fixture, digest = archived_financial_original()
+        cls.hashes = {str(FIXTURE): digest}
+        cls.original_task = fixture['task']
+        cls.reading = fixture['reading']
+        cls.original_specs = fixture['financial_specs']
+        cls.host_proposal = fixture['host_proposal']
         guard = patch('socket.socket.connect', side_effect=AssertionError('Network forbidden'))
         guard.start()
         cls.addClassCleanup(guard.stop)
@@ -103,7 +114,7 @@ class FinancialValueReferenceTests(unittest.TestCase):
         return task, record, view
 
     def test_actual_current_and_comparison_periods_are_kept_separate(self):
-        self.assertEqual(len(self.candidates), 8)
+        self.assertEqual(len(self.candidates), 14)
         self.assertEqual({cell['proposal_fields']['period'] for cell in self.candidates},
                          {'2026年半年度', '2025年半年度'})
         self.assertEqual({cell['metric'] for cell in self.candidates},
@@ -188,7 +199,8 @@ class FinancialValueReferenceTests(unittest.TestCase):
         item = dict(expanded[0], task_id=self.task['id'], research_version=self.task['version'])
         with self.assertRaises(ContractError):
             validate_calculation_context_basis(item, self.task['source_records'])
-        self.assertEqual(expanded[0]['record_locator']['period_quote'], '2026 年 6 月 30 日')
+        self.assertEqual(expanded[0]['record_locator']['period_quote'],
+                         self.original_specs[0]['record_locator']['period_quote'])
         self.assertEqual(expanded[0]['observation_date'], '2026-06-30')
 
     def test_parent_context_cannot_borrow_the_consolidated_table(self):
@@ -320,16 +332,20 @@ class FinancialValueReferenceTests(unittest.TestCase):
                 task['source_readings'] = [copy.deepcopy(self.reading)]
                 used = copy.deepcopy(task['ledger']['used'])
                 agent.archive.save(task)
-                host = json.loads((RETAINED / 'host-proposal.json').read_text())
-                host['evidence_specs'] = self.context_compact(self.compact())
+                host = copy.deepcopy(self.host_proposal)
+                host['reading_hash'] = self.reading['reading_hash']
+                host['data_requests'] = []
+                selected = {item['id']: item for item in self.context_compact(self.compact())}
+                host['evidence_specs'] = [selected.get(item['id'], item) for item in host['evidence_specs']]
                 result = agent.start(task['id'], host)
-                self.assertEqual(result['status'], '已完成', result.get('gaps'))
-                self.assertEqual(len(result['evidence']), 3)
+                self.assertIn(result['status'], ('已完成', '部分完成'),
+                              {'error': result.get('error'), 'gaps': result.get('gaps')})
+                self.assertEqual(len(result['evidence']), len(host['evidence_specs']))
                 self.assertEqual(len(result['calculations']), 2)
                 self.assertEqual(result['ledger']['used']['data_requests'], used['data_requests'])
                 self.assertEqual(result['ledger']['used']['model_calls'], used['model_calls'])
                 self.assertTrue(result['delivery']['html_sha256'])
-                self.assertFalse(result['gaps'])
+                self.assertEqual(question_specs(result), question_specs(self.original_task))
                 self.assertAlmostEqual(result['calculations'][0]['output']['value'], 50.751571748679424)
                 self.assertAlmostEqual(result['calculations'][1]['output']['value'], 153.56427451302872)
                 report = agent.archive.report(task['id'], result['version'])

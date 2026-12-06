@@ -504,7 +504,7 @@ _LATEST_SOURCE_CLAUSE = re.compile(
 _NAV_DATE_SUFFIX = re.compile(r'^\s*(?:和|及|、)\s*(?:净值)?(?:所属|观测)(?:日期|日)')
 _LATEST_QUERY_HEAD = re.compile(r'^(?:请(?:帮我)?\s*|帮我\s*)?' + _LATEST_QUERY_VERB)
 _LATEST_QUERY_TAIL = re.compile(
-    r'(?:[\s，,。！？?!]+|是多少|多少|是什么|如何|并?生成(?:一份)?(?:简短|完整)?(?:研究)?报告|'
+    r'(?:[\s，,。！？?!]+|(?:分别)?是多少|多少|是什么|如何|并?生成(?:一份)?(?:简短|完整)?(?:研究)?报告|'
     r'并?出(?:一份)?(?:简短)?报告|(?:仅|只)(?:用|使用)iFinD|不要下载PDF|不下载PDF|不(?:用|要)PDF)+')
 _LOCAL_REPORT_PRESENTATION = re.compile(
     r'(?:[，,。；;]\s*(?:并\s*)?|并\s*)给出(?:一份)?(?:简短|完整)?(?:研究)?报告\s*$')
@@ -512,7 +512,8 @@ _LATEST_FOLLOWUP_HEAD = re.compile(r'^(?:(?:那么|那|请(?:帮我)?|帮我|再
                                    + _LATEST_QUERY_VERB + r'\s*)?')
 _LATEST_SINGLE_REFERENT = re.compile(r'(?:它|其|该(?:股|公司|基金|ETF|指数|标的)|这(?:只|家)(?:基金|ETF|公司|股票)?|'
                                      r'同一(?:公司|基金|ETF|指数|标的)|前者|后者)的?', re.I)
-_LATEST_PLURAL_REFERENT = re.compile(r'(?:两者|二者|它们|这两只|两只(?:基金|ETF|股票)?|前者(?:与|和|及)后者)的?', re.I)
+_LATEST_PLURAL_REFERENT = re.compile(
+    r'(?:两者|二者|它们|(?:这)?两(?:只(?:基金|ETF|股票)?|个标的)|前者(?:与|和|及)后者)的?', re.I)
 _LATEST_FOLLOWUP_PARTICLE = re.compile(r'^\s*(?:呢|吗)')
 _UNSUPPORTED_LATEST = re.compile(r'分析|研究(?!报告)|解释|为何|原因|依据|实时|盘中|今[天日]|当天|走势|序列|'
                                  r'(?:本|上|下|这)(?:周|月|季度|半年|年度)|近[两三四五六七八九十\d]+[天日周月年]|'
@@ -545,9 +546,9 @@ _MARKET_INPUT_TAIL = re.compile(
 _MARKET_INPUT_PLURAL = re.compile(r'^(?:两者|二者|它们|这两(?:只|家)|两(?:只|家))的?\s*')
 _MARKET_INPUT_HYPOTHETICAL = re.compile(r'如果|假如|假设|暂不|不要|别|不考虑|忽略|不使用|不看')
 _IFIND_ONLY = re.compile(
-    r'(?:^|[，,。；;！？!?\n])\s*(?:并|统一)?\s*(?:仅|只)(?:用|使用)\s*iFinD'
-    r'(?:\s*数据)?(?:\s*(?:取数|查询))?\s*'
-    r'(?=$|[，,。；;！？!?\n]|核对|查询|查看|查一下|查齐|查全|找全|列出|对比|比较|分析|统计|计算)', re.I)
+    r'(?:^|[，,。；;！？!?\n])\s*(?:(?:请|帮我)\s*)?(?:(?:并|统一)\s*)?'
+    r'(?:仅|只)(?:用|使用)\s*iFinD(?:\s*数据(?:源)?)?(?:\s*(?:取数|查询))?\s*'
+    r'(?=$|[，,。；;！？!?\n]|核对|查|找全|列出|列一下|获取|对比|比较|分析|统计|计算)', re.I)
 _SSE_PCF_ONLY = re.compile(r'(?:仅|只)\s*(?:使用|用)\s*' + _SSE_PCF, re.I)
 LOCAL_PCF_QUERY = re.compile(
     r'(^|[，,。；;！？!?\n])\s*(?:并|以及|同时|另外|再)?\s*(?:请\s*)?' + _LATEST_SOURCE_VERB + _SSE_PCF
@@ -1158,10 +1159,14 @@ def _mixed_latest_excluded(scope, clauses, task):
 def stated_latest_cutoff(task, code, indicator, *, completed_session=False):
     """Use the market close for session cutoffs and a conservative NAV read window.
 
-    Use the full-day auction boundary conservatively on Hong Kong half days.
     Daily NAV has no common intraday availability in this field contract. A
     requested session can end before its separate NAV observation is available.
     """
+    if indicator == 'close' and code.endswith('.HK'):
+        from .hkex_schedule import enabled as schedule_enabled, latest_completed_day
+
+        if schedule_enabled(task):
+            return latest_completed_day(task).isoformat()
     cutoff = timepoint(task['cutoff']).astimezone(timezone(timedelta(hours=8)))
     if indicator == NAV_INDICATOR and not completed_session:
         return (cutoff.date()-timedelta(days=1)).isoformat()

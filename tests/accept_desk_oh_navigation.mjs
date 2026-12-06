@@ -60,12 +60,12 @@ try{
    check(width+' tabs follow the same header edge',Math.abs(actual.offsetTop-expected.offsetTop)<.5);
    check(width+' navigation height matches OH',Math.abs(actual.nav.height-expected.nav.height)<.5);
    check(width+' navigation inset matches OH',actual.padding===expected.padding);
-   check(width+' all five buttons match OH geometry',actual.buttons.every((b,i)=>['height','width','left','font','weight','padding','radius'].every(key=>typeof b[key]==='number'?Math.abs(b[key]-expected.buttons[i][key])<.7:b[key]===expected.buttons[i][key])));
+   check(width+' four buttons follow OH geometry',actual.buttons.length===4&&actual.buttons.every((b,i)=>['height','width','left','font','weight','padding','radius'].every(key=>typeof b[key]==='number'?Math.abs(b[key]-expected.buttons[i][key])<.7:b[key]===expected.buttons[i][key])));
   }
   if(capture==='after'){
-   check(width+' five entries visible',actual.buttons.every(b=>b.x>=0&&b.x+b.width<=width+.5&&b.y>=0&&b.y+b.height<=height));
+   check(width+' four entries visible',actual.buttons.length===4&&actual.buttons.every(b=>b.x>=0&&b.x+b.width<=width+.5&&b.y>=0&&b.y+b.height<=height));
    check(width+' page has no horizontal overflow',await rh.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
-   for(let i=0;i<5;i++){
+   for(let i=0;i<4;i++){
     await rh.locator('#view-'+i).click();check(width+' view '+i+' reachable',await rh.locator('#view-'+i).getAttribute('aria-selected')==='true');
    }
    await rh.locator('#view-2').click();
@@ -75,7 +75,7 @@ try{
    check(width+' navigation stays fixed while reading',Math.abs(before.y-after.y)<.5);
    await rh.locator('#artifacts').evaluate(el=>el.scrollTop=0);
    await rh.locator('#view-2').focus();await rh.keyboard.press('End');
-   check(width+' keyboard End reaches last view',await rh.locator('#view-4').evaluate(el=>document.activeElement===el&&el.getAttribute('aria-selected')==='true'));
+   check(width+' keyboard End reaches last view',await rh.locator('#view-3').evaluate(el=>document.activeElement===el&&el.getAttribute('aria-selected')==='true'));
    await rh.keyboard.press('Home');check(width+' keyboard Home reaches first view',await rh.locator('#view-0').evaluate(el=>document.activeElement===el&&el.getAttribute('aria-selected')==='true'));
    await rh.locator('#view-2').click();
    await rh.waitForFunction(()=>{
@@ -91,12 +91,12 @@ try{
  if(capture==='after'){
   await rh.setViewportSize({width:1440,height:900});
   await rh.evaluate(()=>{document.documentElement.style.zoom='1.4';window.RHWorkspaceControls.syncViewIndicator(false)});
-  await rh.locator('#view-4').click();await rh.waitForTimeout(70);
-  check('1.4x zoom keeps all five entries visible',await rh.locator('.views button').evaluateAll(buttons=>buttons.every(el=>{const b=el.getBoundingClientRect();return b.x>=0&&b.right<=innerWidth+.5})));
+  await rh.locator('#view-3').click();await rh.waitForTimeout(70);
+  check('1.4x zoom keeps all four entries visible',await rh.locator('.views button').evaluateAll(buttons=>buttons.length===4&&buttons.every(el=>{const b=el.getBoundingClientRect();return b.x>=0&&b.right<=innerWidth+.5})));
   check('1.4x zoom has no horizontal overflow',await rh.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   await rh.evaluate(()=>{document.documentElement.style.zoom='';document.documentElement.dataset.theme='dark';document.documentElement.style.colorScheme='dark'});
   await rh.locator('#view-2').click();
-  check('dark mode retains five visible entries',await rh.locator('.views button:visible').count()===5);
+  check('dark mode retains four visible entries',await rh.locator('.views button:visible').count()===4);
  }
  check('reference styles not modified',JSON.stringify(record.ohStyles)===JSON.stringify(await sourceIdentity()));
  check('no external requests',record.externalRequests.length===0);

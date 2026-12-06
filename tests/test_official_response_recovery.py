@@ -16,8 +16,10 @@ from tests.test_independent_official_sources import CN_ISSUER, cn_raw, params
 from researchhelper.archive import ResearchArchive
 from researchhelper.engine import ResearchAgent
 from researchhelper.announcement_sources import retained_response, catalogue_recovery
-from researchhelper.contracts import fingerprint
+from researchhelper.contracts import ContractError, fingerprint
+from researchhelper.evidence import current_query_reference, current_snapshot_reference
 from researchhelper.official_sources import parse_catalogue
+from researchhelper.provenance import query_projection
 
 
 class OfficialResponseRecoveryTests(unittest.TestCase):
@@ -95,10 +97,46 @@ class OfficialResponseRecoveryTests(unittest.TestCase):
         self.assertEqual(record['response_recovery']['new_network_requests'], 0)
         self.assertFalse(record['response_recovery']['financial_approval'])
         self.assertFalse(record.get('current_original_receipt'))
+        self.assertIsNone(current_query_reference(restored, record))
+        self.assertIsNone(current_snapshot_reference(restored, record))
+        proof = query_projection(restored, record)['response_recovery']
+        self.assertEqual(proof['checkpoint_id'], original['id'])
+        self.assertEqual(proof['response_sha256'], original['sha256'])
+        self.assertFalse(proof['financial_approval'])
         self.assertEqual(restored['ledger']['dispatches'], dispatches)
         self.assertEqual(restored['ledger']['used']['data_requests'], 2)
         self.assertEqual(restored['ledger']['used']['model_calls'], 0)
         self.assertEqual(len(restored['official_response_checkpoints']), 2)
+
+    def test_recovery_lineage_rejects_changed_transport_or_scope(self):
+        self.cancelled_after('catalogue')
+        restored = self.run_catalogue(lambda *args, **kwargs: self.fail('Recovery should stay local'))
+        record, = restored['source_records']
+        proof = query_projection(restored, record)['response_recovery']
+        replacements = [
+            (('source_records', 0, 'task_id'), 'different-task'),
+            (('source_records', 0, 'research_version'), 2),
+            (('source_records', 0, 'obtained_at'), '2026-01-01T00:00:00Z'),
+            (('source_records', 0, 'parameters', 'page'), '2'),
+            (('source_records', 0, 'response_recovery', 'checkpoint_id'), proof['issuer_checkpoint_id']),
+            (('source_records', 0, 'response_recovery', 'recovered_batch'), proof['dispatch_batch']),
+            (('source_records', 0, 'response_recovery', 'financial_approval'), True),
+            (('ledger', 'dispatches', -1, 'response_sha256'), '0' * 64),
+            (('ledger', 'dispatches', -1, 'network_worker_reaped'), False),
+            (('ledger', 'dispatches', 0, 'transport_isolated'), False),
+            (('official_response_checkpoints', 0, 'original_base64'), base64.b64encode(b'{}').decode()),
+            (('question',), restored['question']+'。不使用巨潮资讯。'),
+            (('research_mode',), 'historical'),
+        ]
+        for path, replacement in replacements:
+            with self.subTest(field=path):
+                altered = copy.deepcopy(restored)
+                field = altered
+                for key in path[:-1]:
+                    field = field[key]
+                field[path[-1]] = replacement
+                with self.assertRaises(ContractError):
+                    query_projection(altered, altered['source_records'][0])
 
     def test_interrupted_parser_restores_from_durable_bytes_without_network(self):
         def respond(task, parameters, phase, started, timeout, event, **options):

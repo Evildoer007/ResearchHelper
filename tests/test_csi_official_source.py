@@ -17,14 +17,28 @@ from researchhelper.index_sources import (parse_csi_catalogue,parse_csi_workbook
     validate_official_index_request,official_index_source_view)
 from researchhelper.output_schema import acquisition_output_schema
 
-CATALOGUE=ROOT/'result/acceptance/csi-official-http-x0_w9mw9/detail.json'
-FILE=ROOT/'result/acceptance/csi-official-files-k3mznoa2/000300closeweight.xls'
+CATALOGUE = ROOT / 'tests/fixtures/csi-000300/detail.json'
+FILE = CATALOGUE.with_name('000300closeweight.xls')
+
+
+def retained_bytes(path, digest):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError(f'CSI archived response checksum mismatch: {path.name}')
+    return raw
+
+
+def catalogue_bytes():
+    # Hash from csi-official-http-x0_w9mw9/receipt.json.
+    return retained_bytes(CATALOGUE, 'bb2687abf2127636ba3610d60754895d2017b6ab76eeb640ba2afb6c4f22bb76')
 
 
 class CSIOfficialSourceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.raw_catalogue=CATALOGUE.read_bytes();cls.raw_file=FILE.read_bytes()
+        cls.raw_catalogue = catalogue_bytes()
+        # Hash from csi-official-files-k3mznoa2/receipt.json.
+        cls.raw_file = retained_bytes(FILE, '229e635f66a3a15309ca3624d5ff2ea3232a7fddb4f7f03f8820ca10af31b1d9')
         book=xlrd.open_workbook(file_contents=cls.raw_file,on_demand=True);sheet=book.sheet_by_index(0)
         cls.rows=[sheet.row_values(i) for i in range(sheet.nrows)]
         cls.types=[list(sheet.row_types(i)) for i in range(sheet.nrows)]

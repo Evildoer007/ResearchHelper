@@ -36,6 +36,45 @@ def _month_before(month):
     return (month.replace(day=1) - timedelta(days=1)).replace(day=1)
 
 
+_RELATIVE_MONTH = re.compile(
+    r'(?P<current>本月|这个月|当月)|(?P<previous>上(?:一?个)?月|前一(?:个)?月)|'
+    r'(?P<earlier>上上(?:个)?月)|(?P<offset>[零一二两三四五六七八九十百\d]+|几)个?月(?:之)?前')
+# A relational baseline refers to the month before the requested release.
+_COMPARISON = r'(?:(?<!比)较|(?<!对)比|相比于?|相较于?|相对于?|[与和跟])\s*'
+_PRIOR_BASELINE = re.compile(_COMPARISON + r'(?:其|该月的?)?前一(?:个)?月')
+_LAST_MONTH_BASELINE = re.compile(_COMPARISON + r'上(?:一?个)?月')
+_OTHER_MONTH_RANGE = re.compile(r'上{3,}(?:个)?月|(?:前|过去|最近|近|过去的)\s*(?:[两二三四五六七八九十\d]+|几)个?月|'
+                                r'下(?:一?个)?月|(?:[零一二两三四五六七八九十百\d]+|几)个?月(?:以|之)?后')
+
+
+def _requested_month(text, end):
+    """Resolve the main calendar month separately from its comparison baseline."""
+    text = _PRIOR_BASELINE.sub('', text)
+    if _OTHER_MONTH_RANGE.search(text):
+        raise ValueError('当前LPR路径仅支持单一目标月份和其前月')
+    anchor = end.replace(day=1)
+    previous = _month_before(anchor)
+    relative = {'current': anchor, 'previous': previous, 'earlier': _month_before(previous)}
+    # A named last-month baseline can only be compared to the current month here.
+    text, calendar_baselines = _LAST_MONTH_BASELINE.subn('', text)
+    months = {date(int(year or end.year), int(month), 1) for year, month in _MONTH.findall(text)}
+    for match in _RELATIVE_MONTH.finditer(text):
+        kind = match.lastgroup
+        if kind == 'offset':
+            count = match['offset']
+            if count not in ('一', '1', '两', '二', '2'):
+                raise ValueError('不支持该相对月份')
+            kind = 'previous' if count in ('一', '1') else 'earlier'
+        months.add(relative[kind])
+    if calendar_baselines:
+        if re.search(r'最新|最近一期', text):
+            raise ValueError('最新已发布期间未必是本自然月')
+        months.add(anchor)
+    if len(months) > 1 or (not months and re.search(r'(?:19|20)\d{2}年', text)):
+        raise ValueError('LPR查询包含无法唯一确定的月份')
+    return next(iter(months), None)
+
+
 def study_scope(task):
     """Resolve the requested benchmark and window without inferring private contracts."""
     from .draft_sources import _unquoted_local_scope, local_sources_only, validate_stated_source
@@ -57,10 +96,10 @@ def study_scope(task):
         return None
     cutoff = timepoint(task['cutoff']).astimezone(SHANGHAI)
     end = cutoff.date()
-    months = {date(int(year or end.year), int(month), 1) for year, month in _MONTH.findall(text)}
-    if len(months) > 1 or (not months and re.search(r'(?:19|20)\d{2}年', text)):
+    try:
+        selected = _requested_month(text, end)
+    except ValueError:
         return None
-    selected = next(iter(months), end.replace(day=1) if re.search(r'本月|这个月|当月', text) else None)
     if selected is not None and not date(2019, 9, 1) <= selected <= end:
         return None
     anchor = selected or end.replace(day=1)
@@ -89,6 +128,22 @@ def direct_scope(task):
             or not re.search(r'调|变化|变动|降息|上期|两期|报价|最新|最近|多少|影响|怎么看|怎么理解|读数', text)):
         return None
     return dict(scope, question_id=questions[0]['id'])
+
+
+def question_covered(task):
+    """The LPR reader covers its quotes, their change and bounded transmission."""
+    from .draft_sources import _NO_PDF
+    from .subject_scope import research_request_clauses
+
+    clauses = research_request_clauses(_NO_PDF.sub('', task['question']))
+    return all(re.search(rf'{_TOPIC}|房贷|住房贷款|重定价|净息差|资金成本|净利息', clause, re.I)
+               or re.fullmatch(r'(?:对)?(?:存量)?(?:房贷和)?银行(?:怎么理解|有什么影响|影响如何)', clause)
+               or re.fullmatch(r'(?:仅|只)?(?:使用|用|依据|根据)中国货币网(?:的)?(?:官方|公开)?(?:报价|数据)?',
+                               clause)
+               or re.fullmatch(r'(?:各)?(?:与(?:前|上)一?个?月(?:相比|比较)?|较上期)?'
+                               r'(?:各)?(?:有没有|有无|是否)?(?:调(?:整|了吗)|变化|变动)'
+                               r'(?:(?:了)?(?:几个|多少)(?:个)?(?:基点|bps?))?', clause, re.I)
+               for clause in clauses)
 
 
 def request_shape(scope):

@@ -20,9 +20,13 @@ class ArchiveEncodingMemoTests(unittest.TestCase):
 
     def test_distinct_objects_with_same_bytes_are_stored_and_verified_once(self):
         self.db.execute('BEGIN IMMEDIATE')
-        with patch.object(codec,'_get',wraps=codec._get) as read:
+        with (patch.object(codec,'_get',wraps=codec._get) as read,
+              patch.object(codec,'canonical',wraps=codec.canonical) as serialize):
             body=codec.encode_body(self.db,self.value)
             self.assertEqual(read.call_count,0)
+        snapshot_ids = {id(row['snapshot']) for row in self.value['sources']}
+        serialized = [id(call.args[0]) for call in serialize.call_args_list if id(call.args[0]) in snapshot_ids]
+        self.assertCountEqual(serialized, snapshot_ids)
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM archive_values').fetchone()[0],1)
         self.assertEqual(codec.decode_body(self.db,body),self.value)
 

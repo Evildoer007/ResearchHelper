@@ -66,6 +66,7 @@ dist/
 # Generated local demos and abandoned design studies stay on this machine.
 # The maintained frontend, report examples and controlled icons remain source.
 /demo/
+/packaging/demo/examples/
 /assets/design/
 /.impeccable/
 # Native Windows build cache; not release source.

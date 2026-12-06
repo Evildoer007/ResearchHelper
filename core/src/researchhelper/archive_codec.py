@@ -21,8 +21,7 @@ MAX_PAYLOAD_BYTES = 256 * 1024 * 1024
 MAX_MEMO_BYTES = 64 * 1024 * 1024
 
 
-def _put(db, value, memo=None):
-    raw = canonical(value).encode()
+def _put(db, raw, memo=None):
     if len(raw) > MAX_PAYLOAD_BYTES:
         raise ContractError('单份归档值超过本地存储上限，未保存')
     digest = hashlib.sha256(raw).hexdigest()
@@ -37,7 +36,7 @@ def _put(db, value, memo=None):
     if row is None:
         db.execute('INSERT INTO archive_values VALUES(?,?,?)', (digest, len(raw), zlib.compress(raw)))
     else:
-        if canonical(_get(db, digest)) != raw.decode():
+        if canonical(_get(db, digest)).encode() != raw:
             raise ContractError('归档值指纹冲突或原件已变化，未保存')
     if (memo is not None and db.in_transaction and digest not in memo['values']
             and memo['byte_count'] + len(raw) <= MAX_MEMO_BYTES):
@@ -83,10 +82,12 @@ def encode_body(db, value):
         # Keep its checkpoint self-contained, including legacy report readers.
         if isinstance(item, str) and key != 'pending_html' and len(item.encode()) >= THRESHOLD:
             changed = True
-            return _put(db, item, memo)
-        if key == 'snapshot' and isinstance(item, (dict, list)) and len(canonical(item).encode()) >= THRESHOLD:
-            changed = True
-            return _put(db, item, memo)
+            return _put(db, canonical(item).encode(), memo)
+        if key == 'snapshot' and isinstance(item, (dict, list)):
+            raw = canonical(item).encode()
+            if len(raw) >= THRESHOLD:
+                changed = True
+                return _put(db, raw, memo)
         if isinstance(item, dict):
             if REFERENCE_KEY in item or LITERAL_KEY in item:
                 changed = True
@@ -99,12 +100,13 @@ def encode_body(db, value):
     if not isinstance(value, dict):
         raise ContractError('归档正文须为研究对象，未保存')
     encoded = encode(value)
+    literal_root = any(key in value for key in (STORAGE_KEY, REFERENCE_KEY, LITERAL_KEY))
+    if not changed and not literal_root:
+        return canonical(value)
     metadata = {'version': 1, 'logical_sha256': fingerprint(value)}
-    if STORAGE_KEY in value or REFERENCE_KEY in value or LITERAL_KEY in value:
+    if literal_root:
         metadata['literal_root'] = True
         return canonical({STORAGE_KEY: metadata, ROOT_KEY: encoded})
-    if not changed:
-        return canonical(value)
     encoded[STORAGE_KEY] = metadata
     return canonical(encoded)
 

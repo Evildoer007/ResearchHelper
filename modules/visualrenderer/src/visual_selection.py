@@ -118,14 +118,23 @@ def _select(content,spec):
         if len(labels)!=len(values) or not values or any(value is not None and not _number(value) for value in values):
             return spec
         rows=[]
-        if spec.get('kind')=='changes':
-            for calc_id in spec.get('calculation_refs',[]):
-                calc=calculations.get(calc_id,{});raw=[facts.get(ref) for ref in calc.get('data_refs',[])]
-                if len(raw)!=2 or not all(raw):
-                    continue
-                index=len(rows)
-                rows.append(dict(label=labels[index],cells=[_shown(raw[0]['value']),_shown(raw[1]['value']),_shown(calc['value'])+'%'],
-                                 values=[raw[0]['value'],raw[1]['value'],calc['value']],data_refs=calc['data_refs']))
+        calc_ids = spec.get('calculation_refs', [])
+        if spec.get('kind') == 'changes' and len(calc_ids) == len(labels):
+            from .publication_content import calculation_result_reading
+
+            periods = [spec['comparison'], spec['period']]
+            owned_refs = set(refs)
+            for label, value, calc_id in zip(labels, values, calc_ids, strict=True):
+                calc = calculations.get(calc_id, {})
+                inputs = calc.get('data_refs', [])
+                raw = [facts.get(ref, {}) for ref in inputs]
+                if (not set(inputs) <= owned_refs or [row.get('period') for row in raw] != periods
+                        or not all(_number(row.get('value')) for row in raw) or calc.get('value') != value):
+                    break
+                readings = [row['value'] for row in raw]
+                rate = calculation_result_reading(calc) or _shown(value) + '%'
+                rows.append(dict(label=label, cells=[_shown(readings[0]), _shown(readings[1]), rate],
+                                 values=[*readings, value], data_refs=inputs, observation_cells=inputs))
             if len(rows)==len(labels):
                 ledger=_table(['指标',str(spec['comparison']),str(spec['period']),'同比'],rows)
         if ledger is None:
@@ -349,7 +358,10 @@ def ledger_html(spec,chart,source_target=None):
                      ' data-chart-observation="' + reference + '" aria-label="查看'
                      + escape(str(row['label']), quote=True) + '原值">' + escape(str(row['cells'][0])) + '</a></td>')
         else:
-            cells = ''.join('<td>'+escape(str(value))+'</td>' for value in row['cells'])
+            inputs = row.get('observation_cells', []) if source_target else []
+            cells = ''.join('<td'+(' data-observation-id="'+escape(inputs[offset], quote=True)+'"'
+                                   if offset < len(inputs) else '')+'>'+escape(str(value))+'</td>'
+                            for offset, value in enumerate(row['cells']))
         if source_target and not single_day:
             label='<a href="#'+escape(source_target,quote=True)+'" aria-haspopup="dialog">'+label+'</a>'
         rows.append('<tr data-chart-row="'+str(index)+'"'+observation+'><th scope="row">'+label+'</th>'+cells+'</tr>')

@@ -112,6 +112,24 @@ def refresh_icon_registration(destination=DESTINATION):
         desktop_process_restarted=False)
 
 
+def record_icon_registration(record):
+    try:
+        record['icon_registration'] = refresh_icon_registration()
+        record.pop('icon_registration_error', None)
+    except Exception as error:
+        record['icon_registration_error'] = str(error)
+
+
+def detach_installation_image(mount, record):
+    try:
+        subprocess.run(['/usr/bin/hdiutil', 'detach', str(mount)],
+            check=True, capture_output=True, timeout=30)
+        record['mount_detached'] = True
+        record.pop('detach_error', None)
+    except Exception as error:
+        record['detach_error'] = str(error)
+
+
 def promote(stage, destination, manifest, previous, recovery, preflight):
     """Recheck both identities immediately before recoverable atomic promotion."""
     verify_bundle(stage, manifest)
@@ -126,31 +144,49 @@ def promote(stage, destination, manifest, previous, recovery, preflight):
         verify_bundle(destination, previous)
     if recovery.exists() or recovery.is_symlink():
         raise RuntimeError('App恢复位置已占用，未覆盖')
-    if previous is not None:
-        os.replace(destination, recovery)
+    rollback = stage.parent / 'previous-verified.app'
+    if previous is not None and (rollback.exists() or rollback.is_symlink()):
+        raise RuntimeError('临时回退位置已占用，未覆盖')
     try:
+        if previous is not None:
+            # Desktop file providers can attach FinderInfo to bundles in recovery.
+            # Keep the previous App beside the installation until signature checks pass.
+            os.replace(destination, rollback)
         os.replace(stage, destination)
         verify_bundle(destination, manifest)
+        signature(destination)
+        if previous is not None:
+            os.replace(rollback, recovery)
     except BaseException:
+        if previous is not None and not rollback.exists():
+            # The old App is still installed, or the new install already committed.
+            raise
         # Unknown concurrent changes stay untouched; exact old/new bytes remain
         # recoverable if the identity cannot be established.
         if destination.exists():
             if bundle_files(destination) != manifest['files']:
+                if previous is not None and not recovery.exists() and not recovery.is_symlink():
+                    os.replace(rollback, recovery)
                 raise RuntimeError('更新期间App内容变化；旧App保留在恢复区')
             os.replace(destination, stage)
         if previous is not None:
-            verify_bundle(recovery, previous)
-            os.replace(recovery, destination)
+            verify_bundle(rollback, previous)
+            signature(rollback)
+            os.replace(rollback, destination)
         raise
 
 
 def recovery_directory(value, destination):
-    """Keep atomic rollback in an explicit ordinary directory when supplied."""
-    target = Path(value) if value is not None else Path.home() / '.Trash'
+    """Keep the default rollback beside the project's release evidence."""
+    target = Path(value) if value is not None else ROOT / 'result/maintenance/app-recovery'
     destination = Path(destination).resolve()
-    if (target.is_symlink() or not target.is_dir() or target.resolve() != target
+    if (target.resolve() != target or target.is_symlink()
             or target.is_relative_to(destination) or destination.is_relative_to(target)):
         raise RuntimeError('安装回退目录不可用或与App重叠，未安装')
+    if value is None and not target.exists():
+        target.mkdir(parents=True, exist_ok=True)
+    if not target.is_dir():
+        raise RuntimeError('安装回退目录不可用，未安装')
     return target
 
 
@@ -187,6 +223,7 @@ def install(candidate_path=None, *, previous_candidate=None, recovery_root=None)
             image_sha256=candidate['artifacts']['dmg']['sha256'])
         mount = output / 'mounted'
         mount.mkdir()
+        record['mount_path'] = str(mount)
         # Desktop file providers can attach FinderInfo while a bundle is copied.
         # Stage beside the installation, on the same volume, not in the synced
         # source checkout. Preserve the image's signature; never re-sign here.
@@ -211,35 +248,72 @@ def install(candidate_path=None, *, previous_candidate=None, recovery_root=None)
             shutil.copytree(source, stage, symlinks=True, copy_function=shutil.copy)
             verify_bundle(stage, manifest)
             signature(stage)
-            assert verify_current_build(selected, ROOT) == candidate
+            if verify_current_build(selected, ROOT) != candidate:
+                raise RuntimeError('候选在复制期间变化，未替换App')
             record['status'] = 'verified_before_promotion'
             write_record(receipt, record)
             promote(stage, DESTINATION, manifest, previous, recovery, require_closed)
-            record['status'] = 'installed_pending_acceptance'
+            # Promotion has already verified the installed files and signature.
+            record.update(status='installed_verified', installed_files=len(manifest['files']))
             write_record(receipt, record)
-            signature(DESTINATION)
-            record['icon_registration'] = refresh_icon_registration()
-            record['installed_files'] = len(manifest['files'])
-            record['status'] = 'installed_verified'
+            record_icon_registration(record)
         except BaseException as error:
-            record.update(status='failed', error=str(error))
+            if record['status'] == 'installed_verified':
+                record['post_install_error'] = str(error)
+            else:
+                record.update(status='failed', error=str(error))
             raise
         finally:
-            if stage.exists():
-                preserved = recovery_folder / 'staged-or-rolled-back.app'
-                os.replace(stage, preserved)
-                record['preserved_stage'] = str(preserved)
-            if stage_folder.exists() and not any(stage_folder.iterdir()):
-                stage_folder.rmdir()
-            record['temporary_stage_removed'] = not stage_folder.exists()
-            if attached:
-                try:
-                    subprocess.run(['/usr/bin/hdiutil', 'detach', str(mount)],
-                        check=True, capture_output=True, timeout=30)
-                    record['mount_detached'] = True
-                except BaseException as error:
-                    record.update(status='failed', detach_error=str(error))
-                    write_record(receipt, record)
-                    raise
-            write_record(receipt, record)
+            try:
+                if stage.exists():
+                    preserved = recovery_folder / 'staged-or-rolled-back.app'
+                    os.replace(stage, preserved)
+                    record['preserved_stage'] = str(preserved)
+                if stage_folder.exists() and not any(stage_folder.iterdir()):
+                    stage_folder.rmdir()
+            except OSError as error:
+                record['stage_cleanup_error'] = str(error)
+            finally:
+                record['temporary_stage_removed'] = not stage_folder.exists()
+                if attached:
+                    detach_installation_image(mount, record)
+                write_record(receipt, record)
+        return dict(record, receipt=str(receipt))
+
+
+def retry_installation_followups(installation_receipt):
+    """Repeat pending registration and unmount without replacing the signed App."""
+    receipt = Path(installation_receipt)
+    installation_root = ROOT / 'result/maintenance/app-installation'
+    if (receipt.resolve() != receipt or receipt.parent.parent != installation_root
+            or receipt.name != 'receipt.json'):
+        raise RuntimeError('安装辅助操作须指定原安装回执')
+    with build_lock(ROOT):
+        record = json.loads(receipt.read_text())
+        mount = receipt.parent / 'mounted'
+        if (record.get('status') != 'installed_verified' or record.get('destination') != str(DESTINATION)
+                or record.get('mount_path') != str(mount) or mount.resolve() != mount):
+            raise RuntimeError('安装回执没有可复核的已安装App和挂载点')
+        selected = Path(record['candidate'])
+        manifest = recorded_manifest(selected)
+        if digest(selected) != record['candidate_receipt_sha256']:
+            raise RuntimeError('原候选回执已变化，未执行安装辅助操作')
+        verify_bundle(DESTINATION, manifest)
+        signature(DESTINATION)
+        pending_mount = not record['mount_detached']
+        mounted = pending_mount and mount.is_mount()
+        if mounted:
+            if not os.statvfs(mount).f_flag & os.ST_RDONLY:
+                raise RuntimeError('原挂载点不是只读安装镜像，未卸载')
+            source = mount / 'ResearchHelper.app'
+            verify_bundle(source, manifest)
+            signature(source)
+        if 'icon_registration' not in record:
+            record_icon_registration(record)
+        if mounted:
+            detach_installation_image(mount, record)
+        elif pending_mount:
+            record['mount_detached'] = True
+            record.pop('detach_error', None)
+        write_record(receipt, record)
         return dict(record, receipt=str(receipt))

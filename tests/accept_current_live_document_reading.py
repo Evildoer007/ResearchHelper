@@ -18,10 +18,10 @@ import urllib.request
 from urllib.parse import urlparse
 from unittest.mock import patch
 
+from tests import MACOS_APP_STORE as PRODUCTION
 from tests.accept_packaged_credential_separation import PrivateRuntime
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCTION = Path('/Users/haoranxu/Library/Application Support/ResearchHelper')
 AUTHORIZATION = 'document-content-two-calls'
 TEXT = '合成验收政策，仅用于软件验收，不是真实政策。\n\n政策自2027年1月1日起生效。\n\n费用上限为100百万元。'
 QUESTION = '仅核对合成验收政策原件记载的生效日期和费用上限，不判断政策真实性或投资价值。'

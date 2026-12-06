@@ -53,15 +53,19 @@ class LogicVisualUpgradeTests(unittest.TestCase):
         self.assertNotIn('foreign',str(result['mechanism']))
         self.assertEqual(canonical(value),before)
 
-    def test_explicit_path_and_sparse_readings_survive_reference_resolution(self):
+    def test_explicit_path_keeps_unconfirmed_amounts_in_the_workpaper(self):
         content=self.referenced_path();before=canonical(content)
         specs=[spec for spec in logic_figure_plan(content) if spec.get('paper_logic')=='logic-1']
         self.assertIn('evidence',[spec['auto_visual']['scheme'] for spec in specs])
         self.assertFalse(any(spec.get('coverage_kind')=='numeric' for spec in specs))
         self.assertTrue(all(set(spec.get('data_refs',[]))<=set(spec['argument_data_refs']) for spec in specs))
-        tree=html.document_fromstring(design(content,ROOT)['html'])
-        self.assertEqual(set(tree.get_element_by_id('logic-1').xpath('.//p[@class="measured-reading"]/span/@data-observation-id')),{'D1','D4'})
-        self.assertEqual(set(tree.get_element_by_id('draft-basis-1').xpath('.//tr/@data-observation-id')),{'D1','D4'})
+        reading = './/p[@class="measured-reading"]/span/@data-observation-id'
+        standard = html.document_fromstring(design(content, ROOT)['html'])
+        detailed = html.document_fromstring(design(content, ROOT, profile='detailed')['html'])
+        self.assertFalse(standard.get_element_by_id('logic-1').xpath(reading))
+        self.assertEqual(set(detailed.get_element_by_id('logic-1').xpath(reading)), {'D1', 'D4'})
+        for tree in (standard, detailed):
+            self.assertEqual(set(tree.get_element_by_id('draft-basis-1').xpath('.//tr/@data-observation-id')), {'D1', 'D4'})
         self.assertEqual(canonical(content),before)
 
     def test_detailed_step_basis_respects_source_ownership(self):

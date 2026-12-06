@@ -41,7 +41,11 @@ class ObservationOnlyReportTests(unittest.TestCase):
 
     def test_two_points_do_not_become_a_daily_path(self):
         self.question['refs'] = ['ev0', 'ev3']
-        self.assertEqual(question_observation_figures(self.content, self.question), [])
+        figure, = question_observation_figures(self.content, self.question)
+        self.assertEqual(figure['presentation'], 'table')
+        self.assertEqual([(row['ref'], row['label'], row['value']) for row in figure['rows']],
+                         [('ev0', '2026-09-21', 10), ('ev3', '2026-09-30', 13)])
+        self.assertNotIn('result_value', figure)
 
     def test_unanswered_question_does_not_display_a_conclusion_chart(self):
         self.question['status'] = '未回答'

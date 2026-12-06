@@ -19,28 +19,29 @@ test('empty reports offer working navigation without acceptance gates',()=>{
 });
 test('delivered reports preserve HTML first, menus, frame and saved version',()=>{
   const html=render(delivered,context());
-  assert.match(html,/<option value="html">HTML/);
-  for(const action of ['export','print','visual-library','versions'])assert.match(html,new RegExp('data-action="'+action+'"'));
+  assert.deepEqual([...html.matchAll(/data-export-format="([^"]+)"/g)].map(match=>match[1]),
+    ['html','pdf','docx','xlsx','csv']);
+  assert.match(html,/data-action="versions"[^>]*>第2版/);
   assert.match(html,/版本2/);assert.match(html,/id="report-frame"/);assert.match(html,/src="\/api\/tasks\/one\/report\/2/);
 });
 test('offline profiles read their respective frozen HTML without mutation',()=>{
   const before=JSON.stringify(delivered);
   for(const profile of ['standard','detailed']){
     const html=render(delivered,context({apiMode:false,reportProfile:()=>profile}));
-    assert.match(html,new RegExp('data-report-profile="'+profile+'" aria-pressed="true"'));
+    assert.match(html,new RegExp('data-report-profile="'+profile+'"[^>]* aria-pressed="true"'));
     assert.match(html,new RegExp('srcdoc="&lt;h1&gt;'+(profile==='standard'?'标准':'详细')+'正文'));
   }
   assert.equal(JSON.stringify(delivered),before);
 });
-test('offline unsupported formats and absent detailed variant are disabled',()=>{
+test('offline menus offer available formats and disable an absent detailed variant',()=>{
   // The workspace resolves the effective profile before calling this view.
   const html=render({...delivered,report_detailed_html:null},context({apiMode:false}));
-  for(const format of ['docx','xlsx','csv'])assert.match(html,new RegExp('value="'+format+'" disabled'));
-  assert.match(html,/data-report-profile="detailed" aria-pressed="false" disabled/);
-  assert.match(html,/打印PDF/);assert.match(html,/srcdoc="&lt;h1&gt;标准正文/);
+  assert.deepEqual([...html.matchAll(/data-export-format="([^"]+)"/g)].map(match=>match[1]),['html']);
+  assert.match(html,/data-report-profile="detailed"[^>]* aria-pressed="false" disabled/);
+  assert.match(html,/data-action="print">打印为PDF/);assert.match(html,/srcdoc="&lt;h1&gt;标准正文/);
 });
 test('version requests disable the existing version entry',()=>{
-  assert.match(render(delivered,context({reportVersionBusy:()=>true})),/data-action="versions" disabled aria-busy="true"/);
+  assert.match(render(delivered,context({reportVersionBusy:()=>true})),/data-action="versions"[^>]* disabled aria-busy="true"/);
 });
 test('a pending update can read and export its prior saved edition',()=>{
   const prior={version:1,corrections:[{task_id:'one',version:1,reason:'原版更正'}]};

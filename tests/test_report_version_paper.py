@@ -57,7 +57,7 @@ class VersionPaperTests(unittest.TestCase):
         self.assertIn('#version-calculation-0', parsed.links)
         self.assertIn('version-calculation-0', parsed.targets)
         self.assertIn('原判断复核', text)
-        self.assertIn('20%', text)
+        self.assertRegex(text, r'已观测区间价格变化20(?:\.0{1,2})?%')
 
     def test_every_version_detail_keeps_a_customer_reader_entry(self):
         page = render(self.content, self.fixture.agent.resources)

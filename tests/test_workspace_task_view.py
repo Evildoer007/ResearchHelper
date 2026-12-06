@@ -86,6 +86,92 @@ class WorkspaceTaskViewTests(unittest.TestCase):
         self.assertEqual(canonical, self.task)
         self.assertIs(type(canonical['source_records'][0]['snapshot']['values'][2]), int)
 
+    def test_xls_view_only_exposes_verified_public_cells(self):
+        from researchhelper.nfra_bank_statistics import FIELD, OPERATION
+        from researchhelper.service import workspace_task_view
+
+        task = copy.deepcopy(self.task)
+        common = dict(source='official', operation=OPERATION)
+        directory = dict(common, id='directory', parameters=dict(stage='directory'))
+        details = dict(common, id='details', parameters=dict(stage='details', directory_id='directory'))
+        workbook = dict(common, id='table', parameters=dict(stage='table', details_id='details'),
+                        snapshot=dict(original_base64='not-sent', original_sha256='a' * 64))
+        task['source_records'] = [directory, details, workbook]
+        task['verified_workbook_cells'] = {'forged': 'not a source'}
+        # Synthetic parser result isolates projection from the independently
+        # verified directory, attachment and XLS parsing implementation.
+        row = dict(period='2026-09-30', raw='1.41300', locator=dict(
+            kind=FIELD, sheet='商业银行季度', row=31, column=4, raw_ratio='0.01413'))
+        with patch('researchhelper.nfra_bank_statistics.retained_cells', return_value=(row,)) as read:
+            view = workspace_task_view(task)
+            read.assert_called_once_with(task, workbook)
+            self.assertEqual(view['verified_workbook_cells'], {
+                'table': dict(original_sha256='a' * 64, cells=[dict(
+                    field=FIELD, sheet='商业银行季度', row=31, column=4, period='2026-09-30',
+                    raw_ratio='0.01413', raw_value='1.41300', unit='%')])})
+            self.assertNotIn('original_base64', json.dumps(view))
+            self.assertIn('original_base64', workbook['snapshot'])
+            for record in (directory, details, workbook):
+                with self.subTest(ambiguous=record['id']):
+                    copy_task = dict(task, materials=[record])
+                    self.assertNotIn('verified_workbook_cells', workspace_task_view(copy_task))
+            self.assertEqual(read.call_count, 1)
+        # The synthetic source has no genuine acquisition receipt.
+        self.assertNotIn('verified_workbook_cells', workspace_task_view(task))
+        with patch('researchhelper.nfra_bank_statistics.retained_cells', side_effect=ValueError('damaged workbook')):
+            self.assertNotIn('verified_workbook_cells', workspace_task_view(task))
+
+    def test_hkex_view_checks_original_without_sending_the_daily_report(self):
+        from researchhelper.contracts import fingerprint, now
+        from researchhelper.evidence import _record_current_acquisition, current_query_reference
+        from researchhelper.hkex_quotes import OPERATION, snapshot_from_original
+        from researchhelper.service import workspace_task_view
+        from tests.test_retained_event_and_industry_readouts import hkex_report_fixture
+
+        day = '2026-10-29'
+        parameters = dict(day=day, codes=['00700.HK'], currency='HKD')
+        raw = hkex_report_fixture(day, [
+            '700 TENCENT HKD 387.60 378.00 389.00 1500',
+            '           377.60 377.40 377.00 580,000',
+        ])
+        original = snapshot_from_original(raw, parameters)
+        ask = dict(source='official', operation=OPERATION, parameters=parameters)
+        record = dict(ask, id='hkex-fixture', kind='api', obtained_at=now(), status='成功待核验',
+                      request_hash=fingerprint(ask), hash=fingerprint(original), snapshot=original,
+                      task_id=self.task['id'], research_version=self.task['version'])
+        event = dict(kind='data_requests', source='official', operation=OPERATION, status='成功',
+                     batch=self.task['batch'], fingerprint=record['request_hash'],
+                     transport_isolated=True, network_request_started=True, network_worker_reaped=True)
+        self.task.update(research_mode='current', source_records=[record], evidence=[],
+                         verified_hkex_quote_hashes={'forged': 'e' * 64})
+        self.task['ledger']['dispatches'].append(event)
+        _record_current_acquisition(self.task, record, event)
+        self.assertIsNotNone(current_query_reference(self.task, record))
+        archive = self.fixture.server.agent.archive
+        archive.save(self.task)
+        stored = archive.get(self.task['id'])
+        status, projected = self.request()
+        self.assertEqual(status, 200)
+        proof = {record['id']: original['original_sha256']}
+        self.assertEqual(projected['verified_hkex_quote_hashes'], proof)
+        self.assertEqual(projected['source_records'][0]['snapshot']['rows'], original['rows'])
+        self.assertNotIn('original_gzip', json.dumps(projected))
+        self.assertEqual(self.request(view=None)[1]['source_records'][0]['snapshot'], original)
+        status, backup = self.request(path=self.route + '/backup')
+        self.assertEqual(status, 200)
+        self.assertEqual(backup['tasks'][0]['source_records'][0]['snapshot'], original)
+        self.assertEqual(archive.get(self.task['id']), stored)
+
+        self.assertNotIn('verified_hkex_quote_hashes', workspace_task_view(dict(stored, materials=[record])))
+        changed = copy.deepcopy(stored)
+        damaged = changed['source_records'][0]
+        damaged['snapshot']['rows'][0]['close'] = '388.00'
+        rebound_hash = fingerprint(damaged['snapshot'])
+        damaged['hash'] = damaged['acquisition']['snapshot_hash'] = rebound_hash
+        changed['ledger']['dispatches'][0]['response_snapshot_hash'] = rebound_hash
+        self.assertIsNotNone(current_query_reference(changed, damaged))
+        self.assertNotIn('verified_hkex_quote_hashes', workspace_task_view(changed))
+
     def test_view_does_not_mutate_the_authorized_snapshot_or_store(self):
         archive = self.fixture.server.agent.archive
         snapshot = copy.deepcopy(self.task)

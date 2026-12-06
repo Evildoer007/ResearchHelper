@@ -1,5 +1,6 @@
 """Readable source/span choices preserve canonical reading, without repairs."""
 import copy
+import gzip
 import json
 from pathlib import Path
 import socket
@@ -15,7 +16,7 @@ from researchhelper.output_schema import (READING_REFERENCE_PROTOCOL,READING_REF
     reading_reference_description,reading_reference_output_schema,decode_reading_references,
     reading_output_schema,decode_reading_output,structured_json_completion)
 from researchhelper.reasoning import model_object
-from researchhelper.source_reader import catalog
+from researchhelper.source_reader import binding, catalog, read
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -125,20 +126,31 @@ class ReadingReferenceProtocolTests(unittest.TestCase):
                                       reading_output_schema(self.task,self.description))
         self.assertEqual(original,result)
 
-    def test_retained_failed_financial_catalog_has_exact_short_bindings(self):
-        path=ROOT/'result/acceptance/one-sentence-research-4lzhr4jd/task.json'
-        before=path.read_bytes();task=json.loads(before)
-        description=catalog(task)
-        choices=reading_reference_description(task,description)
-        schema=reading_reference_output_schema(task,description)
-        wire=dict(version=1,binding_ref=choices['binding_ref'],requests=[dict(
-            source_ref=choices['sources'][0]['source_ref'],queries=['营业收入','净利润'],span_refs=[],
-            reason='隔离核对真实留存目录，不重跑研究',question_ids=[task['questions'][0]['id']])])
-        result=decode_reading_references(wire,schema,task,description)
-        original=next(item for item in description['items'] if item['kind'] in ('material','filing'))
-        self.assertEqual(result['requests'][0]['artifact_id'],original['id'])
-        self.assertEqual(result['requests'][0]['snapshot_hash'],original['request_binding']['snapshot_hash'])
-        self.assertEqual(path.read_bytes(),before)
+    def test_retained_financial_filing_reference_resolves_and_reads_the_original(self):
+        raw = (ROOT/'tests/fixtures/financial-original.json.gz').read_bytes()
+        fixture = json.loads(gzip.decompress(raw))
+        task = fixture['task']
+        source, = [record for record in task['source_records'] if record['kind'] == 'filing']
+        self.assertEqual(source['snapshot']['material']['hash'], fixture['provenance']['original_sha256'])
+        before = fingerprint(task)
+        description = catalog(task, [source['id']])
+        choices = reading_reference_description(task, description)
+        schema = reading_reference_output_schema(task, description)
+        terms = ['营业收入','净利润']
+        wire = dict(version=1, binding_ref=choices['binding_ref'], requests=[dict(
+            source_ref=choices['sources'][0]['source_ref'], queries=terms, span_refs=[],
+            reason='核对利润表原文', question_ids=[task['questions'][0]['id']])])
+        decoded = decode_reading_references(wire, schema, task, description)
+        request, = decoded['requests']
+        self.assertEqual((request['artifact_id'],request['snapshot_hash']), (source['id'],source['hash']))
+        bundle = read(task, decoded['requests'], binding(task), [source['id']])
+        view, = bundle['views']
+        self.assertEqual((view['id'],view['snapshot_hash']), (source['id'],source['hash']))
+        original = {p['locator']:p['text'] for p in source['snapshot']['material']['parts']}
+        for part in view['parts']:
+            self.assertIn(part['text'], original[part['locator']])
+        self.assertTrue(all(any(term in p['text'] for p in view['parts']) for term in terms))
+        self.assertEqual(fingerprint(task), before)
 
     def test_official_transport_uses_new_schema_and_preserves_budget(self):
         service=self.service()

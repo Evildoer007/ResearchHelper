@@ -39,7 +39,7 @@
 .desk-overview-questions li{padding:10px 0 10px 4px;border-bottom:1px solid var(--rule)}
 .desk-overview-questions li:last-child{border:0}
 .desk-overview-input p{white-space:pre-wrap}
-.desk-pipeline{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:0 0 28px;border-block:1px solid var(--rule)}
+.desk-pipeline{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:0 0 28px;border-block:1px solid var(--rule)}
 .workspace-shell[data-workspace-shell] button.desk-flow-step{display:flex;align-items:center;gap:10px;min-width:0;min-height:84px;padding:16px;border:0;border-radius:0;background:transparent;color:var(--ink);font-size:14px;text-align:left;box-shadow:none}
 .workspace-shell[data-workspace-shell] button.desk-flow-step:hover{background:color-mix(in srgb,var(--ink) 5%,transparent)}
 .desk-flow-step>span{min-width:0;flex:1}
@@ -73,6 +73,7 @@
 .source-category-nav a{color:var(--ink);text-decoration:none;padding:4px 0;font-size:13px;font-weight:550}
 .source-category-nav a:hover{text-decoration:underline;text-underline-offset:4px}
 .source-category{padding:17px 0 20px;border-bottom:1px solid var(--rule);scroll-margin-top:12px}
+.desk-sources>h2.sr-only+.source-category{padding-top:0}
 .source-category>h3{margin:0 0 12px;font-size:16px;font-weight:650}
 .source-category .source-comparison{margin:0 0 10px}
 .source-category h4{margin:0;color:var(--muted);font-size:13px;font-weight:550}
@@ -80,8 +81,9 @@
 .source-readings li{display:grid;grid-template-columns:minmax(110px,1fr) minmax(0,auto) minmax(0,auto);align-items:baseline;gap:8px 20px;padding:7px 0;border-bottom:1px solid var(--rule)}
 .source-readings strong,.source-category-gaps strong{font-size:13px;font-weight:550}
 .source-readings li>div>span,.source-readings time,.source-category-gaps span,.source-reading-range{color:var(--muted);font-size:12px}
-.source-readings li>div>span{margin-inline-start:6px}
-.source-reading-value{font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
+.source-readings li>div:first-child>span{margin-inline-start:6px}
+.source-reading-value{display:flex;align-items:baseline;justify-content:flex-end;font-variant-numeric:tabular-nums;white-space:nowrap}
+.workspace-shell[data-workspace-shell] .source-reading-value button.observation-value{width:auto}
 .source-readings time{text-align:right}
 .source-category-gaps li{display:flex;align-items:baseline;gap:8px 12px;flex-wrap:wrap;padding:4px 0}
 .source-observations{margin-top:6px}
@@ -167,6 +169,13 @@
 .paper-validation{display:grid;grid-template-columns:88px minmax(0,1fr);gap:16px;margin-top:20px;padding-top:14px;border-top:1px solid var(--rule)}
 .paper-validation h3{margin:3px 0 0;color:var(--muted)}
 .paper-validation p{margin:0}
+.paper-conditions{grid-template-columns:108px minmax(0,1fr)}
+.paper-conditions p+p{margin-top:8px}
+.paper-conditions dl{display:flex;flex-wrap:wrap;gap:8px 24px;margin:10px 0 0;font-size:13px}
+.paper-conditions dl+p{margin-top:10px}
+.paper-conditions dt{color:var(--muted)}
+.paper-conditions dd{margin:2px 0 0;overflow-wrap:anywhere}
+.paper-notebook-heading [data-action="tracking-input"]{margin-inline-start:auto}
 .paper-theory{margin-top:12px}
 .paper-theory>summary{font-size:13px;min-height:40px}
 .paper-supplement{margin:0}
@@ -175,13 +184,163 @@
 .paper-excerpt p{white-space:pre-wrap}
 .paper-evidence-role{margin-top:18px}
 .paper-evidence-role .source-citations{margin-top:6px}
-/* Same control vocabulary in the delivery toolbar. */
-.workspace-shell[data-workspace-shell] .desk-report-actions .report-profile-switch{gap:3px;padding:3px;border:1px solid var(--rule);border-radius:9px;background:var(--color-ground)}
-.workspace-shell[data-workspace-shell] .report-profile-switch button.desk-segment{min-height:38px;padding:7px 13px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--muted);font-size:14px;font-weight:400;box-shadow:none}
-.workspace-shell[data-workspace-shell] .report-profile-switch button.desk-segment[aria-pressed=true]{background:var(--surface);border-color:var(--rule);color:var(--ink);font-weight:500}
-.workspace-shell[data-workspace-shell] .report-profile-switch button.desk-segment:hover{color:var(--ink)}
-@media(max-width:700px),(pointer:coarse){
- .workspace-shell[data-workspace-shell] .report-profile-switch button.desk-segment{min-height:44px}
+/* Keep the reading controls quiet and wrap each group as a unit. */
+.desk-report-actions {
+  --report-control-height: 36px;
+  --report-control-hover: color-mix(in srgb, var(--ink) 8%, transparent);
+  gap: 6px 10px;
+}
+.desk-report-actions .report-edition-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  max-width: 100%;
+}
+.workspace-shell[data-workspace-shell] .desk-report-actions .report-version-trigger {
+  display: inline-block;
+  min-height: var(--report-control-height);
+  padding: 0 6px;
+  line-height: 1.3;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.desk-report-actions .report-profile-switch {
+  gap: 2px;
+  padding: 0;
+  border: 0;
+}
+.workspace-shell[data-workspace-shell] .desk-report-actions button.desk-segment {
+  min-height: var(--report-control-height);
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  box-shadow: none;
+}
+.workspace-shell[data-workspace-shell] .desk-report-actions button.desk-segment[aria-pressed="true"] {
+  background: var(--color-ground);
+  color: var(--ink);
+}
+.workspace-shell[data-workspace-shell] .desk-report-actions button.desk-segment:enabled:hover {
+  background: var(--report-control-hover);
+  color: var(--ink);
+}
+.desk-report-actions .report-export-actions {
+  margin-inline-start: auto;
+}
+.workspace-shell[data-workspace-shell] .desk-report-actions .report-export-toggle {
+  display: inline-flex;
+  width: auto;
+  min-height: var(--report-control-height);
+  gap: 6px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--color-ground);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.workspace-shell[data-workspace-shell] .desk-report-actions .report-export-toggle:is(:hover, [aria-expanded="true"]) {
+  background: var(--report-control-hover);
+}
+.report-export-toggle svg {
+  width: 16px;
+  height: 16px;
+}
+.report-export-toggle .report-export-chevron {
+  width: 12px;
+  height: 12px;
+  color: var(--muted);
+}
+.report-export-menu {
+  width: 144px;
+  max-height: min(260px, 48vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.workspace-shell .report-export-menu button {
+  min-height: var(--report-control-height);
+  padding-block: 6px;
+  font-size: 13px;
+}
+.workspace-shell .report-export-menu:has(button:focus-visible) button:hover:not(:focus-visible) {
+  background: transparent;
+}
+#dialog:has(.report-version-browser){width:94vw;max-width:1040px;max-height:90vh}
+#dialog:has(.report-version-browser) #dialog-content{padding:0}
+.report-version-browser{display:grid;grid-template-columns:148px minmax(0,1fr)}
+.report-version-nav{min-width:0;padding:16px 10px;background:var(--canvas);border-inline-end:1px solid var(--rule)}
+.report-version-nav ol{position:sticky;top:16px;display:grid;gap:4px;margin:0;padding:0;list-style:none}
+#dialog .report-version-option{display:grid;gap:2px;width:100%;padding:9px 11px;min-height:44px;text-align:start;color:var(--ink);font-size:14px;line-height:1.4}
+#dialog .report-version-option strong{font-weight:600}
+#dialog .report-version-option time{font-size:13px;color:var(--muted);font-weight:400;font-variant-numeric:tabular-nums;white-space:nowrap}
+#dialog .report-version-option[aria-current="true"]{background:var(--red-pale);color:var(--color-brand-signature)}
+.report-version-pane{min-width:0;padding:22px 26px 18px}
+.report-version-caption{display:flex;align-items:center;justify-content:space-between;gap:12px 20px;margin-bottom:18px}
+.report-version-caption>div{min-width:0;overflow-wrap:anywhere}
+#dialog-content .report-version-caption h3{margin:0;color:var(--ink);font-size:20px;line-height:1.3;font-weight:650}
+.report-version-caption p{display:flex;flex-wrap:wrap;gap:2px 12px;margin:4px 0 0;color:var(--muted);font-size:13px;line-height:1.5}
+.report-version-baseline{white-space:nowrap}
+.report-version-actions{display:flex;align-items:center;flex:none;gap:6px}
+#dialog .report-version-open{display:inline-flex;align-items:center;gap:7px;min-height:44px;flex:none;padding:0 12px;
+  border:1px solid var(--line);border-radius:8px;background:var(--paper);color:var(--ink);text-decoration:none;font-size:13px;font-weight:600}
+#dialog .report-version-open:hover{background:var(--canvas);border-color:var(--line-strong)}
+.report-version-open svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.report-version-empty,.review-strategies>p{margin:0;padding:18px 0;color:var(--muted)}
+.report-version-error{display:flex;align-items:center;gap:12px;color:var(--muted)}
+.report-version-corrections{margin-top:14px;padding-top:10px;border-top:1px solid var(--rule)}
+.report-version-tools{position:relative}
+.report-version-tools summary{display:grid;place-items:center;width:44px;height:44px;list-style:none;border-radius:8px;color:var(--muted);cursor:pointer}
+.report-version-tools summary::-webkit-details-marker{display:none}
+.report-version-tools summary:hover,.report-version-tools[open] summary{background:var(--canvas);color:var(--ink)}
+.report-version-tools summary svg{height:19px;width:19px;fill:currentColor}
+.report-version-menu{position:absolute;top:calc(100% + 5px);inset-inline-end:0;z-index:5;width:132px;padding:4px;
+  border:1px solid var(--line);border-radius:10px;background:var(--paper);box-shadow:0 5px 14px #0002}
+#dialog .report-version-menu button{width:100%;min-height:40px;text-align:start;font-size:13px}
+.review-tabs{display:flex;gap:3px;width:fit-content;max-width:100%;padding:3px;margin-bottom:14px;border-radius:9px;background:var(--canvas)}
+#dialog .review-tabs button{min-height:34px;padding:4px 10px;border-radius:7px;color:var(--muted);font-size:13px;line-height:1.4}
+#dialog .review-tabs button[aria-selected="true"]{background:var(--paper);color:var(--ink);font-weight:650;box-shadow:0 1px 2px #0001}
+.review-tab-panel[hidden]{display:none}
+.review-tab-panel>section+section{margin-top:24px;padding-top:12px;border-top:1px solid var(--rule)}
+.review-logic-list{list-style:none;margin:0;padding:0;border:1px solid var(--rule);border-radius:12px;background:var(--paper)}
+.review-logic-list>li{padding:13px 15px}
+.review-logic-list>li+li{border-top:1px solid var(--rule)}
+.review-logic-list header{display:flex;align-items:baseline;gap:6px 12px;justify-content:space-between;flex-wrap:wrap}
+.review-logic-list h4{margin:0;min-width:0;line-height:1.5;overflow-wrap:anywhere;font-size:15px;font-weight:650}
+.review-logic-list [data-archived="true"] h4{color:var(--muted);font-weight:550}
+.review-state{background:var(--canvas);border-radius:5px;padding:2px 7px;color:var(--muted);font-size:13px;font-weight:550}
+.review-state:is([data-state=新增条目],[data-state=调整],[data-state=撤回],[data-state=判断表述更新],[data-state=条件调整]){
+  background:var(--red-pale);color:var(--color-brand-signature)
+}
+.review-rationale{margin:6px 0 0;font-size:14px;line-height:1.6;overflow-wrap:anywhere}
+.review-invalidation{display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 9px;margin:7px 0 0;color:var(--muted);font-size:13px;line-height:1.5}
+.review-invalidation strong{font-weight:550;color:var(--ink)}
+.review-invalidation strong[data-pending="true"]{color:var(--gold)}
+#dialog :is(.report-version-option,.report-version-open,.review-tabs button,.review-tab-panel,.report-version-tools summary):focus-visible{
+  outline:2px solid var(--color-brand-signature);outline-offset:2px
+}
+@media(max-width:650px){
+  #dialog:has(.report-version-browser){max-height:85vh}
+  .report-version-browser{grid-template-columns:minmax(0,1fr)}
+  .report-version-nav{padding:7px 10px;border-inline-end:0;border-bottom:1px solid var(--rule);overflow-x:auto}
+  .report-version-nav ol{position:static;display:flex;min-width:max-content}
+  #dialog .report-version-option{width:auto}
+  .report-version-option time{display:none}
+  .report-version-pane{padding:16px 14px}
+  #dialog-content .report-version-caption h3{font-size:17px}
+  .review-logic-list>li{padding:12px}
+  .review-tabs{width:100%}
+  #dialog .review-tabs button{flex:1;min-height:44px;padding-inline:7px}
+}
+@media (max-width: 700px), (pointer: coarse) {
+  .desk-report-actions { --report-control-height: 44px; }
 }
 .desk-report-empty-actions{display:flex;flex-wrap:wrap;gap:8px}
 .report-revision-state{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;margin:0 0 12px;color:var(--ink);font-size:14px}
@@ -196,15 +355,13 @@
 .report-reader-state[hidden],.rh-artifacts .report-frame[hidden]{display:none}
 /* macOS uses the native titlebar toggle for both opening and closing. */
 html[data-native-shell="macos"] #task-context .drawer-close{display:none}
-#task-context .drawer-close>svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round}
 #task-context .drawer-close:focus-visible{outline:1px solid var(--muted);outline-offset:2px}
 .context-report-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px}
 .context-report-heading h3{margin:0;font-size:13px;font-weight:600}
 .context-report-heading .button-quiet{min-height:28px;padding:0 8px;border-radius:7px;line-height:26px}
 #context-report .report-empty{margin:0;font-size:13px}
 @media(max-width:700px),(pointer:coarse){
-  #task-context .drawer-close,#context-report .report-item__actions :is(a,button){width:44px;height:44px}
-  #task-context .drawer-close{flex-basis:44px}
+  #context-report .report-item__actions :is(a,button){width:44px;height:44px}
   .context-report-heading .button-quiet{min-height:44px}
 }
 .context-facts{display:grid;gap:20px;margin:0}
@@ -212,21 +369,13 @@ html[data-native-shell="macos"] #task-context .drawer-close{display:none}
 .context-facts dt{margin:0 0 5px;font-size:13px;line-height:1.5;color:var(--muted)}
 .context-facts dd{margin:0;font-size:14px;line-height:1.7;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 #context-operations>h3{margin:0 0 12px;font-size:14px;font-weight:500}
-/* Follow-up contains registered conditions, not duplicate draft limitations. */
-.desk-tracking>.section{margin:0;padding:24px 0;border:0;border-bottom:1px solid var(--rule)}
-.desk-tracking>.section>h2,.desk-tracking .section-heading h2{font-size:16px;font-weight:600;margin:0 0 14px}
-.desk-tracking .tracking-empty{display:flex;align-items:center;justify-content:space-between;gap:24px;border:0;padding:8px 0 28px;min-height:120px}
-.desk-tracking .tracking-empty h2{margin:0 0 8px;font-size:16px;font-weight:500}
-.desk-tracking .tracking-empty p{max-width:60ch;margin:0;color:var(--muted);font-size:14px;line-height:1.7}
-.desk-tracking .tracking-history{margin-top:12px}
+/* Details reopen the saved evidence and the two original conclusions. */
 .desk-tracking .thesis{min-width:0;padding:18px 0;border-bottom:1px solid var(--rule)}
 .desk-tracking .thesis h3{font-size:15px;font-weight:500;margin:0 0 8px}
 .desk-tracking .thesis p{margin:5px 0;font-size:14px;line-height:1.8}
 .desk-tracking .tracking-changes{padding-left:18px;margin:12px 0}
 .desk-tracking .tracking-changes li+li{margin-top:12px}
 .desk-tracking .section-heading{gap:16px;flex-wrap:wrap}
-.desk-tracking .tracking-history ol{margin:0;padding-left:18px}
-.desk-tracking .tracking-history li{padding:6px 0}
 .desk-tracking dd{min-width:0;overflow-wrap:anywhere}
 /* Evidence content inside the shared workspace dialog. */
 #dialog-content{font-size:14px}
@@ -277,21 +426,6 @@ html[data-native-shell="macos"] #task-context .drawer-close{display:none}
  .workspace-shell.workspace-shell--desk[data-workspace-shell][data-mode=desk] .assistant-region.is-open .assistant-toggle{visibility:hidden;pointer-events:none}
  .workspace-shell.workspace-shell--desk[data-workspace-shell][data-mode=desk] .assistant-panel__head{display:flex;align-items:center;justify-content:space-between;min-height:52px;padding:8px 12px 8px 16px;border-bottom:1px solid var(--rule)}
  .workspace-shell.workspace-shell--desk[data-workspace-shell][data-mode=desk] .assistant-panel__head strong{font-size:14px;font-weight:600}
- .assistant-panel__close {
-   display: grid;
-   place-items: center;
-   width: 44px;
-   height: 44px;
-   padding: 0;
-   border: 0;
-   border-radius: var(--radius-control);
-   background: transparent;
-   color: var(--muted);
-   font-size: 21px;
-   font-weight: 350;
-   line-height: 1;
- }
- .assistant-panel__close:hover { background: var(--red-pale); color: var(--red-deep); }
  .workspace-shell.workspace-shell--desk[data-workspace-shell][data-mode=desk] .assistant-panel__transcript{display:block;min-height:0;overflow:auto}
  .workspace-shell.workspace-shell--desk[data-workspace-shell][data-mode=desk] .assistant-panel .desk-command-dock__body{min-width:0;grid-row:3}
 }
@@ -307,6 +441,11 @@ html[data-native-shell="macos"] #task-context .drawer-close{display:none}
 .paper-corrections{margin:0 0 24px;padding:0 0 16px;border-bottom:1px solid var(--rule)}
 .paper-corrections ol,.report-correction-list{margin:8px 0;padding-inline-start:22px}
 .paper-corrections p,.report-correction-list p{white-space:pre-wrap;overflow-wrap:anywhere}
+#archive-files .library-row{padding-block:14px}
+#archive-files .library-row[aria-describedby]{padding-bottom:6px;border-bottom:0}
+#archive-files .section+.section{margin-top:24px;padding-top:16px}
+#dialog-content .archive-report-notes{padding:4px 0 10px 12px;border-bottom:1px solid var(--rule)}
+#dialog-content .archive-report-notes h3{margin:0;font-size:14px}
 .report-correction-state{margin:0 0 12px;font-size:14px}
 .report-correction-state button{min-height:44px;padding:0;border:0;border-radius:0;background:none;color:var(--color-brand-signature);text-align:start;text-decoration:underline;text-underline-offset:3px}
 
@@ -320,7 +459,7 @@ html[data-native-shell="macos"] #task-context .drawer-close{display:none}
 /* Frozen report premises are distinct from verified observation outcomes. */
 .desk-tracking .report-condition{padding:20px 0;border-top:1px solid var(--rule);min-width:0}
 .desk-tracking .report-condition:first-of-type{border-top:0;padding-top:4px}
-.desk-tracking .report-condition h3{font-size:15px;line-height:1.5;margin:0;font-weight:600}
+.desk-tracking .report-condition h4{font-size:14px;line-height:1.5;margin:0;font-weight:600}
 .desk-tracking .report-condition p{margin:10px 0 0;white-space:pre-wrap}
 .desk-tracking .report-condition dl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px 24px;margin:14px 0 0}
 .desk-tracking .report-condition dl>div{min-width:0}

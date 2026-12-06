@@ -11,9 +11,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'packaging'))
-from skill.install_project_skill import empty_extra_directories, manifest_record, verify_installation
+from skill.install_project_skill import (empty_extra_directories, manifest_record, require_local_skill_entry,
+                                         skill_entries, verify_installation)
 
-NAME = re.compile(r'(?:agents|app|assets|core|licenses|modules|references|researchhelper) (?:[2-9]|[1-9]\d+)\Z')
+NAME = re.compile(r'(?:agents|app|assets|core|docs|licenses|modules|references|researchhelper) (?:[2-9]|[1-9]\d+)\Z')
 COPY_NAME = re.compile(r'(README|SKILL|requirements|manifest) ([2-9]|[1-9]\d+)\.(md|lock|json)\Z')
 COPY_EXTENSIONS = {'README': 'md', 'SKILL': 'md', 'requirements': 'lock', 'manifest': 'json'}
 
@@ -78,14 +79,18 @@ def skill_inventory(root=ROOT, *, preserve_unknown_empty=False):
     target = root / '.skills/researchhelper'
     if target.is_symlink() or target != target.resolve():
         raise RuntimeError('Skill目录不是受控普通路径')
+    if target.is_dir():
+        require_local_skill_entry(target)
     manifest_path = target / 'manifest.json'
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise RuntimeError('Skill缺少普通清单文件，保留安装')
+    require_local_skill_entry(manifest_path)
     manifest = manifest_record(manifest_path.read_bytes(), legacy=True)
     expected = set(manifest['files']) | {'manifest.json'}
-    actual = {path.relative_to(target).as_posix() for path in target.rglob('*') if path.is_file()}
+    entries = list(skill_entries(target))
+    actual = {path.relative_to(target).as_posix() for path in entries if path.is_file()}
     extras = actual - expected
-    if not expected.issubset(actual) or any(copy_original(name) is None for name in extras) or any(path.is_symlink() for path in target.rglob('*')):
+    if not expected.issubset(actual) or any(copy_original(name) is None for name in extras) or any(path.is_symlink() for path in entries):
         raise RuntimeError('存在未知文件、缺失文件或链接，保留安装')
     for name, value in manifest['files'].items():
         if digest(target / name) != value:
@@ -221,7 +226,9 @@ def _archive_authority(file,original,root,value,*,accepted_only=False):
     """Use retained release identity even after superseded bytes were retired."""
     role = _download_role(original)
     from release_retention import _accepted_current_candidate
-    for path in sorted((root/'result/build-candidates').glob('*/candidate.json')):
+    # Finder copies normally belong to recent deliveries. Every hit still needs
+    # the complete receipt binding, independent of this search order.
+    for path in sorted((root/'result/build-candidates').glob('*/candidate.json'), reverse=True):
         if path.is_symlink() or path.resolve()!=path:continue
         try:
             candidate=json.loads(path.read_text())

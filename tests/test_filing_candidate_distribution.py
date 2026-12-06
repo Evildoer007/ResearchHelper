@@ -1,7 +1,6 @@
 """Bounded navigation must not hide one object behind another's notices."""
 from collections import Counter
 import copy
-import json
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,7 +9,7 @@ from tests import ROOT
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import ContractError
 from researchhelper.engine import ResearchAgent
-from researchhelper.evidence import filing_candidate_choices, _filing_catalog_rows
+from researchhelper.evidence import IFIND_REPORT_FIELDS, filing_candidate_choices, snapshot_record, _filing_catalog_rows
 from researchhelper.planning import input_fingerprint
 
 
@@ -63,9 +62,30 @@ class FilingCandidateDistributionTests(unittest.TestCase):
         self.assertEqual({p['catalog_id'] for p in only['selections']},{'b'})
         self.assertEqual({p['catalog_id'] for p in legacy['selections']},{'a'})
 
-    def test_actual_retained_catalogues_both_represented_without_changing_old_task(self):
-        path=ROOT/'result/acceptance/autonomous-data-phase-jv_z7eip/task.json'
-        original=path.read_bytes();task=json.loads(original)
+    def test_verified_synthetic_catalogues_both_represented_without_changing_old_task(self):
+        with tempfile.TemporaryDirectory(prefix='rh-filing-distribution-') as folder:
+            agent = ResearchAgent(ResearchArchive(folder), ROOT, offline=True, require_argument_support=True)
+            try:
+                task = agent.create('核对510300.SH与159919.SZ披露目录', entry='ETF',
+                                    objects=['510300.SH', '159919.SZ'], cutoff='2026-10-14T15:00:00+08:00')
+            finally:
+                agent.close_runtime()
+        task.pop('filing_candidate_distribution_version', None)
+        task.update(status='失败', synthetic=True)
+        task['input_hash'] = input_fingerprint(task)
+        for code, count, prefix, filtering in (
+                ('510300.SH', 70, 'first', {}), ('159919.SZ', 20, 'second', {}),
+                ('159919.SZ', 1, 'targeted', {'keyWord': '2026年中期报告'})):
+            parameters = dict(codes=code, functionpara=filtering, beginrDate='2026-07-01', endrDate='2026-09-30',
+                              outputpara=','.join(field + ':Y' for field in IFIND_REPORT_FIELDS))
+            rows = [dict(thscode=code, secName='合成样本基金', reportDate='2026-07-21',
+                         ctime='2026-07-21T09:00:00+08:00',
+                         reportTitle='合成样本' + str(i) + ('2026年中期报告' if filtering else '公告'),
+                         pdfURL=f'https://www.sse.com.cn/{prefix}-{i}.pdf', seq=f'{prefix}-{i}')
+                    for i in range(count)]
+            task['source_records'].append(snapshot_record(
+                task, 'ifind', 'report_query', parameters, dict(errorcode=0, tables=rows)))
+        original = copy.deepcopy(task)
         byid={r['id']:r.get('parameters',{}).get('codes') for r in task['source_records']}
         old=filing_candidate_choices(task)
         self.assertEqual(Counter(byid[p['catalog_id']] for p in old['selections']),{'510300.SH':64})
@@ -80,7 +100,8 @@ class FilingCandidateDistributionTests(unittest.TestCase):
         self.assertEqual(choices['coverage']['choice_limit'],64)
         self.assertEqual(choices['coverage']['inspection_limit'],256)
         self.assertEqual(task['status'],'失败')
-        self.assertEqual(path.read_bytes(),original)
+        self.assertEqual(task, original)
+        self.assertFalse(choices['automatic_download'])
 
     def test_distribution_policy_is_bound_and_no_fixture_upgrade(self):
         with tempfile.TemporaryDirectory() as folder:

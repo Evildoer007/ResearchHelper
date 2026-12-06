@@ -6,6 +6,7 @@ import re
 from .contracts import fingerprint
 from .financial_data import UNIT_FACTORS
 from .planning import input_fingerprint
+from .publication_content import rmb_amount_readings
 from .stock_quality import (ADJUSTED, ASSET_LOSS, CASH, CASH_IN, CASH_OUT, CELL_KIND, CORE_FIELDS, COST,
                             INCOME_TAX, LABELS, MINORITY_PROFIT, POLICY, PRETAX, PROFIT, PURCHASE_PAYMENTS,
                             QUALITY_BRIDGE_VERSION, RECEIPTS, REVENUE, STRATEGY_POLICY, resolved_study_scope,
@@ -20,8 +21,9 @@ def _digits(value, places=2):
 
 
 def _amount(value, scale):
-    amount = Decimal(value) * UNIT_FACTORS[scale] / UNIT_FACTORS['亿元']
-    return ('负' if amount < 0 else '') + _digits(abs(amount), 1) + '亿元'
+    yuan = Decimal(value) * UNIT_FACTORS[scale]
+    reading, = rmb_amount_readings(abs(yuan))
+    return ('负' if yuan < 0 else '') + reading
 
 
 def _movement(value, unit='%'):
@@ -94,9 +96,7 @@ def _earnings_strategy(bridge, pairs, margin, rates):
 
 
 def _driver_amount(value, scale):
-    yuan = abs(Decimal(value)) * UNIT_FACTORS[scale]
-    unit = '亿元' if yuan >= 100_000_000 else '万元' if yuan >= 10_000 else '元'
-    return _digits(yuan / UNIT_FACTORS[unit], 1) + unit
+    return _amount(abs(Decimal(value)), scale)
 
 
 def _amount_change(value, scale):
@@ -120,7 +120,7 @@ def _contributions(effects, names, scale):
                     for name in names)
 
 
-def _gross_argument(scale_change, rate_change, revenue, prior_margin, current_margin):
+def _gross_argument(scale_change, rate_change, revenue, prior_margin, current_margin, client_conditions):
     scale = scale_change['unit'].removeprefix('人民币')
     scale_effect, rate_effect = Decimal(scale_change['exact']), Decimal(rate_change['exact'])
     net = scale_effect + rate_effect
@@ -151,8 +151,13 @@ def _gross_argument(scale_change, rate_change, revenue, prior_margin, current_ma
              if same and same[0] == '收入规模变化' else
              '判断毛利变化能否延续，需结合后续收入规模，检验毛利率变化是当期波动还是经营结构发生改变。')
     sensitivity = Decimal(revenue['raw_value']) * Decimal('0.001')
-    detail = (f'按当期收入测算，毛利率每变动0.1个百分点，对应约{_driver_amount(sensitivity, scale)}毛利。'
-              '若有可比的分部收入和毛利，可进一步区分变化来自业务组合，还是同一业务的毛利率。')
+    detail = f'按当期收入测算，毛利率每变动0.1个百分点，对应约{_driver_amount(sensitivity, scale)}毛利。'
+    if client_conditions and rate_effect:
+        check += ('若各品类毛利率稳定而收入占比改变，优先检验产品组合的影响。'
+                  '若占比稳定而品类毛利率变动，应追踪品类售价与单位成本。')
+        detail += '产品组合归因还需两期同口径的分品类收入和营业成本。'
+    else:
+        detail += '若有可比的分部收入和毛利，可进一步区分变化来自业务组合，还是同一业务的毛利率。'
     return title, analysis + observation + check, detail
 
 
@@ -235,7 +240,7 @@ _CASH_VALIDATION = {
 }
 
 
-def _cash_driver_argument(pairs, changes, receipts):
+def _cash_driver_argument(pairs, changes, receipts, *, comparison_rates=None):
     if not all(changes[field] for field in (CASH, CASH_IN, CASH_OUT)):
         return None
     fields = (CASH, CASH_IN, CASH_OUT)
@@ -269,8 +274,16 @@ def _cash_driver_argument(pairs, changes, receipts):
     analysis = f'经营净现金流{_amount_change(net, scale)}，{_contributions(effects, cited, scale)}。'
     checks = list(dict.fromkeys([main or offsets[0],
                                 *[name for name in cited if name in ('销售收现', '采购付款')]]))[:2]
-    analysis += ''.join(_CASH_VALIDATION[name] for name in checks)
+    lagging_receipts = (comparison_rates is not None and RECEIPTS in comparison_rates and REVENUE in comparison_rates
+                        and comparison_rates[RECEIPTS] < comparison_rates[REVENUE] and '销售收现' in checks)
+    analysis += ''.join(_CASH_VALIDATION[name] for name in checks if name != '销售收现' or not lagging_receipts)
+    if lagging_receipts:
+        analysis += (f'销售收现同比{_movement(comparison_rates[RECEIPTS])}，营收同比{_movement(comparison_rates[REVENUE])}。'
+                     '若下期销售收现增速追上营收且应收周转稳定，更符合跨期结算。'
+                     '若回款继续落后、周转放缓且长账龄应收占比上升，则回收压力加大。')
     detail = '按同一合并现金流量表，将两期经营流入和流出的差额分解到已取得的收付款分项。'
+    if lagging_receipts:
+        detail += '销售收现包含以前期间的回款，还需按相同报告窗口核对应收账款周转和账龄。'
     scenario = next((name for name in ('采购付款', '销售收现') if name in cited and effects[name]), None)
     if scenario:
         current = Decimal(pairs[CASH][-1]['raw_value'])
@@ -291,7 +304,8 @@ def stock_quality_readout(task, facts, calculations):
     driven = question_driven_arguments(task)
     focus = scope.get('focus', 'operating')
     detailed = task.get(POLICY) == QUALITY_BRIDGE_VERSION
-    outcome_copy = task.get(PUBLICATION_POLICY) == 1
+    outcome_copy = task.get(PUBLICATION_POLICY) in (1, 2)
+    client_conditions = task.get(PUBLICATION_POLICY) == 2
     strategy = task.get(STRATEGY_POLICY) == 1
     calculations = list(calculations)
 
@@ -308,7 +322,14 @@ def stock_quality_readout(task, facts, calculations):
         prior, current = pairs[field]
         if change := rates[field]:
             return f'{LABELS[field]}为{amount(current)}，同比{_movement(Decimal(change["exact"]))}'
-        return f'{LABELS[field]}由上年同期的{amount(prior)}变动至{amount(current)}'
+        previous_yuan, current_yuan = (Decimal(row['raw_value']) * UNIT_FACTORS[row['raw_unit']]
+                                      for row in (prior, current))
+        previous_amount, current_amount = rmb_amount_readings(previous_yuan, current_yuan)
+        if field in (PROFIT, ADJUSTED) and previous_yuan < 0 < current_yuan:
+            return f'{LABELS[field]}由上年同期亏损{previous_amount.removeprefix("-")}转为盈利{current_amount}'
+        previous_amount = previous_amount.replace('-', '负', 1)
+        current_amount = current_amount.replace('-', '负', 1)
+        return f'{LABELS[field]}由上年同期的{previous_amount}变动至{current_amount}'
 
     rates = {field: paired(field) for field in pairs}
     change = {field: paired(field, 'raw_difference_v1') for field in
@@ -346,7 +367,7 @@ def stock_quality_readout(task, facts, calculations):
                 margin_sentence = ('毛利率变化使毛利' + _change_amount(margin) + '。'
                                    if margin_effect else '同期毛利率持平。')
                 if driven:
-                    title, analysis, detail = _gross_argument(scale, margin, pairs[REVENUE][-1], before, current)
+                    title, analysis, detail = _gross_argument(scale, margin, pairs[REVENUE][-1], before, current, client_conditions)
                 elif revenue_contracted:
                     comparison = ('毛利率回升缓和了收入收缩对毛利的影响。' if margin_effect > 0 else
                                   '毛利率下滑加重了收入收缩对毛利的影响。' if margin_effect < 0 else '')
@@ -419,6 +440,11 @@ def stock_quality_readout(task, facts, calculations):
                           '剔除汇率影响后的分部利润率。若分部利润率稳定且利润变动主要来自外汇净损益，'
                           '盈利分化可更多由汇率因素解释。若汇率扰动减弱后分部利润率仍下行，'
                           '应下调主营盈利修复的判断。')
+                if client_conditions:
+                    analysis += ('若剔除外汇影响后分部利润率稳定，汇率因素的解释更有依据。'
+                                 '若汇率扰动减弱后分部利润率仍下行，应下调对主营盈利的判断。')
+                    detail = ('还需核对同一期间汇兑损益与对冲收益的净额，以及剔除汇率影响后的分部利润率，'
+                              '才能衡量外汇净损益对盈利变化的贡献。')
         chart = focus == 'operating' and all(rates.get(field) for field in CORE_FIELDS)
         profit_refs = list(CORE_FIELDS) if chart else list(profit_fields)
         if adjusted_margin and REVENUE not in profit_refs:
@@ -490,12 +516,15 @@ def stock_quality_readout(task, facts, calculations):
                           '回款持续落后且应收周转放缓、长账龄应收占比上升，则指向现金回收压力。')
         receipt_change = paired(RECEIPTS, 'raw_difference_v1')
         if strategy and driven:
-            cash_argument = _cash_driver_argument(pairs, change, receipt_change)
+            cash_argument = _cash_driver_argument(pairs, change, receipt_change,
+                                                  comparison_rates=rates_exact if client_conditions else None)
             if cash_argument:
                 cash_strategy = True
                 title, analysis, detail, use_receipts, use_purchase = cash_argument
                 if use_receipts:
                     used.append(receipt_change)
+                    if client_conditions and REVENUE in rates:
+                        used.append(rates[REVENUE])
                 if use_purchase:
                     cash_fields.append(PURCHASE_PAYMENTS)
                     used.append(change[PURCHASE_PAYMENTS])
@@ -533,9 +562,9 @@ def stock_quality_readout(task, facts, calculations):
     name = scope['name']
     if gaps:
         judgment = '可比指标覆盖不全'
-        observed = '，'.join(LABELS[field] + '同比' + _movement(rates_exact[field])
-                            for field in required if field in rates_exact)
-        conclusion = (observed + '。' if observed else '') + '、'.join(missing) + '暂无两期可比读数。'
+        observed = [LABELS[field] + '同比' + _movement(rates_exact[field]) if field in rates_exact else pair_sentence(field)
+                    for field in required if field in pairs]
+        conclusion = '。'.join(observed) + '。' if observed else '、'.join(missing) + '暂无两期可比读数。'
     elif focus != 'operating':
         field = PROFIT if focus == 'earnings' else CASH
         argument = earnings_strategy if focus == 'earnings' else cash_strategy

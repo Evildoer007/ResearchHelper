@@ -1,17 +1,24 @@
 """Versioned accounting guidance is not financial evidence or approval."""
 import copy
 import hashlib
-import json
+import unicodedata
+
+import pdfplumber
 import unittest
 
 from tests import ROOT
+from tests.argument_review_fixture import financial_review_fixture
+from tests.test_argument_support_workflow import assessed
+from researchhelper import argument_support
+from researchhelper.reports import calculation_notation, compose
+from tests.financial_presentation_fixture import load_review_task
+from tests.test_financial_value_reference import archived_financial_original
 from researchhelper.argument_support import review_messages, review_request
 from researchhelper.contracts import ContractError, canonical, fingerprint
-from researchhelper.knowledge import ENTRIES, RETAINED_VERSIONS, ResearchKnowledge, extraction_guidance
+from researchhelper.knowledge import RETAINED_VERSIONS, ResearchKnowledge, extraction_guidance
 from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import analysis_contract
 
-STUDY = ROOT/'result/acceptance/one-sentence-research-jqgawvhc'
 PRIOR = {
     ('rh_k_cash_profit', 1): 'f650751afc1c63ca533fd94535bdb83db510ea0b935bef8ea57018f2f9f5425c',
     ('rh_k_net_margin', 1): '438ae50e5d0709f92f869544c5fcab82fd2b879a51d0f8d65c7f46acd1260e35',
@@ -22,22 +29,22 @@ PRIOR = {
 
 
 class CashflowReasoningRevisionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.review_task = load_review_task()
+        cls.v3_package = archived_financial_original()[0]['task']['knowledge']
+
     def setUp(self):
         self.authority = ResearchKnowledge()
         self.package = self.authority.read('个股', '盈利质量及经营现金流与净利润',
             methods=('net_profit_margin_v1', 'operating_cash_profit_ratio_v1'))
-        self.old_raw = (STUDY/'task.json').read_bytes()
-        self.old = json.loads(self.old_raw)
-
-    def tearDown(self):
-        self.assertEqual((STUDY/'task.json').read_bytes(), self.old_raw)
 
     def test_all_published_prior_versions_are_byte_identical(self):
         for key, expected in PRIOR.items():
             with self.subTest(key=key):
                 self.assertEqual(fingerprint(RETAINED_VERSIONS[key]), expected)
-        self.authority.validate_package(self.old['knowledge'])
-        self.assertEqual(self.old['knowledge']['index']['rh_k_cash_profit'], 1)
+        self.authority.validate_package(self.v3_package)
+        self.assertEqual(self.v3_package['index']['rh_k_cash_profit'], 2)
 
     def test_current_methods_resolve_one_coherent_dependency_revision(self):
         self.authority.validate_package(self.package)
@@ -45,11 +52,11 @@ class CashflowReasoningRevisionTests(unittest.TestCase):
         self.assertEqual(len(self.package['entries']), len(self.package['index']))
         for method, ident in (('net_profit_margin_v1','rh_k_net_margin'),
                               ('operating_cash_profit_ratio_v1','rh_k_cash_profit_ratio')):
-            current = next(entry for entry in self.package['entries'] if entry['id'] == ident)
+            current = next(entry for entry in self.v3_package['entries'] if entry['id'] == ident)
             prior = copy.deepcopy(RETAINED_VERSIONS[(ident, 2)])
             self.assertEqual(current['version'], 3)
-            self.assertEqual(self.authority.method_binding(self.package, method)['knowledge_version'], 3)
-            self.assertEqual(self.authority.method_binding(self.package, method)['amount_units'],
+            self.assertEqual(self.authority.method_binding(self.v3_package, method)['knowledge_version'], 3)
+            self.assertEqual(self.authority.method_binding(self.v3_package, method)['amount_units'],
                              ['元','万元','百万元'])
             for key in ('version','previous_version','revision_reason','dependencies'):
                 prior.pop(key)
@@ -57,6 +64,10 @@ class CashflowReasoningRevisionTests(unittest.TestCase):
                         if key not in ('version','previous_version','revision_reason','dependencies')}
             self.assertEqual(compared, prior)
             self.assertEqual(current['dependencies'][0]['version'], 2)
+            latest = self.authority.method_binding(self.package, method)
+            self.assertEqual(latest['knowledge_version'], 4)
+            self.assertEqual(latest['amount_units'], ['元','千元','万元','百万元','千万元','亿元'])
+            self.assertEqual(RETAINED_VERSIONS[(ident, 4)]['dependencies'], current['dependencies'])
 
     def test_knowledge_tampering_is_rejected_not_auto_adopted(self):
         modified = copy.deepcopy(self.package)
@@ -66,9 +77,8 @@ class CashflowReasoningRevisionTests(unittest.TestCase):
             self.authority.validate_package(modified)
 
     def test_source_reading_receives_locked_checks_but_not_facts(self):
-        task = copy.deepcopy(self.old)
-        task['knowledge'] = copy.deepcopy(self.package)
-        task['input_hash'] = input_fingerprint(task)
+        task = self.review_task
+        self.assertEqual(input_fingerprint(task), task['input_hash'])
         before = canonical(task)
         guidance = extraction_guidance(task)
         mechanism = next(item for item in guidance['entries'] if item['id']=='rh_k_cash_profit')
@@ -81,15 +91,14 @@ class CashflowReasoningRevisionTests(unittest.TestCase):
         self.assertNotIn('70,690', canonical(guidance))
 
     def test_independent_reviewer_receives_same_complete_locked_mechanism(self):
-        task = copy.deepcopy(self.old)
-        task['knowledge'] = copy.deepcopy(self.package)
-        task['input_hash'] = input_fingerprint(task)
+        task = self.review_task
+        self.assertEqual(input_fingerprint(task), task['input_hash'])
         before = canonical(task)
         # A real retained proposal is required; an empty body must remain
         # invalid rather than weakening the review boundary for this test.
-        proposal = copy.deepcopy(self.old['argument_support_reviews'][-1]['proposal'])
+        proposal = copy.deepcopy(task['argument_support_reviews'][-1]['proposal'])
         request = review_request(task, proposal)
-        self.assertEqual(request['knowledge'], self.package['entries'])
+        self.assertEqual(request['knowledge'], task['knowledge']['entries'])
         mechanism = next(item for item in request['knowledge'] if item['id']=='rh_k_cash_profit')
         self.assertEqual(mechanism, RETAINED_VERSIONS[('rh_k_cash_profit', 2)])
         self.assertTrue(mechanism['reasoning_checks'])
@@ -103,9 +112,8 @@ class CashflowReasoningRevisionTests(unittest.TestCase):
         self.assertNotIn('rh_k_cash_profit_ratio',package['index'])
 
     def test_analysis_contract_projects_exact_locked_checks_without_new_obligations(self):
-        task = copy.deepcopy(self.old)
-        task['knowledge'] = copy.deepcopy(self.package)
-        task['input_hash'] = input_fingerprint(task)
+        task = self.review_task
+        self.assertEqual(input_fingerprint(task), task['input_hash'])
         before = canonical(task)
         contract = analysis_contract(task)
         guide = contract['client_writing']['knowledge_checks']
@@ -119,9 +127,17 @@ class CashflowReasoningRevisionTests(unittest.TestCase):
         self.assertEqual(canonical(task),before)
 
     def test_legacy_analysis_does_not_silently_gain_new_knowledge_checks(self):
-        before = canonical(self.old)
-        self.assertNotIn('knowledge_checks',analysis_contract(self.old)['client_writing'])
-        self.assertEqual(canonical(self.old),before)
+        # A version-locked compatibility control using the published entries.
+        # No prior study, financial conclusions or approvals are imported.
+        task = copy.deepcopy(archived_financial_original()[0]['task'])
+        versions = [('rh_k_fact', 1), ('rh_k_cash_profit', 1), ('rh_k_net_margin', 2), ('rh_k_cash_profit_ratio', 2)]
+        task['knowledge'] = dict(entries=[copy.deepcopy(RETAINED_VERSIONS[key]) for key in versions],
+                                 index=dict(versions))
+        self.authority.validate_package(task['knowledge'])
+        task['input_hash'] = input_fingerprint(task)
+        before = canonical(task)
+        self.assertNotIn('knowledge_checks', analysis_contract(task)['client_writing'])
+        self.assertEqual(canonical(task), before)
 
     def test_concept_references_do_not_claim_first_publication(self):
         entry = RETAINED_VERSIONS[('rh_k_cash_profit', 2)]
@@ -133,14 +149,45 @@ class CashflowReasoningRevisionTests(unittest.TestCase):
         self.assertNotIn('implementation', entry)
 
     def test_math_layout_success_does_not_override_semantic_rejection(self):
-        review = json.loads((STUDY/'independent-semantic-review.json').read_text())
-        self.assertFalse(review['report_accepted'])
-        self.assertFalse(review['financial_quality_accepted'])
-        self.assertFalse(review['study_reopened'])
-        self.assertEqual(len(review['findings']), 3)
-        self.assertTrue(review['other_scoped_evidence']['math_pdf_layout_scope_passed'])
-        for name, expected in review['protected_sha256'].items():
-            self.assertEqual(hashlib.sha256((STUDY/name).read_bytes()).hexdigest(), expected)
-        self.assertEqual(self.old['status'], '已完成')
-        self.assertTrue(self.old['argument_support_reviews'][-1]['result']['supported'])
+        task, content = financial_review_fixture()
+        self.assertEqual(task['status'], '已完成')
+        formulas = [calculation_notation(row)[1] for row in content['calculations']]
+        self.assertEqual(len(formulas), 2)
+        # Offline Chromium print of the two registered formulas. The page includes
+        # the digest of the original MathML so both operands and layout are bound.
+        sample = ROOT / 'tests/fixtures/synthetic-cashflow-formulas.pdf'
+        original_sha = hashlib.sha256(sample.read_bytes()).hexdigest()
+        self.assertEqual(original_sha, '9c752bac7098c16fbf8a4563dbcc5242d5f9747eaa68ad17bad6ce3f5bdff05e')
+        with pdfplumber.open(sample) as pdf:
+            page, = pdf.pages
+            words = page.extract_words()
+        self.assertIn(fingerprint(formulas), [w['text'] for w in words])
+        tokens = {}
+        for w in words:
+            tokens.setdefault(unicodedata.normalize('NFKC', w['text']), []).append(w)
+        self.assertEqual(len(tokens['NP']), 2)
+        self.assertEqual(len(tokens['100%']), 2)
+        for numerator, denominator in ((tokens['NP'][0], tokens['R'][0]), (tokens['CFO'][0], tokens['NP'][1])):
+            self.assertLess(numerator['bottom'], denominator['top'])
+            self.assertLess(max(numerator['x0'], denominator['x0']), min(numerator['x1'], denominator['x1']))
 
+        # Same finished synthetic financial task, three explicitly simulated
+        # adverse findings. Its original answers and calculations stay frozen.
+        task['argument_support_contract'] = argument_support.VERSION
+        proposal = task['host_result']
+        _, approved = assessed(task, proposal)
+        task['argument_support_reviews'] = [argument_support.make_record(task, proposal, approved, actor='host')]
+        self.assertTrue(approved['supported'])
+        self.assertEqual(len(compose(task)['calculations']), 2)
+        rejected = {'thesis:0.title', 'thesis:0.investment_meaning', 'thesis:0.limitation'}
+        wire, result = assessed(task, proposal, rejected)
+        findings = {r['target_id'] for r in wire['reviews'] if r['segments'][0]['verdict'] == 'insufficient'}
+        self.assertEqual(findings, rejected)
+        record = argument_support.make_record(task, proposal, result, actor='host')
+        task['argument_support_reviews'] = [record]
+        self.assertFalse(record['result']['supported'])
+        before = fingerprint(task)
+        with self.assertRaisesRegex(ContractError, '报告论点未通过当前依据的论证复核'):
+            compose(task)
+        self.assertEqual(fingerprint(task), before)
+        self.assertEqual(hashlib.sha256(sample.read_bytes()).hexdigest(), original_sha)

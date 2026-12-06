@@ -1,11 +1,13 @@
 """Readiness covers each method's source paths, never approves its numbers."""
 import copy
-import json
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from tests import ROOT, test_initial_acquisition_navigation as navigation
+from tests.legacy_replay_fixtures import ETF_CODE, etf_task, financial_task
+from tests.market_observation_fixtures import (ETF_CLOSES, append_simulated_ifind_response, etf_close_replay,
+                                              read_captures, retained_etf_nav)
 from researchhelper import acquisition
 from researchhelper.archive import ResearchArchive
 from researchhelper.engine import ResearchAgent
@@ -18,20 +20,22 @@ POLICY = 'method_source_coverage_version'
 
 class MethodSourceCoverageTests(unittest.TestCase):
     def setUp(self):
-        self.paths = [ROOT / 'result/acceptance' / ('one-sentence-research-' + name) / 'task.json'
-                      for name in ('vcehmtgd', '8bhoacvp', 'f6e_kjx1')]
-        self.originals = {path: path.read_bytes() for path in self.paths}
-        self.task = json.loads(self.originals[self.paths[0]])
+        capture = read_captures(ETF_CLOSES.read_bytes(), grouped=False)
+        self.task, price = etf_close_replay(capture)
+        nav = retained_etf_nav()
+        nav_record = append_simulated_ifind_response(self.task, nav['operation'], nav['parameters'], nav['snapshot'])
+        for source in (price, nav_record):
+            source['question_ids'] = ['q1']
+        self.task['questions'][0].update(question='核对510300.SH净值折溢价', method_needs=['etf_daily_nav_premium_v1'])
+        self.task.pop('registered_api_source_paths_version', None)
         self.task[POLICY] = 1
-        initial = self.task['reasoning_state']['plan']['proposed']['data_requests']
-        ids = {item['id'] for item in initial}
-        self.task['data_need_specs'] = copy.deepcopy(initial)
-        self.task['source_records'] = [source for source in self.task['source_records']
-            if ids.intersection(source.get('data_need_ids', []))]
 
-    def tearDown(self):
-        for path, original in self.originals.items():
-            self.assertEqual(path.read_bytes(), original)
+    def same_fund_original(self):
+        task = etf_task()
+        task['question'] = task['questions'][0]['question'] = f'核对{ETF_CODE}的报告期净值和价格。'
+        task.pop('registered_api_source_paths_version', None)
+        task[POLICY] = 1
+        return task
 
     def test_real_api_price_and_raw_nav_do_not_cover_the_nav_method(self):
         before = copy.deepcopy(self.task)
@@ -43,7 +47,7 @@ class MethodSourceCoverageTests(unittest.TestCase):
         self.assertEqual(self.task, before)
 
     def test_existing_same_fund_original_is_a_path_not_fact_or_method_approval(self):
-        task = json.loads(self.originals[self.paths[1]]); task[POLICY] = 1
+        task = self.same_fund_original()
         result = acquisition.initial_acquisition_coverage(task)
         self.assertTrue(result['ready'])
         self.assertFalse(result['pending_method_inputs'])
@@ -52,8 +56,8 @@ class MethodSourceCoverageTests(unittest.TestCase):
         self.assertFalse(task['calculations'])
 
     def test_wrong_fund_original_cannot_cover_requested_object(self):
-        task = json.loads(self.originals[self.paths[1]]); task[POLICY] = 1
-        task['question'] = task['question'].replace('588000.SH', '159901.SZ')
+        task = self.same_fund_original()
+        task['question'] = task['question'].replace(ETF_CODE, '159901.SZ')
         task['objects'] = ['159901.SZ']
         task['questions'][0]['question'] = task['question']
         result = acquisition.initial_acquisition_coverage(task)
@@ -62,7 +66,7 @@ class MethodSourceCoverageTests(unittest.TestCase):
         self.assertTrue(all(not item['original_source_ids'] for item in result['method_inputs']))
 
     def test_price_only_source_does_not_require_pdf(self):
-        self.task['questions'][0].update(question='研究159901.SZ的区间收盘价变化',
+        self.task['questions'][0].update(question='研究510300.SH的区间收盘价变化',
             method_needs=['observed_price_return_v1'], evidence_needs=['未复权收盘价格'])
         result = acquisition.initial_acquisition_coverage(self.task)
         self.assertTrue(result['ready'])
@@ -70,7 +74,8 @@ class MethodSourceCoverageTests(unittest.TestCase):
         self.assertTrue(all(not item['original_source_ids'] for item in result['method_inputs']))
 
     def test_financial_methods_need_a_numeric_and_accounting_source_path(self):
-        task = json.loads(self.originals[self.paths[2]]); task[POLICY] = 1
+        task = financial_task(both_ratios=True)
+        task[POLICY] = 1
         task.update(source_records=[], materials=[], evidence=[], data_need_specs=[])
         result = acquisition.initial_acquisition_coverage(task)
         self.assertFalse(result['ready'])
@@ -101,8 +106,8 @@ class MethodSourceCoverageTests(unittest.TestCase):
         self.assertTrue(all(not item['api_source_ids'] for item in result['method_inputs']))
 
     def test_dependency_sources_are_shared_only_when_the_dependency_is_declared(self):
-        task = json.loads(self.originals[self.paths[1]]); task[POLICY] = 1
-        task['questions'].append(dict(id='q2', question='取得588000.SH的原始资料', required=True,
+        task = self.same_fund_original()
+        task['questions'].append(dict(id='q2', question=f'取得{ETF_CODE}的原始资料', required=True,
                                      dependencies=[], method_needs=[], evidence_needs=[]))
         for source in task['source_records']:
             source['question_ids'] = ['q2']

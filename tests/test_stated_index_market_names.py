@@ -7,11 +7,12 @@ from lxml import html
 import pytest
 
 from core.session import Session
-from researchhelper.contracts import ContractError, charge
+from researchhelper.contracts import ContractError, charge, fingerprint
 from researchhelper.draft_sources import stated_window_requests
 from researchhelper.draft_workflow import direct_readout
 from researchhelper.evidence import declared_security_codes
 from researchhelper.market_calendar import NAMED_INDEX_MARKET_POLICY
+from researchhelper.publication_content import observation_presentation
 from researchhelper.report_designer import render_html
 from tests import ROOT
 from tests.market_observation_fixtures import INDEX_OHLC, read_captures, simulated_ifind_response
@@ -93,10 +94,42 @@ def test_named_index_points_share_the_ordinary_quote_and_report_paths(tmp_path, 
         for profile in ('standard', 'detailed'):
             page = html.document_fromstring(render_html(saved['content'], ROOT, profile=profile))
             body = page.xpath('//main')[0].text_content()
-            assert '沪深300' in body and '3,985.501' in body
-            assert bool(page.xpath('//*[@id="summary"]//a[contains(@class,"quantity-link")]'))
+            assert '沪深300' in body
+            readings = page.xpath('//*[@id="summary"]//a[contains(@class,"quantity-link")]/text()')
+            assert set(readings) == {format(value, ',') for _, _, value in expected}
+        if question == READING:
+            assert_legacy_point_reading(saved['content'])
     finally:
         agent.close_runtime()
+
+
+def assert_legacy_point_reading(content):
+    legacy = deepcopy(content)
+    draft = legacy['draft']
+    bindings = draft['quantity_links']['conclusion']
+    link, = bindings['links']
+    row, = draft['facts']
+    compact = observation_presentation(row)['value']
+    assert compact == '3,985.5'
+    start, end = link['start'], link['end']
+    draft['conclusion'] = draft['conclusion'][:start] + compact + draft['conclusion'][end:]
+    bindings['text_hash'] = fingerprint(draft['conclusion'])
+    link.update(original=compact, end=start + len(compact))
+    legacy.pop('content_hash')
+    legacy['content_hash'] = fingerprint(legacy)
+    frozen = fingerprint(legacy)
+    for profile in ('standard', 'detailed'):
+        page = html.document_fromstring(render_html(legacy, ROOT, profile=profile))
+        assert page.xpath('//*[@id="summary"]//a[contains(@class,"quantity-link")]/text()') == ['3,985.501']
+    assert fingerprint(legacy) == frozen
+
+    link['row_hash'] = 'missing-evidence'
+    legacy.pop('content_hash')
+    legacy['content_hash'] = fingerprint(legacy)
+    page = html.document_fromstring(render_html(legacy, ROOT))
+    summary = page.get_element_by_id('summary')
+    assert '3,985.5' in summary.text_content() and '3,985.501' not in summary.text_content()
+    assert not summary.xpath('.//a[contains(@class,"quantity-link")]')
 
 
 @pytest.mark.parametrize('question', [

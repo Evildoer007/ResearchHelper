@@ -681,7 +681,7 @@ class ResearchArchive:
         except (sqlite3.OperationalError, UnicodeDecodeError):
             return None
 
-    def delivery_history(self, task_id, *, version=None):
+    def delivery_history(self, task_id, *, version=None, include_reviews=False):
         """Read report identities and their annotations from one archive snapshot.
 
         Checkpoints and another task's corrections never enter this list. Full
@@ -699,6 +699,30 @@ class ResearchArchive:
                 "SELECT c.version,c.reason,c.created_at FROM corrections c "
                 "JOIN deliveries d ON c.task_id=d.task_id AND c.version=d.version "
                 + scope + " ORDER BY c.rowid", parameters).fetchall()
+            review_bases = {}
+            if include_reviews:
+                # The version list needs identities only. Decode a frozen task
+                # when the user actually opens its review.
+                review_bases = dict(db.execute("""
+                    SELECT d.version, prior.version FROM deliveries d
+                    JOIN versions v ON v.task_id=d.task_id AND v.version=d.version
+                    JOIN deliveries prior ON prior.task_id=d.task_id AND prior.version<d.version
+                """ + scope + """ AND CASE WHEN json_valid(v.body) THEN
+                    json_extract(v.body,'$.id')=d.task_id
+                    AND json_extract(v.body,'$.version')=d.version
+                    AND json_extract(v.body,'$.delivery.version')=d.version
+                    AND json_extract(v.body,'$.delivery.digest')=d.digest
+                    AND json_extract(v.body,'$.update_from.version')=prior.version
+                    AND json_extract(v.body,'$.update_from.digest')=prior.digest
+                    AND ((json_extract(v.body,'$.changes.task_id')=d.task_id
+                          AND json_extract(v.body,'$.changes.research_version')=d.version
+                          AND json_extract(v.body,'$.changes.prior_version')=prior.version
+                          AND json_extract(v.body,'$.changes.prior_digest')=prior.digest)
+                         OR (json_extract(v.body,'$.judgment_review_contract')=1
+                             AND (json_array_length(v.body,'$.judgment_reviews')>0
+                                  OR json_array_length(v.body,'$.judgment_review_pending')>0)))
+                    ELSE 0 END
+                """, parameters).fetchall())
             by_version = {}
             for edition, reason, created_at in notes:
                 by_version.setdefault(edition, []).append(dict(
@@ -710,6 +734,8 @@ class ResearchArchive:
                 title = title or self._legacy_delivery_title(db, row_id, task_id, edition, digest)
                 if title:
                     record['title'] = title
+                if edition in review_bases:
+                    record['review_from'] = review_bases[edition]
                 history.append(record)
             return history
 
@@ -779,15 +805,26 @@ class ResearchArchive:
                 from .lpr_readout import verified_lpr_answer
                 from .macro_readout import verified_macro_answer
                 from .stock_quality_readout import verified_stock_quality_answer
-                from .draft_readout import verified_etf_answer, verified_event_market_answer, verified_industry_answer
+                from .draft_readout import (verified_etf_answer, verified_event_market_answer, verified_financial_answer,
+                                            verified_fomc_answer, verified_industry_answer, verified_latest_nav_answer,
+                                            verified_market_close_answer)
 
                 question, = required
                 draft = task['draft_report']
+                if task.get('direct_financial_answer_version') == 1 and direct_query_complete:
+                    from .financial_sources import direct_financial_scope
+
+                    if direct_financial_scope(task):
+                        direct_query_complete = False
                 direct_study_complete = (question['status'] == '已回答'
                     and question.get('answer') == draft['conclusion']
                     and any(question.get(key) and question[key] == verify(task, draft) for key, verify in (
+                        ('financial_answer', verified_financial_answer),
                         ('industry_answer', verified_industry_answer), ('etf_answer', verified_etf_answer),
                         ('event_market_answer', verified_event_market_answer),
+                        ('fomc_answer', verified_fomc_answer),
+                        ('market_close_answer', verified_market_close_answer),
+                        ('latest_nav_answer', verified_latest_nav_answer),
                         ('industry_chain_answer', verified_chain_answer),
                         ('macro_demand_answer', verified_macro_answer),
                         ('lpr_answer', verified_lpr_answer),

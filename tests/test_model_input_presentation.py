@@ -1,16 +1,36 @@
 """Independent, offline lossless-model-input checks; no existing study rerun."""
+import base64
 import copy
 import gzip
 import hashlib
 import json
+import sqlite3
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 from tests import ROOT
+from researchhelper.archive_codec import decode_body
 from researchhelper.contracts import ContractError, canonical
 from researchhelper.engine import ResearchAgent
 from researchhelper.model_presentation import GUIDE, present, restore
 from researchhelper.reasoning import MAX_CONTEXT_CHARACTERS
+
+
+INDEX_TASK = ROOT / 'tests/fixtures/index-analysis-task.json.gz'
+INDEX_TASK_SHA256 = '0af2e4c187031ae2b02beb05a669dab272de315ac1ebc5125121227c2f26f1fb'
+
+
+def retained_index_task():
+    raw = INDEX_TASK.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != INDEX_TASK_SHA256:
+        raise AssertionError('Retained public index fixture changed')
+    packed = json.loads(gzip.decompress(raw))
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('CREATE TABLE archive_values(id TEXT PRIMARY KEY, byte_count INTEGER, compressed BLOB)')
+        db.executemany('INSERT INTO archive_values VALUES (?,?,?)',
+            [(ident, count, base64.b64decode(value, validate=True)) for ident, count, value in packed['values']])
+        return decode_body(db, canonical(packed['body']))
 
 
 class ModelInputPresentationTests(unittest.TestCase):
@@ -54,13 +74,7 @@ class ModelInputPresentationTests(unittest.TestCase):
                              shared=[{'$rh_ref': 0}], payload={'$rh_ref': index}))
 
     def test_actual_index_payload_keeps_every_row_and_fits_existing_limit(self):
-        path = ROOT / 'result/acceptance/one-sentence-research-jftzzkjp/task.json'
-        if not path.exists(): path = path.with_suffix('.json.gz')
-        from maintenance.compact_acceptance import digest as file_digest
-        compressed = path.suffix == '.gz'
-        digest = file_digest(path, compressed=compressed)
-        with (gzip.open(path, 'rt', encoding='utf-8') if compressed else path.open()) as incoming:
-            task = json.load(incoming)
+        task = retained_index_task()
         agent = ResearchAgent.__new__(ResearchAgent)
         captured = {}
         class Captured(Exception): pass
@@ -122,7 +136,7 @@ class ModelInputPresentationTests(unittest.TestCase):
             original = original_facts[aliases[fact['basis_ref']].split(':', 1)[1]]
             for field in ('text', 'period', 'unit', 'value', 'raw_value', 'source_check', 'applicability_check'):
                 self.assertEqual(fact.get(field), original.get(field))
-        self.assertEqual(file_digest(path, compressed=compressed), digest)
+        self.assertEqual(hashlib.sha256(INDEX_TASK.read_bytes()).hexdigest(), INDEX_TASK_SHA256)
         print('Index input characters:', len(canonical(captured)), '->', len(canonical(encoded)),
               'provider schema:', schema_size, 'review input:', len(reviewed[1]['content']))
 

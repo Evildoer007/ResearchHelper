@@ -1,7 +1,9 @@
 """Direct market Q&A through the shared App/Skill acquisition and export path."""
 from collections import Counter
 from copy import deepcopy
+import json
 import socket
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 import pytest
@@ -13,6 +15,7 @@ from researchhelper.draft_workflow import direct_readout
 from researchhelper.evidence import validate_source_request
 from researchhelper.intraday_quotes import MINUTE, REALTIME, question_request
 from researchhelper.market_calendar import FUNCTION
+from researchhelper.settings import DataSettings
 from tests.market_observation_fixtures import simulated_ifind_response
 
 
@@ -20,6 +23,102 @@ CODE = '600519.SH'
 DAYS = ['2026-10-20', '2026-10-21', '2026-10-22']
 TIMES = ['2026-10-20 09:30', '2026-10-20 09:31', '2026-10-20 09:35']
 DAILY = 'cmd_history_quotation'
+
+
+@pytest.mark.parametrize('first_failure,settings_change,expects_quote', [
+    (401, 'replace_access', True),
+    (401, 'save_same_access', False),
+    (403, 'replace_access', False),
+    ('unknown', 'replace_access', False),
+    ('refresh_401', 'replace_refresh', True),
+    ('refresh_401', 'replace_unused_access', False),
+    (401, 'exhausted_budget', False),
+    ('local_missing', 'replace_access', True),
+])
+def test_explicit_resume_uses_corrected_ifind_credentials(tmp_path, first_failure, settings_change, expects_quote):
+    setup = Session(tmp_path)
+    store = setup.archive.root
+    setup.agent.close_runtime()
+    settings = DataSettings(store)
+    access = 'fixture-original-access'
+    refresh = 'fixture-original-refresh'
+    refresh_failed = first_failure == 'refresh_401'
+    local_missing = first_failure == 'local_missing'
+    old = {} if local_missing else {'access_token': access}
+    if refresh_failed:
+        old['refresh_token'] = refresh
+    settings.save({'ifind': old})
+    first = Session(tmp_path, allow_network=True)
+    limits = {'data_requests': 1} if settings_change == 'exhausted_budget' else None
+    task = first.create(f'查询{CODE}在{DAYS[0]}的收盘价，仅用iFinD。', limits=limits)
+    ident = task['id']
+    attempts = []
+
+    def reject(task, request, timeout, event):
+        attempts.append(event['operation'])
+        first.cancel(ident)
+        if first_failure == 'unknown':
+            event.update(status='传输结果未知', network_request_started=True)
+            raise ContractError('测试传输结果未知')
+        raise HTTPError(request.full_url, 401 if refresh_failed else first_failure, 'fixture', {}, None)
+
+    checkpoint = first.agent._save_model_checkpoint
+
+    def interrupt_before_dispatch(task):
+        checkpoint(task)
+        if local_missing and any(attempt.get('failure_code') == 'ifind_credentials_unavailable'
+                                 for attempt in task.get('source_attempts', {}).values()):
+            first.cancel(ident)
+
+    with (patch.object(first.agent.collector, '_http_json', side_effect=reject),
+          patch.object(first.agent, '_save_model_checkpoint', side_effect=interrupt_before_dispatch)):
+        first.draft(ident)
+    original = first.status(ident)
+    first.agent.close_runtime()
+    assert original['status'] == '已取消'
+    prior_requests = 0 if local_missing else 1
+    assert original['ledger']['used']['data_requests'] == prior_requests
+    first_operation = 'get_access_token' if refresh_failed else DAILY
+    assert attempts == ([] if local_missing else [first_operation])
+    credentials = ({'refresh_token': 'fixture-replacement-refresh'} if settings_change == 'replace_refresh'
+                   else {'access_token': access if settings_change == 'save_same_access' else 'fixture-replacement-access'})
+    settings.save({'ifind': credentials})
+    fresh = Session(tmp_path, allow_network=True)
+    replayed = []
+
+    def respond(task, request, timeout, event):
+        replayed.append(event['operation'])
+        event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
+        if event['operation'] == 'get_access_token':
+            assert request.get_header('Refresh_token') == credentials['refresh_token']
+            return {'errorcode': 0, 'data': {'access_token': 'fixture-current-access'}}
+        assert request.get_header('Access_token') == ('fixture-current-access' if refresh_failed else credentials['access_token'])
+        if event['operation'] == 'get_trade_dates':
+            return {'errorcode': 0, 'tables': {'time': [DAYS[0]]}}
+        assert event['operation'] == DAILY
+        return {'errorcode': 0, 'tables': [{'thscode': CODE, 'time': [DAYS[0]], 'table': {'close': [1234.56]}}]}
+
+    with patch.object(fresh.agent.collector, '_http_json', side_effect=respond):
+        recovered = fresh.resume(ident)
+    assert recovered['version'] == original['version'] == 1
+    assert recovered['batch'] == original['batch'] + 1
+    assert recovered['cutoff'] == original['cutoff']
+    assert recovered['ledger']['used']['model_calls'] == 0
+    assert recovered['ledger']['dispatches'][:prior_requests] == original['ledger']['dispatches']
+    assert recovered['ledger']['used']['data_requests'] == prior_requests + len(replayed)
+    if expects_quote:
+        assert replayed == (['get_access_token'] if refresh_failed else []) + [DAILY, 'get_trade_dates']
+        assert recovered['delivery']
+        assert [row['raw_value'] for row in recovered['draft_report']['facts']] == [1234.56]
+        reason = '配置iFinD凭据后恢复' if local_missing else '更换iFinD凭据后恢复'
+        assert any(reason in row['recovery_reason'] for row in recovered['source_attempts'].values())
+        for profile in ('standard', 'detailed'):
+            assert '1,234.56' in fresh.export(ident, profile=profile).read_text()
+    else:
+        assert not replayed
+        assert not recovered['source_records']
+    assert 'fixture-' not in json.dumps(recovered, ensure_ascii=False)
+    fresh.agent.close_runtime()
 
 
 @pytest.fixture

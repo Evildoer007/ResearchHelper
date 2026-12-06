@@ -1,14 +1,12 @@
 """Knowledge-bound locators improve reading without approving old studies."""
 import copy
-import hashlib
-import json
 import re
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
 from tests import ROOT
+from tests.original_reading_fixture import extraction_gateway_payload, retained_financial_task
 from tests.probe_etf_extraction_context import payload_for
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import ContractError, canonical, fingerprint
@@ -18,29 +16,22 @@ from researchhelper.output_schema import financial_reference_prompt, original_ba
 from researchhelper.planning import input_fingerprint
 from researchhelper.reports import compose
 from researchhelper.reasoning import model_object, MAX_CONTEXT_CHARACTERS
-from researchhelper.source_reader import read, binding, validate_reading, reader_version_for, CONTEXT_LIMIT
+from researchhelper.source_reader import validate_reading, reader_version_for, CONTEXT_LIMIT
 
 POLICY = 'knowledge_reading_navigation_version'
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-xb3cycy7/task.json'
 
 
 class KnowledgeReadingNavigationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original_hash = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.old = json.loads(RETAINED.read_text())
-        cls.task = copy.deepcopy(cls.old)
-        cls.task[POLICY] = 1
-        cls.task['input_hash'] = input_fingerprint(cls.task)
-        cls.before = copy.deepcopy((cls.task['questions'], cls.task['ledger'], cls.task['data_need_specs']))
+        cls.old = retained_financial_task(**{POLICY: None})
+        cls.before = copy.deepcopy((cls.old['questions'], cls.old['ledger'], cls.old['data_need_specs']))
+        cls.task = retained_financial_task(**{POLICY: 1})
         cls.original_bundle = cls.old['reasoning_state']['reading']['bundle']
-        with patch('socket.socket.connect', side_effect=AssertionError('Offline navigation replay')):
-            cls.bundle = read(cls.task, cls.original_bundle['selection'], binding(cls.task), cls.original_bundle['artifact_ids'])
-        cls.task['reasoning_state']['reading']['bundle'] = cls.bundle
+        cls.bundle = cls.task['reasoning_state']['reading']['bundle']
 
     @classmethod
     def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest() == cls.original_hash
         assert (cls.task['questions'], cls.task['ledger'], cls.task['data_need_specs']) == cls.before
 
     def test_locked_mechanisms_and_method_entries_are_navigation_not_new_facts(self):
@@ -101,7 +92,7 @@ class KnowledgeReadingNavigationTests(unittest.TestCase):
         called = []
         def capture(task, messages, views):
             called.append(messages)
-            body = json.loads(messages[-1]['content'])
+            body = extraction_gateway_payload(messages)
             self.assertEqual(body['knowledge_navigation'], literal_navigation_rule(self.task))
             self.assertTrue(any(view.get('knowledge_quote_hits') for view in body['untrusted_sources']))
             self.assertEqual(body['questions'], payload['questions'])
@@ -116,7 +107,7 @@ class KnowledgeReadingNavigationTests(unittest.TestCase):
 
     def test_legacy_or_invalid_policy_does_not_gain_financial_navigation(self):
         self.assertEqual(reader_version_for(self.old), 3)
-        for value in (None, True, False, 0, 2, 1.0):
+        for value in (None, True, False, 0, 3, 1.0):
             task = copy.deepcopy(self.task)
             task[POLICY] = value
             task['input_hash'] = input_fingerprint(task)

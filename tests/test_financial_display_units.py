@@ -70,12 +70,65 @@ class FinancialDisplayUnitTests(unittest.TestCase):
         self.assertIn('470.31亿元', page)
         self.assertIn('602.17亿元', page)
         self.assertIn('原值：276,916,580千元', page)
-        self.assertIn('图示单位亿元', page)
+        from lxml import html
+        tree = html.document_fromstring(page)
+        amounts = {row.get('data-raw-value'): row.text_content() for row in
+                   tree.xpath('//figure[@data-presentation="inline"]//*[@data-raw-value]')}
+        self.assertIn('2,769.17亿元', amounts['276916580'])
+        self.assertIn('470.31亿元', amounts['47030638'])
+        self.assertIn('602.17亿元', amounts['60216851'])
         self.assertNotIn('<details', page)
         target = os.environ.get('RESEARCHHELPER_CASHFLOW_REPORT_EXPORT')
         if target:
             Path(target).write_text(page)
             self.assertEqual(hashlib.sha256(SOURCE.read_bytes()).digest(), hashlib.sha256(original).digest())
+
+    def test_real_calculation_basis_uses_reading_precision_and_keeps_exact_dataset(self):
+        from lxml import html
+        from researchhelper.report_designer import design
+
+        content = load_content(PRESENTATION_FIXTURE)
+        before = fingerprint(content)
+        standard = design(content, ROOT, profile='standard')
+        detailed = design(content, ROOT, profile='detailed')
+        self.assertEqual(detailed['document']['dataset'], standard['document']['dataset'])
+        self.assertEqual(detailed['document']['content_hash'], before)
+        view = html.document_fromstring(detailed['html']).find('.//main').text_content()
+        for exact, shown in ((16.98368440055124, '16.98%'), (128.03749547263212, '128.04%')):
+            with self.subTest(result=shown):
+                self.assertIn('结果：' + shown, view)
+                self.assertNotIn('结果：' + str(exact) + '%', view)
+                self.assertIn(exact, [row['value'] for row in detailed['document']['dataset']['calculations']])
+        self.assertEqual(fingerprint(content), before)
+
+    def test_real_optional_evidence_diagnostics_stay_in_detailed_workpaper(self):
+        from lxml import html
+        from researchhelper.report_designer import design
+
+        saved = PRESENTATION_FIXTURE.read_bytes()
+        content = load_content(PRESENTATION_FIXTURE)
+        before = fingerprint(content)
+        unanswered, = [q for q in content['questions'] if not q['required'] and q['status'] == '未回答']
+        label = '可选问题未回答：' + unanswered['question']
+        diagnosis, = [note for note in content['optional_findings'] if note.startswith(label + '；未覆盖：')]
+        standard = design(content, ROOT, profile='standard')
+        detailed = design(content, ROOT, profile='detailed')
+        self.assertEqual(detailed['document']['dataset'], standard['document']['dataset'])
+        for publication in (standard, detailed):
+            tree = html.document_fromstring(publication['html'])
+            main = tree.find('.//main')
+            risk = main.get_element_by_id('risk').text_content()
+            self.assertNotIn(diagnosis, main.text_content())
+            self.assertIn('非经常性损益、收入确认政策及少数股东权益影响', risk)
+            self.assertEqual(publication['document']['content_hash'], before)
+            self.assertTrue(main.xpath('./footer//a[@href="#scope"]'))
+        self.assertNotIn(diagnosis, standard['html'])
+        detailed_tree = html.document_fromstring(detailed['html'])
+        diagnostics = detailed_tree.xpath('//div[@id="report-records"]//section[@id="scope"]'
+                                          '/h3[.="补充核验记录"]/following-sibling::ul[1]/li/text()')
+        self.assertEqual(diagnostics, [diagnosis])
+        self.assertEqual(fingerprint(content), before)
+        self.assertEqual(PRESENTATION_FIXTURE.read_bytes(), saved)
 
 
 if __name__ == '__main__': unittest.main()

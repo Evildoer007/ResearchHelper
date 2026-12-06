@@ -8,7 +8,8 @@ from lxml import html as html_parser
 from tests import ROOT
 from researchhelper.contracts import fingerprint
 from researchhelper.drafts import draft_figures,render
-from researchhelper.draft_visuals import ARGUMENT_VISUAL_SCOPE_VERSION,comparison_figures,comparison_table,logic_figure_plan
+from researchhelper.draft_visuals import (ARGUMENT_VISUAL_SCOPE_VERSION, _calculation_dependencies,
+                                         comparison_figures, comparison_table, logic_figure_plan)
 from researchhelper.report_designer import design
 
 SOURCE=ROOT/'result/acceptance/one-sentence-research-vgjkyxq9/report.json'
@@ -57,17 +58,26 @@ class DraftVisualComparisonTests(unittest.TestCase):
         self.assertNotIn('回款改善',figure['name'])
 
     def test_render_keeps_all_ten_original_values_and_the_frozen_prose(self):
-        content=copy.deepcopy(self.content);before=copy.deepcopy(content);html=render(content,ROOT)
-        self.assertEqual(content,before)
-        tree=html_parser.document_fromstring(html)
-        cells=tree.get_element_by_id('complete-report-data').xpath('.//td[@data-raw-value]')
-        self.assertEqual(len(cells),10)
-        self.assertEqual({cell.get('data-raw-value'):Decimal(cell.text_content().replace(',','')) for cell in cells},
-            {row['id']:Decimal(str(row['raw_value'])) for row in content['draft']['facts']})
-        self.assertIn(content['draft']['conclusion'],html)
-        self.assertTrue(all(row['analysis'] in html for row in content['draft']['logics']))
-        self.assertEqual(len(tree.xpath('//main//section[starts-with(@id,"logic-")]')),len(content['draft']['logics']))
-        self.assertNotIn('<details',html)
+        content = copy.deepcopy(self.content)
+        before = copy.deepcopy(content)
+        output = design(content, ROOT)
+        detailed = design(content, ROOT, profile='detailed')
+        facts = content['draft']['facts']
+        tree = html_parser.document_fromstring(output['html'])
+        self.assertEqual(output['document']['dataset'], detailed['document']['dataset'])
+        readings = output['document']['dataset']['rows']
+        self.assertEqual(len(readings), 10)
+        self.assertEqual([Decimal(str(row[3])) for row in readings],
+                         [Decimal(str(row['raw_value'])) for row in facts])
+        self.assertEqual(set(tree.xpath('//*[@data-observation-id]/@data-observation-id')),
+                         {row['id'] for row in facts})
+        self.assertFalse(tree.xpath('//main//*[@data-observation-id]'))
+        visible = tree.find('.//main').text_content()
+        self.assertIn(content['draft']['conclusion'], visible)
+        self.assertTrue(all(row['analysis'] in visible for row in content['draft']['logics']))
+        self.assertEqual(len(tree.xpath('//main//section[starts-with(@id,"logic-")]')), len(content['draft']['logics']))
+        self.assertFalse(tree.xpath('//details'))
+        self.assertEqual(content, before)
 
     def test_input_objects_are_never_mutated_by_the_visual_layer(self):
         content=copy.deepcopy(self.content);before=copy.deepcopy(content);self.figures(content)
@@ -78,6 +88,16 @@ class DraftVisualComparisonTests(unittest.TestCase):
         figures=self.figures(content)
         self.assertFalse(any(999 in row.get('values',[]) for row in figures))
         self.assertFalse(any('A1' in row.get('calculation_refs',[]) for row in figures))
+
+    def test_old_change_precision_must_replay_exactly_from_the_saved_inputs(self):
+        content = copy.deepcopy(self.content)
+        dependencies = _calculation_dependencies(content)
+        self.assertEqual(dependencies['A5']['display'], '17.28')
+        cash = next(row for row in content['draft']['calculations'] if row['id'] == 'A5')
+        cash['exact'] = cash['exact'][:-1] + '1'
+        dependencies = _calculation_dependencies(content)
+        self.assertNotIn('A5', dependencies)
+        self.assertIn('A4', dependencies)
 
     def test_unregistered_methods_or_new_method_versions_are_not_executed(self):
         for method,version in [('unknown',1),('raw_change_v1',999)]:

@@ -1,5 +1,6 @@
 """ArtifactExporter: real, atomic offline files from one presentation document."""
 from contextlib import contextmanager
+from datetime import date
 from decimal import Decimal
 from io import BytesIO,StringIO
 from pathlib import Path
@@ -12,6 +13,7 @@ import re
 import sys
 import tempfile
 import unicodedata
+from urllib.parse import parse_qs
 from .contracts import ContractError,canonical
 from .report_designer import design, PROFILES, DEFAULT_TEMPLATE_ID, read_presentation_document
 
@@ -30,8 +32,10 @@ FORMATS={'html':'text/html','pdf':'application/pdf','docx':'application/vnd.open
 
 # Advance when a converter changes the output of the same saved HTML.
 _CONVERSION_REVISION = 1
-_WORD_CONVERSION_REVISION = 2
+_WORD_CONVERSION_REVISION = 6
 _WORKBOOK_CONVERSION_REVISION = 2
+_PDF_CONVERSION_REVISION = 3
+_MACOS_PDF_CONVERSION_REVISION = 3
 _FORMAT_SIGNATURES = {'pdf': (b'%PDF-', 'PDF文件无效'),
                       'docx': (b'PK', 'Office文件无效'), 'xlsx': (b'PK', 'Office文件无效'),
                       'csv': (b'\xef\xbb\xbf', 'CSV文件无效')}
@@ -124,6 +128,8 @@ def _reference_anchors(blocks, *, word=False):
             if isinstance(anchor, str) and anchor:
                 counts[anchor] = counts.get(anchor, 0) + 1
             if word:
+                for target in block.get('paragraph_anchors', ()):
+                    counts[target] = counts.get(target, 0) + 1
                 for targets in block.get('row_anchors', {}).values():
                     for target in targets:
                         counts[target] = counts.get(target, 0) + 1
@@ -144,12 +150,48 @@ def _inline_references(block, anchors):
     return [dict(text=link['text'], target=anchors.get(link['target'])) for link in links]
 
 
-def _word_reference_blocks(blocks):
+def _word_table_sources(main):
+    """Carry the source location behind a frozen HTML evidence-table link into Word."""
+    if main is None:
+        return {}
+    articles = {}
+    for node in main.getroottree().xpath('//*[@id and starts-with(@id,"ev-")]'):
+        key = node.get('id')
+        labels = node.xpath('./dl/dt[normalize-space(.)="来源"]/following-sibling::*[1][self::dd]')
+        source = labels[0].text_content().strip() if node.tag == 'article' and len(labels) == 1 else ''
+        articles[key] = '' if key in articles else source
+
+    locations = {}
+    for row in main.xpath('.//tr[@data-observation-id]'):
+        observation = row.get('data-observation-id')
+        target = 'ev-' + observation
+        source = articles.get(target)
+        if not source:
+            continue
+        cells = row.xpath('./th|./td')
+        values = tuple(cell.text_content().strip() for cell in cells)
+        for index, cell in enumerate(cells):
+            links = cell.xpath('./a')
+            if (len(links) == 1 and links[0].get('href') == '#' + target
+                    and links[0].text_content().strip() == values[index] and values[index]):
+                locations[observation, values, index] = source
+    return locations
+
+
+def _word_reference_blocks(blocks, main=None):
     """Resolve numeric links to content already visible in a detailed report."""
     requested = {run['target'] for block in blocks for run in block.get('inline_runs') or ()
                  if isinstance(run, dict) and isinstance(run.get('target'), str)}
     if not requested:
         return blocks
+    measured_readings = {}
+    if main is not None:
+        for paragraph in main.xpath('.//p[contains(concat(" ",normalize-space(@class)," ")," measured-reading ")]'):
+            text = ' '.join(''.join(paragraph.itertext()).split())
+            refs = paragraph.xpath('./span[@data-observation-id]/@data-observation-id')
+            # Match the complete visible paragraph in the saved HTML. If the
+            # same wording has multiple possible sources, leave it unlinked.
+            measured_readings[text] = refs if text not in measured_readings else []
     result = []
     located = {block['anchor'] for block in blocks if isinstance(block.get('anchor'), str)}
 
@@ -159,6 +201,9 @@ def _word_reference_blocks(blocks):
         located.add(target)
         return target
 
+    def observations(refs):
+        return [target for ref in refs if isinstance(ref, str) and (target := locate('observation:' + ref))]
+
     for original in blocks:
         block = dict(original)
         if (block.get('kind') in ('heading', 'paragraph') and block.get('calculation_ref')
@@ -166,13 +211,14 @@ def _word_reference_blocks(blocks):
             target = locate('calculation:' + block['calculation_ref'])
             if target:
                 block['anchor'] = target
+        if block.get('kind') == 'paragraph' and (targets := observations(measured_readings.get(block['text'], ()))):
+            block['paragraph_anchors'] = targets
         if block.get('kind') == 'table':
             rows = block.get('observation_rows') or []
             calculations = block.get('calculation_rows') or []
             row_anchors = {}
             if len(rows) == len(block['rows']):
-                row_anchors = {index: [target] for index, refs in enumerate(rows) if len(refs) == 1
-                               and (target := locate('observation:' + refs[0]))}
+                row_anchors = {index: targets for index, refs in enumerate(rows) if (targets := observations(refs))}
             if len(calculations) == len(block['rows']) - 1:
                 for index, calc in enumerate(calculations, 1):
                     if target := locate('calculation:' + calc['id']):
@@ -200,12 +246,80 @@ def _word_inline_runs(block, anchors):
     return result
 
 
+def _official_source_link(value):
+    if not isinstance(value, str) or not value.startswith('https://') or any(ord(char) <= 32 or ord(char) == 127 for char in value):
+        return None
+    from .lpr_rates import HISTORY_PAGE
+    from .nfra_bank_statistics import CATALOGUE_PAGE
+    from .official_sources import article_url
+    from .treasury_rates import NAMES, URL, source_url
+
+    if value in (HISTORY_PAGE, CATALOGUE_PAGE):
+        return value
+    if value.startswith(URL + '?'):
+        try:
+            params = parse_qs(value[len(URL)+1:], strict_parsing=True)
+            if set(params) != {'id', 'cosd', 'coed'} or any(len(items) != 1 for items in params.values()):
+                return None
+            series = params['id'][0].split(',')
+            start, end = (date.fromisoformat(params[key][0]) for key in ('cosd', 'coed'))
+            if series == [code for code in NAMES if code in series] and start <= end:
+                canonical = source_url(dict(series=series, start=start.isoformat(), end=end.isoformat()))
+                return value if value == canonical else None
+        except ValueError:
+            pass
+        return None
+    for channel in ('nbs_release', 'fed_fomc', 'cninfo'):
+        try:
+            return article_url(value, channel=channel)
+        except (ContractError, ValueError):
+            continue
+    return None
+
+
+def _source_reference_runs(blocks, main):
+    """Carry verified source links from the visible, frozen HTML footer."""
+    if main is None:
+        return {}
+    footers = main.xpath('./footer[contains(concat(" ",normalize-space(@class)," ")," report-source-line ")]/p')
+    if len(footers) != 1:
+        return {}
+    footer, = footers
+    text = ' '.join(''.join(footer.itertext()).split())
+    if sum(block.get('kind') == 'paragraph' and block.get('text') == text for block in blocks) != 1:
+        return {}
+    parts = [(footer.text or '', None)]
+    removed_reader_control = False
+    for child in footer:
+        if child.tag == 'a' and child.get('href') == '#complete-report-data':
+            removed_reader_control = True
+            parts.append((child.tail or '', None))
+            continue
+        url = (_official_source_link(child.get('href')) if child.tag == 'a'
+               and {'noopener', 'noreferrer'} <= set(child.get('rel', '').split()) else None)
+        parts.extend(((''.join(child.itertext()), url), (child.tail or '', None)))
+    runs = []
+    pending_space = False
+    for raw, url in parts:
+        visible = ' '.join(raw.split())
+        if not visible:
+            pending_space |= bool(raw)
+            continue
+        if runs and (pending_space or raw[0].isspace()):
+            runs.append(dict(text=' ', url=None))
+        runs.append(dict(text=visible, url=url))
+        pending_space = raw[-1].isspace()
+    if runs and (removed_reader_control or (any(run['url'] for run in runs) and ''.join(run['text'] for run in runs) == text)):
+        return {text: runs}
+    return {}
+
+
 def _pdf_body_size():
     from reportlab.lib.pagesizes import A4
     return A4[0]-56, A4[1]-32-29-12
 
 
-def _pdf(document):
+def _pdf(document, *, source_references=None):
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
@@ -223,9 +337,13 @@ def _pdf(document):
     width, body_height = _pdf_body_size()
     chart_limit = body_height - 60
     anchors=_reference_anchors(document['blocks'])
+    source_references = source_references or {}
     def paragraph_text(block):
         links=_inline_references(block,anchors)
-        if links:
+        if block['kind'] == 'paragraph' and (runs := source_references.get(block['text'])):
+            text = ''.join('<link href="'+html.escape(run['url'], quote=True)+'">'+html.escape(run['text'])+'</link>'
+                           if run['url'] else html.escape(run['text']) for run in runs)
+        elif links:
             text='、'.join('<link href="#'+link['target']['name']+'">'+html.escape(link['text'])+'</link>'
                 if link['target'] else html.escape(link['text']) for link in links)
         else:text=html.escape(block['text'])
@@ -288,7 +406,10 @@ def _omml(xml):
                 node.append(box)
             return [node]
         if children:return [item for child in children for item in convert(child)]
-        run=element('r');text=element('t');text.text=n.text or '';run.append(text);return [run]
+        run=element('r')
+        if name == 'mtext':
+            properties=element('rPr');properties.append(element('nor'));run.append(properties)
+        text=element('t');text.text=n.text or '';run.append(text);return [run]
     outer=element('oMath')
     root=etree.fromstring(xml.encode())
     for item in convert(root):outer.append(item)
@@ -348,25 +469,50 @@ def _xlsx_readable_fragments(value):
     yield value[start:]
 
 
-def _docx(document):
+def _docx(document, *, main=None, source_references=None):
     from docx import Document
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
     from docx.shared import Mm,Pt,RGBColor
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from .publication_graphics import EvidenceChart, chart_png
     output=BytesIO();doc=Document();section=doc.sections[0];section.page_width=Mm(210);section.page_height=Mm(297)
     section.left_margin=section.right_margin=Mm(12);section.top_margin=section.bottom_margin=Mm(12)
+    doc.core_properties.language = 'zh-CN'
+
+    def set_chinese_font(properties):
+        fonts = properties.get_or_add_rFonts()
+        fonts.attrib.pop(qn('w:eastAsiaTheme'), None)
+        fonts.set(qn('w:eastAsia'), 'SimSun')
+        language = properties.find(qn('w:lang'))
+        if language is None:
+            language = OxmlElement('w:lang')
+            properties.append(language)
+        language.set(qn('w:eastAsia'), 'zh-CN')
+
+    for properties in doc.styles.element.xpath('./w:docDefaults/w:rPrDefault/w:rPr'):
+        set_chinese_font(properties)
     for name in ('Normal','Title','Heading 1','Heading 2','Heading 3'):
         style=doc.styles[name];style.font.name='Arial';style.font.color.rgb=RGBColor.from_string('252525');style.font.size=Pt(9 if name=='Normal' else 13.5 if name=='Title' else 10.8)
-        rpr=style.element.get_or_add_rPr();rfonts=rpr.find(qn('w:rFonts'))
-        if rfonts is None:rfonts=OxmlElement('w:rFonts');rpr.append(rfonts)
-        rfonts.set(qn('w:eastAsia'),'宋体');style.paragraph_format.space_after=Pt(4);style.paragraph_format.line_spacing=1.1
+        set_chinese_font(style.element.get_or_add_rPr())
+        style.paragraph_format.space_before=Pt(7 if name.startswith('Heading') else 0)
+        style.paragraph_format.space_after=Pt(3);style.paragraph_format.line_spacing=1.1
         for border in style.element.xpath('.//w:pBdr'):border.getparent().remove(border)
-    blocks = _word_reference_blocks(document['blocks']) if document.get('profile') == 'detailed' else document['blocks']
+    blocks = _word_reference_blocks(document['blocks'], main) if document.get('profile') == 'detailed' else document['blocks']
     anchors = _reference_anchors(blocks, word=True)
+    source_references = source_references or {}
+    table_sources = _word_table_sources(main) if document.get('profile') == 'detailed' else {}
     chart_limit = Mm(273).pt - 60
     def plot(spec, available):
         return EvidenceChart(spec, width=available*2.835, height=128 if available>120 else 115, palette=document['theme'])
+
+    def space_after_table(container):
+        # Word requires a trailing paragraph inside a table cell. Reuse it
+        # when present and keep the separator smaller than a body line.
+        paragraph = container.add_paragraph() if container is doc else container.paragraphs[-1]
+        paragraph.paragraph_format.space_before = Pt(0)
+        paragraph.paragraph_format.space_after = Pt(0)
+        paragraph.paragraph_format.line_spacing = Pt(3)
 
     def add_bookmark(paragraph, target):
         if not (anchor := anchors.get(target)):
@@ -378,24 +524,31 @@ def _docx(document):
 
     def add_paragraph(container, block, style=None):
         paragraph=container.add_paragraph(style=style)
-        runs = _word_inline_runs(block, anchors)
+        runs = source_references.get(block['text']) if block['kind'] == 'paragraph' else None
+        runs = runs or _word_inline_runs(block, anchors)
         if runs:
             for run in runs:
-                if not run['target']:
+                url, target = run.get('url'), run.get('target')
+                if not url and not target:
                     paragraph.add_run(_office_text(run['text']))
                     continue
                 hyperlink=OxmlElement('w:hyperlink')
-                hyperlink.set(qn('w:anchor'),run['target']['name'])
+                if url:
+                    hyperlink.set(qn('r:id'), paragraph.part.relate_to(url, RT.HYPERLINK, is_external=True))
+                else:
+                    hyperlink.set(qn('w:anchor'), target['name'])
                 hyperlink.set(qn('w:history'),'1')
                 text_run=OxmlElement('w:r');properties=OxmlElement('w:rPr')
                 color=OxmlElement('w:color');color.set(qn('w:themeColor'),'hyperlink');color.set(qn('w:val'),'0563C1')
                 underline=OxmlElement('w:u');underline.set(qn('w:val'),'single')
-                properties.extend((color,underline));text_run.append(properties)
+                properties.extend((color,underline));set_chinese_font(properties);text_run.append(properties)
                 text=OxmlElement('w:t');text.text=_office_text(run['text']);text_run.append(text)
                 hyperlink.append(text_run);paragraph._p.append(hyperlink)
         else:
             paragraph.add_run(_office_text(block['text']))
         add_bookmark(paragraph,block.get('anchor'))
+        for target in block.get('paragraph_anchors', ()):
+            add_bookmark(paragraph, target)
         return paragraph
     def populate(container,blocks,available):
         for block in _layout_segments(blocks):
@@ -408,13 +561,17 @@ def _docx(document):
                     run.font.color.rgb=RGBColor.from_string('902F3B')
             elif kind=='title':add_paragraph(container,block,'Title')
             elif kind=='heading':add_paragraph(container,block,'Heading '+str(min(3,max(1,block['level']-1))))
-            elif kind in ('paragraph','caption'):add_paragraph(container,block)
+            elif kind in ('paragraph','caption'):
+                paragraph = add_paragraph(container,block)
+                if kind == 'caption':
+                    paragraph.paragraph_format.keep_with_next = True
             elif kind=='calculation':
                 first=len(container.paragraphs);populate(container,block['blocks'],available)
                 paragraphs=container.paragraphs[first:]
                 for index,paragraph in enumerate(paragraphs):
                     paragraph.paragraph_format.keep_together=True
                     paragraph.paragraph_format.keep_with_next=index<len(paragraphs)-1
+                    paragraph.paragraph_format.space_after=Pt(2)
             elif kind=='formula':container.add_paragraph()._p.append(_omml(block['mathml']))
             elif kind=='chart':
                 pages = list(plot(block['spec'], available).pages(chart_limit))
@@ -430,19 +587,28 @@ def _docx(document):
                     for panel in panels:
                         populate(container, panel, available)
                     continue
-                if container is doc:table=container.add_table(rows=1,cols=columns)
-                else:table=container.add_table(rows=1,cols=columns)
+                table=container.add_table(rows=1,cols=columns)
                 table.autofit=False
                 for cell,panel in zip(table.rows[0].cells,panels):
                     cell.width=Mm(available/columns);populate(cell,panel,panel_width)
-                container.add_paragraph()
+                space_after_table(container)
             elif kind=='table':
                 rows=block['rows'];cols=max(map(len,rows))
                 table=container.add_table(rows=0,cols=cols)
                 table.style='Table Grid'
                 for i,row in enumerate(rows):
                     cells=table.add_row().cells
-                    for j,value in enumerate(row):cells[j].text=_office_text(str(value))
+                    observations = block.get('observation_rows') or []
+                    refs = observations[i] if len(observations) == len(rows) else []
+                    contents = tuple(map(str, row))
+                    for j, value in enumerate(row):
+                        text = str(value)
+                        if isinstance(refs, list) and len(refs) == 1 and isinstance(refs[0], str):
+                            source = table_sources.get((refs[0], contents, j))
+                            if source:
+                                text += '\n来源：' + source
+                        cells[j].text = _office_text(text)
+                        cells[j].paragraphs[0].paragraph_format.space_after = Pt(1)
                     for anchor in block.get('row_anchors', {}).get(i, ()):
                         add_bookmark(cells[0].paragraphs[0], anchor)
                     if i==0:
@@ -450,7 +616,7 @@ def _docx(document):
                             shading=OxmlElement('w:shd');shading.set(qn('w:fill'),'F3F3F3');cell._tc.get_or_add_tcPr().append(shading)
                             for run in cell.paragraphs[0].runs:run.bold=True
                         repeat=OxmlElement('w:tblHeader');table.rows[-1]._tr.get_or_add_trPr().append(repeat)
-                container.add_paragraph()
+                space_after_table(container)
     populate(doc,blocks,182);doc.save(output);return output.getvalue()
 
 
@@ -696,7 +862,9 @@ def convert_saved_html(path,format,*,expected_sha256,resources=None):
     if format=='html':return raw,document
     if format in ('pdf','docx'):
         from .report_designer import document_reference_blocks
-        document=dict(document,blocks=document_reference_blocks(document['blocks'],tree.find('.//main')))
+        main = tree.find('.//main')
+        document=dict(document,blocks=document_reference_blocks(document['blocks'],main))
+        source_references = _source_reference_runs(document['blocks'], main)
     if format=='pdf':
         if sys.platform=='darwin':
             from .html_pdf import render_saved_html
@@ -712,8 +880,8 @@ def convert_saved_html(path,format,*,expected_sha256,resources=None):
                 return render_saved_html(path,expected_sha256=expected_sha256,resources=resources,
                                          refresh_chart_layout=any(map(dense_time_bars,specs))),document
         document['conversion_engine'] = 'reportlab'
-        return _pdf(document),document
-    if format=='docx':return _docx(document),document
+        return _pdf(document, source_references=source_references),document
+    if format=='docx':return _docx(document, main=main, source_references=source_references),document
     if format in ('xlsx','csv'):
         data=document['dataset'];return _tabular(dict(export_rows=data['rows'],export_calculations=data['calculations']),format),document
     raise ContractError('不支持的导出格式')
@@ -729,6 +897,12 @@ def _report_filename(title,version,profile,format):
     return title+suffix
 
 
+def _conversion_revision(format):
+    if format == 'pdf':
+        return _MACOS_PDF_CONVERSION_REVISION if sys.platform == 'darwin' else _PDF_CONVERSION_REVISION
+    return {'docx': _WORD_CONVERSION_REVISION, 'xlsx': _WORKBOOK_CONVERSION_REVISION}.get(format, _CONVERSION_REVISION)
+
+
 def _report_receipt(document, file, source, format, source_hash, data):
     receipt = dict(
         schema='researchhelper.export-result', version=1, status='saved', output_type='report',
@@ -741,9 +915,7 @@ def _report_receipt(document, file, source, format, source_hash, data):
     if format == 'pdf':
         receipt['conversion_engine'] = document['conversion_engine']
     if format != 'html':
-        revision = {'docx': _WORD_CONVERSION_REVISION, 'xlsx': _WORKBOOK_CONVERSION_REVISION}.get(
-            format, _CONVERSION_REVISION)
-        receipt.update(conversion_revision=revision, conversion_platform=sys.platform)
+        receipt.update(conversion_revision=_conversion_revision(format), conversion_platform=sys.platform)
     return receipt
 
 
@@ -805,8 +977,7 @@ def export_report(content,resources,directory,*,profile='standard',format='html'
     if html_export:
         stem = 'export-' + source_hash[:24]
     else:
-        revision = _WORD_CONVERSION_REVISION if format == 'docx' else _CONVERSION_REVISION
-        key = canonical([format, revision, sys.platform, source_hash])
+        key = canonical([format, _conversion_revision(format), sys.platform, source_hash])
         stem = 'export-' + format + '-' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]
     directory = Path(directory).resolve()
 

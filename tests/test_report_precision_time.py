@@ -1,6 +1,8 @@
 """Shared report precision and explicit local time, without changing frozen values."""
 import copy
+from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from researchhelper.contracts import fingerprint
 from researchhelper.reports import research_date_label
@@ -33,9 +35,47 @@ class ReportPrecisionTimeTests(unittest.TestCase):
         record,content=self.quantity(50.754,'net_profit_margin_v1')
         self.assertEqual(statement_display_text(record,'answer',content),'折溢价50.75%')
 
+    def test_fee_basis_and_nav_keep_their_respective_units_and_precision(self):
+        from researchhelper.publication_content import calculation_result_reading
+
+        fee = dict(method='fee_difference_v2', output=dict(value=-0.39999999999999997, unit='百分点/年'))
+        nav = dict(method='etf_daily_nav_premium_v1', output=dict(value=0.012349862, unit='%'))
+        window = dict(method='raw_range_v1', display='1.0035至1.7030', unit='%')
+        before = copy.deepcopy((fee, nav, window))
+        self.assertEqual(calculation_result_reading(fee), '-0.40百分点/年')
+        self.assertEqual(calculation_result_reading(nav), '0.0123%')
+        self.assertEqual(calculation_result_reading(window), '1.0035至1.7030%')
+        self.assertEqual((fee, nav, window), before)
+
     def test_small_nonzero_is_not_rendered_as_zero(self):
         record,content=self.quantity(-0.000001)
         self.assertEqual(statement_display_text(record,'answer',content),'折溢价-0.000001%')
+
+    def test_result_card_matches_bound_result_for_half_up_and_small_signed_amounts(self):
+        from lxml import html
+        from researchhelper import visual
+        from tests.financial_presentation_fixture import load_content
+
+        resources = Path(__file__).resolve().parents[1]
+        saved = load_content()
+        before = fingerprint(saved)
+        figures = visual.research_figures(saved)
+        ref = next(iter(figures))
+        method = next(calculation['method'] for calculation in saved['calculations'] if calculation['id'] == ref)
+        for value, expected in ((1.005, '1.01%'), (-1.005, '-1.01%'), (1e-10, '1e-10%'),
+                                (-1e-10, '-1e-10%'), (-0.0, '0.00%')):
+            with self.subTest(value=value):
+                changed = copy.deepcopy(figures)
+                changed[ref]['result_value'] = value
+                with patch.object(visual, 'research_figures', return_value=changed):
+                    markup, _ = visual.render_research(saved, resources)
+                card, = html.document_fromstring(markup).xpath(
+                    '//figure[@data-calculation-ref=$ref]//strong[@data-calculation-value]', ref=ref)
+                record, calculation = self.quantity(value, method)
+                self.assertEqual(card.text_content(), expected)
+                self.assertEqual(card.get('data-calculation-value'), str(value))
+                self.assertEqual(statement_display_text(record, 'answer', calculation), '折溢价' + expected)
+        self.assertEqual(fingerprint(saved), before)
 
     def test_unbound_or_changed_text_is_not_repaired(self):
         record,content=self.quantity(-0.014334862385334546)

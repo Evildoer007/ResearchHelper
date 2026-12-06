@@ -468,7 +468,7 @@ class CurrentDraftAuthenticatedWorkflowTests(unittest.TestCase):
         self.assertTrue(event['network_worker_reaped'])
         self.assertTrue(fixture.server.agent.archive.report(task['id'],final['version'])['html_integrity_verified'])
 
-    def test_permission_failure_still_delivers_without_refresh_or_source_switch(self):
+    def test_authentication_failure_still_delivers_without_refresh_or_source_switch(self):
         self.fixture.unauthorized=True
         final,report=self.study()
         self.assertEqual(final['draft_report']['facts'],[])

@@ -1,37 +1,65 @@
 """Author/reviewer scope alignment does not approve facts or loosen adoption."""
 import copy
-import hashlib
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests import ROOT
+from tests.argument_review_fixture import financial_review_fixture
+from tests.test_argument_support_workflow import assessed
 from researchhelper import argument_support
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import canonical
 from researchhelper.engine import ResearchAgent
 from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import analysis_contract
-from researchhelper.reports import compose
+from researchhelper.reports import compose, render, stage_pending_html
+from researchhelper.source_reader import binding, read
 
 POLICY = 'research_synthesis_version'
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-9bcz84uu/task.json'
+
+
+def partial_financial_checkpoint():
+    """Save an explicitly synthetic legacy review with one unresolved need."""
+    task, _ = financial_review_fixture()
+    task.pop(POLICY, None)
+    task.pop('delivery')
+    task.update(status='运行中', revision=0, gaps=[], gap_records=[], theses=[],
+                argument_support_contract=argument_support.VERSION)
+    task['input_hash'] = input_fingerprint(task)
+    saved_read = task['source_readings'][0]
+    reading = read(task, saved_read['selection'], binding(task), saved_read['artifact_ids'])
+    task['source_readings'] = [reading]
+    proposal = task['host_result']
+    proposal['reading_hash'] = reading['reading_hash']
+    _, review = assessed(task, proposal, completion={'q1': 'requires_evidence'})
+    task['argument_support_reviews'] = [argument_support.make_record(task, proposal, review, actor='host')]
+    with tempfile.TemporaryDirectory(prefix='rh-synthesis-') as folder, patch(
+            'socket.socket.connect', side_effect=AssertionError('Offline synthesis fixture')):
+        archive = ResearchArchive(folder)
+        agent = ResearchAgent(archive, ROOT, offline=True)
+        try:
+            agent._answer_questions(task, ['q1'], proposal, {})
+            agent._accept_theses(task, ['q1'], proposal, {})
+            content = task['pending_content'] = compose(task)
+            page = render(content, ROOT)
+            stage_pending_html(task, page)
+            archive.save(task)
+            return archive.deliver(task, content, page)
+        finally:
+            agent.close_runtime()
 
 
 class ResearchSynthesisScopeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original_hash = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.old = json.loads(RETAINED.read_text())
+        cls.old = partial_financial_checkpoint()
         cls.task = copy.deepcopy(cls.old)
         cls.task[POLICY] = 1
         cls.task['input_hash'] = input_fingerprint(cls.task)
         cls.original = argument_support.review_request(cls.old, cls.old['host_result'])
         cls.request = argument_support.review_request(cls.task, cls.task['host_result'])
-
-    @classmethod
-    def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest() == cls.original_hash
 
     def test_author_and_reviewer_share_one_non_approving_scope(self):
         rule = self.request['scope']['research_synthesis']
@@ -48,13 +76,16 @@ class ResearchSynthesisScopeTests(unittest.TestCase):
             finally:
                 agent.close_runtime()
 
-    def test_actual_positive_and_negative_materials_stay_in_review_unchanged(self):
+    def test_positive_and_negative_materials_stay_in_review_unchanged(self):
+        self.assertIn('revenue', {item['id'] for item in self.original['evidence']})
+        self.assertIn('receivables', {item['id'] for item in self.original['evidence']})
         for key in ('targets', 'evidence', 'calculations', 'knowledge', 'proposal', 'reading_coverage'):
             self.assertEqual(self.original[key], self.request[key], key)
         self.assertEqual(self.old['questions'], self.task['questions'])
         self.assertEqual(self.old['ledger'], self.task['ledger'])
 
     def test_old_completed_review_cannot_approve_new_input_binding(self):
+        self.assertIsNotNone(argument_support.find_record(self.old, self.old['host_result']))
         self.assertNotEqual(self.original['review_hash'], self.request['review_hash'])
         self.assertIsNone(argument_support.find_record(self.task, self.task['host_result']))
         self.assertNotIn('research_synthesis', self.original['scope'])

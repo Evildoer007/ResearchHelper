@@ -25,8 +25,10 @@ def official_record_label(record, records=()):
     from .etf_sources import request_url
     from .etf_listing import MARKET_NAMES, OPERATION as ETF_LISTING
     from .etf_trading import DAILY as ETF_DAILY, NAV_HISTORY as ETF_NAV, endpoint as trading_endpoint
+    from .mainland_quotes import STOCK_DAILY, daily_endpoint
     from .event_market import (MAINLAND_OPERATION, OPERATION as MARKET_HISTORY, PUBLISHER,
                                close_history_url, mainland_endpoint)
+    from .hkex_quotes import OPERATION as HKEX_DAY_CLOSE, PUBLISHER as HKEX_PUBLISHER, source_url as hkex_day_url
     from .treasury_rates import OPERATION as H15_YIELDS, PUBLISHER as H15_PUBLISHER, source_url as h15_url
     from .lpr_rates import OPERATION as LPR_HISTORY, PUBLISHER as LPR_PUBLISHER, source_url as lpr_url
     from .nfra_bank_statistics import OPERATION as NFRA_STATISTICS, PUBLISHER as NFRA
@@ -47,19 +49,23 @@ def official_record_label(record, records=()):
         if operation == ETF_LISTING:
             market = parameters.get('market')
             return MARKET_NAMES.get(market, '') if snapshot.get('market') == market else ''
-        if operation in (ETF_DAILY, ETF_NAV):
+        if operation in (ETF_DAILY, ETF_NAV, STOCK_DAILY):
             code = parameters.get('ts_code')
-            url, _, _ = trading_endpoint(operation, code)
+            endpoint = daily_endpoint if operation == STOCK_DAILY else trading_endpoint
+            url, _, _ = endpoint(operation, code)
             if (snapshot.get('url'), snapshot.get('code'), snapshot.get('operation')) != (url, code, operation):
                 return ''
             if operation == ETF_NAV:
                 return '深交所ETF单位净值'
-            return ('上交所' if code.endswith('.SH') else '深交所')+'ETF日行情'
+            market = '上交所' if code.endswith('.SH') else '深交所'
+            return market + ('个股日行情' if operation == STOCK_DAILY else 'ETF日行情')
         if operation == MARKET_HISTORY:
             return PUBLISHER if snapshot.get('url') == close_history_url(parameters.get('codes')) else ''
         if operation == MAINLAND_OPERATION:
             url, _, exchange = mainland_endpoint(parameters.get('ts_code'))
             return exchange if snapshot.get('url') == url else ''
+        if operation == HKEX_DAY_CLOSE:
+            return HKEX_PUBLISHER if snapshot.get('url') == hkex_day_url(parameters.get('day')) else ''
         if operation == H15_YIELDS:
             return H15_PUBLISHER if snapshot.get('url') == h15_url(parameters) else ''
         if operation == LPR_HISTORY:
@@ -177,20 +183,30 @@ def source_catalogue(task=None):
                 '按产品及净值所属日核对申赎清单', priority='原始文件')])]
     if official:
         from .etf_trading import DAILY, NAV_HISTORY, POLICY as ETF_TRADING_POLICY
+        from .mainland_quotes import STOCK_DAILY, STOCK_LATEST_POLICY
 
         if task is None or task.get(ETF_TRADING_POLICY) == 1:
             families[0]['routes'].append(route('official', '沪深交易所ETF交易数据', [DAILY, NAV_HISTORY],
-                '取未复权收盘价、成交额及已公布单位净值。净值与价格须按估值日配对。',
+                '取未复权收盘价、成交额及已公布单位净值。可补齐明示区间收盘。净值与价格按估值日配对。',
                 priority='交易所数据', credential_required=False))
+        if task is None or task.get(STOCK_LATEST_POLICY) == 1:
+            families[0]['routes'].append(route('official', '沪深交易所个股日行情', [STOCK_DAILY],
+                '按明示A股代码补取未复权收盘。最近收盘、指定日期区间和事件分别按对应窗口核对。',
+                priority='按需备选', credential_required=False))
         if task is None or task.get('official_etf_listing_version') == 1:
             families[2]['routes'].append(route('official', '沪深交易所ETF名录', ['etf_listing'],
                 '按问题中的简称与管理人核对代码。价格、费率和表现从相应数据源核对。',
                 priority='官方标的目录', credential_required=False))
-        from .event_market import MAINLAND_OPERATION, MAINLAND_POLICY, OPERATION as MARKET_HISTORY, PUBLISHER
+        from .event_market import MAINLAND_OPERATION, MAINLAND_POLICY, OPERATION as MARKET_HISTORY, PUBLISHER, hk_listed_enabled
+        from .hkex_quotes import OPERATION as HKEX_DAY_CLOSE, PUBLISHER as HKEX_PUBLISHER
 
         families[0]['routes'].append(route('official', PUBLISHER, [MARKET_HISTORY],
             'FOMC声明所列时间对应的香港交易窗口；恒指与恒生科技价格指数收盘对照',
             priority='官方价格指数', credential_required=False))
+        if task is None or hk_listed_enabled(task):
+            families[0]['routes'].append(route('official', HKEX_PUBLISHER, [HKEX_DAY_CLOSE],
+                '按确切交易日核对交易所主板日报的收盘币种、实际成交和收盘价。',
+                priority='交易所数据', credential_required=False))
         if task is None or task.get(MAINLAND_POLICY) == 1:
             families[0]['routes'].append(route('official', '沪深交易所指数行情', [MAINLAND_OPERATION],
                 '核对政策声明前后的境内行业及宽基价格指数收盘。',

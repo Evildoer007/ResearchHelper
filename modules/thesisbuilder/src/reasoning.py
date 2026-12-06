@@ -3893,30 +3893,105 @@ def supplement_reread_contract(task):
                     "可因无实际增量或其他真实约束停止，但不能把尚未执行的候选当作已重读。"}
 
 
+def _permission_rejection_identity(task, event):
+    """Recover the provider and questions bound to an exact rejected request."""
+    digest = event.get('fingerprint')
+    provider = event.get('source')
+    operation = event.get('operation')
+    if (not digest or ('source' in event and (not isinstance(provider, str) or not provider))
+            or ('operation' in event and (not isinstance(operation, str) or not operation))):
+        return None
+    binding = dict(task_id=task.get('id'), research_version=task.get('version'), input_hash=task.get('input_hash'))
+    known = {question['id'] for question in task.get('questions', [])}
+
+    def owned(refs):
+        return (isinstance(refs, list) and bool(refs)
+                and all(isinstance(ref, str) and ref in known for ref in refs))
+
+    attempt = task.get('source_attempts', {}).get(digest, {})
+    if 'permission_scope' in attempt:
+        scope = attempt['permission_scope']
+        owned_provider, owned_operation = attempt.get('source'), attempt.get('operation')
+        if (isinstance(owned_provider, str) and owned_provider and isinstance(owned_operation, str) and owned_operation
+                and (provider is None or provider == owned_provider) and (operation is None or operation == owned_operation)
+                and isinstance(scope, dict) and all(binding.values())
+                and all(scope.get(key) == value for key, value in binding.items())
+                and event.get('kind') == 'data_requests' and type(event.get('batch')) is int
+                and type(attempt.get('batch')) is int and attempt['batch'] == event['batch']
+                and owned(scope.get('question_ids'))):
+            return owned_provider, set(scope['question_ids'])
+        return None
+
+    scopes = set()
+    for trace in task.get('draft_source_attempts', []):
+        if (not isinstance(trace, dict) or not all(binding.values()) or trace.get('binding') != binding
+                or type(event.get('batch')) is not int
+                or trace.get('batch') != event['batch']):
+            continue
+        need = trace.get('encoded')
+        if (provider and operation and isinstance(need, dict)
+                and (need.get('source'), need.get('operation')) == (provider, operation)
+                and fingerprint({key: need.get(key) for key in ('source', 'operation', 'parameters')}) == digest
+                and owned(need.get('question_ids'))):
+            scopes.add(frozenset(need['question_ids']))
+    if len(scopes) == 1:
+        return provider, set(scopes.pop())
+    if scopes:
+        return None
+
+    needs = list(task.get('data_need_specs', [])) + list(task.get('host_result', {}).get('data_requests', []))
+    for entry in task.get('supplement_history', []):
+        needs.extend(entry.get('proposal', entry).get('data_requests', []))
+    needs.extend(task.get('source_records', []))
+    # Older ledgers omitted provider and operation. Infer them only from this
+    # fingerprint's exact registered request, never another request by a provider.
+    matched = [need for need in needs if (not provider or need.get('source', 'ifind') == provider)
+        and (not operation or need.get('operation') == operation) and digest == fingerprint(
+            dict(source=need.get('source', 'ifind'), operation=need.get('operation'), parameters=need.get('parameters')))]
+    matched_providers = {need.get('source', 'ifind') for need in matched}
+    if len(matched_providers) == 1 and all(owned(need.get('question_ids')) for need in matched):
+        return matched_providers.pop(), {ref for need in matched for ref in need['question_ids']}
+    return None
+
+
+def permission_rejection_scope(task, event):
+    identity = _permission_rejection_identity(task, event)
+    return identity[1] if identity is not None else None
+
+
 def supplement_request_blocked(task, source, question_ids):
     """Permission failures block their source and affected questions, not unrelated branches."""
-    needs = list(task.get("data_need_specs", [])) + list(task.get("host_result", {}).get("data_requests", []))
-    for entry in task.get("supplement_history", []):
-        needs.extend(entry.get("proposal", entry).get("data_requests", []))
-    needs.extend(task.get("source_records", []))
+    from .evidence import ifind_authentication_replaced
+
     events = list(task.get("ledger", {}).get("dispatches", []))
     events.extend(dict(event, fingerprint=digest) for digest, event in task.get("source_attempts", {}).items())
     for event in events:
-        denied = event.get("failure_code") in ("permission_denied", "authentication_failed", "auth_failed", "unauthorized", "credential_expired") or any(
-            word in str(event.get("status", "")) for word in ("鉴权失败", "鉴权传输失败", "权限", "认证失败", "HTTP请求未通过", "授权已过期", "授权码已过期"))
-        if not denied:
+        rejection = event.get('supplier_rejection_category')
+        denied = (rejection in ('authentication_failed', 'permission_denied')
+                  or event.get('failure_code') in ('permission_denied', 'authentication_failed', 'auth_failed',
+                                                     'unauthorized', 'credential_expired')
+                  or any(word in str(event.get('status', '')) for word in (
+                      '鉴权失败', '鉴权传输失败', '权限', '认证失败', 'HTTP请求未通过', '授权已过期', '授权码已过期')))
+        if not denied or (source == 'ifind' and ifind_authentication_replaced(task, event)):
             continue
-        matched = [need for need in needs if event.get("fingerprint") and event["fingerprint"] == fingerprint(
-            {"source": need.get("source", "ifind"), "operation": need.get("operation"), "parameters": need.get("parameters")})]
-        if not matched and event.get("source"):
-            matched = [need for need in needs if need.get("source", "ifind") == event["source"]]
-        # A known provider with no bound question still cannot establish an
-        # independent branch. Unknown failures remain fail-closed.
-        if not matched or any(not need.get("question_ids") for need in matched):
+        if (source == 'official' and task.get('official_channels_version') == 1
+                and event.get('source') == 'ifind' and (
+                    (rejection == 'authentication_failed' and event.get('http_status') == 401)
+                    or (event.get('operation') == 'get_access_token' and event.get('purpose') == '鉴权'
+                        and event.get('status') == '鉴权失败'))):
+            # A publisher's registered public original uses neither this
+            # account nor the vendor endpoint. Its own scope still applies.
+            from .draft_sources import validate_stated_source
+            try:
+                validate_stated_source(task, source)
+            except ContractError:
+                return True
+            continue
+        identity = _permission_rejection_identity(task, event)
+        if identity is None:
             return True
-        failed_sources = {need.get("source", "ifind") for need in matched}
-        affected = {q for need in matched for q in need["question_ids"]}
-        if source in failed_sources or set(question_ids) & affected:
+        failed_source, affected = identity
+        if source == failed_source or set(question_ids) & affected:
             return True
     return False
 

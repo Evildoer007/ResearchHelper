@@ -67,6 +67,33 @@ class DualPlatformTests(unittest.TestCase):
                     builder.windows(target)
             self.assertFalse(target.exists())
 
+    def test_windows_packaged_resources_render_both_report_profiles(self):
+        builder = load('packaging/app/windows/build_windows.py', 'rh_windows_resources')
+        from researchhelper.archive import ResearchArchive
+        from researchhelper.engine import ResearchAgent
+        from researchhelper.layout import require_report_resources
+        from researchhelper.report_designer import read_presentation_document, render_html
+
+        with tempfile.TemporaryDirectory() as folder:
+            resources = Path(folder) / 'Resources'
+            builder.copy_app_resources(resources)
+            require_report_resources(resources)
+            archive = ResearchArchive(Path(folder) / 'store')
+            agent = ResearchAgent(archive, resources, offline=True)
+            try:
+                task = agent.create_case('etf')
+                done = agent.start(task['id'])
+                self.assertEqual(done['status'], '已完成', done.get('error'))
+                content = archive.report(done['id'], done['version'])['content']
+                for profile in ('standard', 'detailed'):
+                    with self.subTest(profile=profile):
+                        page = render_html(content, resources, profile=profile)
+                        _, document = read_presentation_document(page)
+                        self.assertEqual(document['template']['id'], 'report-' + profile)
+                        self.assertEqual(document['content_hash'], done['delivery']['digest'])
+            finally:
+                agent.close_runtime()
+
     def test_assemble_dispatches_only_selected_platform_and_never_installs_skill(self):
         builder = load('packaging/assemble_release.py', 'rh_platform_assembly')
         with tempfile.TemporaryDirectory(dir=ROOT / 'result/acceptance') as folder:
@@ -121,6 +148,38 @@ class DualPlatformTests(unittest.TestCase):
             self.assertNotIn('/usr/bin/sandbox-exec', calls[0])
             self.assertFalse((project / 'dist').exists())
 
+    def test_saved_original_html_must_match_its_archived_bytes(self):
+        verifier = load('packaging/app/windows/verify_windows.py', 'rh_saved_html_probe')
+        archived = '<main>原始交付</main>'
+        digest = hashlib.sha256(archived.encode('utf-8')).hexdigest()
+        delivery = dict(version=1, digest='a' * 64, html_sha256=digest)
+        case = dict(task_id='task', case='mechanism')
+
+        def read(route, *, text=False, raw=False):
+            if raw:
+                self.assertFalse(text)
+                self.assertEqual(route, '/api/tasks/task/report/1')
+                return original.encode('utf-8')
+            if not text:
+                return dict(status='已完成', version=1, ledger=dict(used={}), delivery=delivery)
+            profile = route.rsplit('=', 1)[1]
+            document = dict(profile=profile, template=dict(id='report-' + profile), blocks=['正文'],
+                            dataset=dict(rows=[1]), content_hash=delivery['digest'])
+            return '<main></main><script id="rh-publication-document">' + json.dumps(document) + '</script>'
+
+        client = SimpleNamespace(call=read)
+        original = archived
+        hashes = verifier._saved_reports(client, [case])[0]['html_sha256']
+        self.assertEqual(hashes['original'], digest)
+        self.assertNotEqual(hashes['original'], hashes['standard'])
+        original = '<main>其他版次</main>'
+        with self.assertRaisesRegex(RuntimeError, '原始HTML'):
+            verifier._saved_reports(client, [case])
+        original = archived
+        del delivery['html_sha256']
+        with self.assertRaisesRegex(RuntimeError, '原始HTML'):
+            verifier._saved_reports(client, [case])
+
     def test_installer_version_and_arguments_are_rh_only(self):
         installer = load('packaging/app/windows/windows_installer.py', 'rh_installer_contract')
         command = installer.installer_command('ISCC.exe', 'ResearchHelper.iss', '/payload', Path('/output/setup.exe'), '0.10.0', '/icon.ico')
@@ -147,6 +206,44 @@ class DualPlatformTests(unittest.TestCase):
             self.assertEqual(receipt['status'], 'failed_not_published')
             self.assertFalse(receipt['published'])
             self.assertFalse(receipt['installed'])
+
+    def test_installed_launch_checks_runtime_and_isolated_paths(self):
+        verifier = load('packaging/app/windows/verify_windows.py', 'rh_installed_launch')
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder).resolve()
+            installed = workspace / 'installed'
+            backend = installed / 'Resources/backend/researchhelper-server/researchhelper-server.exe'
+            backend.parent.mkdir(parents=True)
+            backend.touch()
+            for fault in ('', 'runtime_version', 'store', 'webview_profile', 'backend', 'created_store'):
+                with self.subTest(fault=fault):
+                    def probe(command, **options):
+                        self.assertEqual(command, [str(installed / 'ResearchHelper.exe'),
+                                                   '--check-webview2', '--launch-paths'])
+                        env = options['env']
+                        self.assertNotIn('WEBVIEW2_USER_DATA_FOLDER', env)
+                        self.assertNotIn('RESEARCHHELPER_DESKTOP_PORT', env)
+                        store = Path(env['RESEARCHHELPER_STORE'])
+                        self.assertEqual(store.parent, Path(options['cwd']))
+                        self.assertTrue(store.is_relative_to(workspace))
+                        record = {'runtime_version': '135.0.1.2', 'store': str(store),
+                                  'backend': str(backend), 'webview_profile': str(store / 'webview2')}
+                        if fault == 'created_store':
+                            store.mkdir()
+                        elif fault:
+                            record[fault] = 'unexpected'
+                        return SimpleNamespace(stdout=json.dumps(record))
+                    with patch.dict(verifier.os.environ, {'WEBVIEW2_USER_DATA_FOLDER': 'external',
+                                    'RESEARCHHELPER_DESKTOP_PORT': '9999'}), patch.object(
+                            verifier.subprocess, 'run', side_effect=probe):
+                        if fault:
+                            with self.assertRaises(RuntimeError):
+                                verifier.verify_installed_launch(installed, workspace)
+                        else:
+                            result = verifier.verify_installed_launch(installed, workspace)
+                            self.assertEqual(result['runtime_version'], '135.0.1.2')
+                            self.assertFalse(result['native_window_opened'])
+                    self.assertEqual(list(workspace.iterdir()), [installed])
 
     def test_verification_install_does_not_register_or_make_shortcuts(self):
         source = (ROOT / 'packaging/app/windows/ResearchHelper.iss').read_text(encoding='utf-8-sig')
@@ -177,6 +274,21 @@ class DualPlatformTests(unittest.TestCase):
         self.assertIn('ShowPrintUI', source)
         self.assertNotIn('OPTIONHELPER_URL', source)
         self.assertNotIn('/opt/anaconda3', source)
+
+    def test_windows_runtime_probe_precedes_store_and_backend(self):
+        source = (ROOT / 'products/app/desktop/windows/Program.cs').read_text()
+        probe, startup = source.split('ApplicationConfiguration.Initialize();', 1)
+        self.assertIn('var version = RequireWebViewRuntime();', probe)
+        self.assertIn('Console.WriteLine(version);', probe)
+        self.assertIn('Environment.ExitCode = 1;', probe)
+        runtime_check = startup.index('RequireWebViewRuntime();')
+        self.assertIn('Environment.ExitCode = 1;',
+                      startup[runtime_check:startup.index('var backend = BackendPath();')])
+        self.assertLess(runtime_check, startup.index('Directory.CreateDirectory(state);'))
+        self.assertLess(runtime_check, startup.index('StartBackend(backend, state)'))
+        self.assertEqual(source.count('CoreWebView2Environment.GetAvailableBrowserVersionString()'), 1)
+        self.assertIn('error is WebView2RuntimeNotFoundException', source)
+        self.assertIn('MessageBox.Show(this, Program.WebViewStartupFailure(error)', source)
 
     def test_windows_keeps_opaque_vendor_com_dependency_without_mac_exclusion(self):
         source = (ROOT / 'packaging/app/windows/build_windows.py').read_text()

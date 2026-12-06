@@ -1,12 +1,11 @@
 """Page-local addresses preserve source bytes and cannot bridge read windows."""
 import copy
-import json
 import unittest
 
-from tests import ROOT
 from tests import test_method_excerpt_selection as previous
+from tests.original_reading_fixture import original_task
 from tests.probe_etf_extraction_context import payload_for
-from researchhelper.contracts import ContractError,canonical
+from researchhelper.contracts import ContractError,canonical,fingerprint
 from researchhelper.output_schema import (_original_span_choices,_original_span_schema,
     _local_span_address,_expand_local_span,_span_fragments,original_span_output_schema,
     original_span_prompt,decode_original_spans,provider_request_schema,ORIGINAL_SPAN_PROTOCOL)
@@ -104,12 +103,11 @@ class OriginalLocalSpanTests(unittest.TestCase):
             self.assertEqual(original_span_output_schema(task,self.views)['properties']['selections'],
                              self.base.schema['properties']['selections'])
 
-    def test_four_originals_and_failed_packaged_input_fit_without_trimming_or_larger_budget(self):
-        for name in ('autonomous-data-phase-yr9yq5lu','one-sentence-research-a0io_uh2'):
-            path=ROOT/'result/acceptance'/name/'task.json';original=path.read_bytes()
-            task=json.loads(original);task.update({POLICY:1,'structured_schema_sharing_version':1,
-                'method_excerpt_selection_version':1,'method_literal_address_version':1})
-            task['input_hash']=input_fingerprint(task);payload=payload_for(task)
+    def test_comparison_and_four_originals_fit_without_trimming_or_larger_budget(self):
+        for dense in (False,True):
+            task=original_task(dense=dense)
+            original=fingerprint(task)
+            payload=payload_for(task)
             schema=original_span_output_schema(task,payload['untrusted_sources'])
             projected=original_span_prompt(payload,task)
             self.assertEqual(projected['questions'],payload['questions'])
@@ -117,4 +115,4 @@ class OriginalLocalSpanTests(unittest.TestCase):
             self.assertLessEqual(len(canonical(projected))+len(canonical(provider_request_schema(
                 task,schema,ORIGINAL_SPAN_PROTOCOL))),MAX_CONTEXT_CHARACTERS)
             self.assertEqual(task['ledger']['limits'],dict(data_requests=100,model_calls=8,seconds=600))
-            self.assertEqual(path.read_bytes(),original)
+            self.assertEqual(fingerprint(task),original)

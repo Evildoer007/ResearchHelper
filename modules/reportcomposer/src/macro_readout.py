@@ -3,7 +3,7 @@
 from decimal import Decimal
 
 from .contracts import fingerprint
-from .monthly_statistics import (CELL_KIND, FIELDS, PMI_FIELDS, RETAIL_STUDY, pmi_quote_readout_scope,
+from .monthly_statistics import (CELL_KIND, FIELDS, PMI_FIELDS, PRICE_READOUT, RETAIL_STUDY, pmi_quote_readout_scope,
                                  pmi_release_context, selected_series, study_scope)
 from .planning import input_fingerprint
 
@@ -39,12 +39,15 @@ def _draft_section(title, analysis, rows, calculations, notes, *, chart_fields=(
 
 
 def pmi_market_readout(task, facts, calculations):
-    """Compose a dated cross-market study from verified release cells and calculated returns."""
+    """Compose a dated market study from verified release cells and calculated returns."""
     from .subject_scope import subject_key
 
     scope = pmi_quote_readout_scope(task)
     if not scope or not (release := pmi_release_context(task, scope)):
         return None
+    cross_market = len(scope['markets']) > 1
+    market_name = 'A股与港股' if cross_market else ('A股' if scope['markets'] == ['mainland'] else '港股')
+    title_market = 'A港股' if cross_market else market_name
     series = selected_series(row for row in facts if row['artifact_id'] == release['source_ref'])
     period = release['reference_month']
     levels = [series.get(field, {}).get(period) for field in PMI_FIELDS]
@@ -95,7 +98,7 @@ def pmi_market_readout(task, facts, calculations):
     (_, last_close), = actual_ends
     conclusion = (f'{_month(period)}制造业PMI为{_reading(levels[0])}，{macro_signal}。'
                   f'截至{last_close}收盘，{close_signal}。'
-                  '短窗价格排序不足以识别PMI的净影响，周期盈利与港股相对强弱需要各自的证据。')
+                  '短窗价格变化不足以识别PMI的净影响，周期盈利与标的表现需要各自的证据。')
     macro_rows = [*levels, *(row for row in changes if row)]
     marked = release['displayed_release_time'].replace(' +08:00', '（北京时间）')
     readings = '。'.join(level_text(row, change) for row, change in zip(levels, changes, strict=True))
@@ -113,30 +116,38 @@ def pmi_market_readout(task, facts, calculations):
     market_story = '。'.join(f'{group[-1]["code"]}首日{pct(group[0])}、次日{pct(group[1])}、累计{pct(group[2])}'
                            for group in ranked) + '。'
     directions = [{Decimal(group[index]['exact']).compare(0) for group in ranked} for index in range(2)]
-    if directions == [{1}, {-1, 1}]:
-        market_story += '首日普涨后，次日已出现方向分化，港股与A股的持续性需要分别判断。'
-    elif directions == [{-1}, {-1, 1}]:
+    if directions[0] == {1} and {-1, 1} <= directions[1]:
+        market_story += '首日普涨后，次日已出现方向分化。相对强弱是否持续，要看各标的随后几个交易日的表现。'
+    elif directions[0] == {-1} and {-1, 1} <= directions[1]:
         market_story += '首日普跌后，次日已出现方向分化，不能把连续两日视为同一轮抛压。'
+    elif len(returns) == 1:
+        market_story += '两日收盘可以比较短期价格反应。检验这次变化是否特异，还要对照同窗口的市场基准。'
     else:
         market_story += '比较两个交易日的方向和幅度，有助于区分共同波动与个别标的的持续变化。'
-    market = _draft_section('发布后首日与次日的跨市场反应', market_story, quotes, all_returns,
-                            ('两地交易日由各自的交易所日历核对。',))
+    market = _draft_section(f'发布后首日与次日的{market_name}表现', market_story, quotes, all_returns,
+                            ('各标的交易日由相应交易所日历核对。',))
     market['detail_analysis'] = (f'以发布前最近收盘为基准，对照{window_label}的收盘路径。'
-        '单日涨跌按本日收盘除以前一交易日收盘减一，累计涨跌用区间两端复算。'
-        '港股价格按行情接口返回的人民币口径列示，汇率变动可能影响与港币本地回报的对比。')
+        '单日涨跌按本日收盘除以前一交易日收盘减一，累计涨跌用区间两端复算。')
+    hong_kong_currencies = {row.get('currency') for row in quotes if row['code'].upper().endswith('.HK')}
+    if hong_kong_currencies & {'RMB', 'CNY'}:
+        market['detail_analysis'] += '港股的人民币报价与港币报价应分别计算，换算时需统一汇率口径。'
     mechanism = _draft_section('相对表现的传导与反证',
         '周期资产主要通过订单、利润率和盈利预期消化制造业信号。'
-        '港股的相对表现还取决于行业构成与风险偏好。优先检验港股强势能否在扣除宽基表现后保留，'
-        '以及它是否集中在制造业直接暴露有限的成分。若相对强势主要由同期市场普涨解释，则应降低对行业传导的权重。',
+        '标的的行业构成与风险偏好也会影响价格。可先扣除同窗口宽基的变化，'
+        '再比较制造业暴露较高与较低的标的。若调整后的差异明显收窄，应降低对行业传导的判断权重。',
         [*levels, *quotes], all_returns, ())
     mechanism['detail_analysis'] = (
         '先把发布值与发布前可得的市场一致预期比较，再检验价格反应与意外方向是否一致。'
-        '结合港股宽基、科技基准及人民币汇率检查共同扰动，并用公开的基金基准、持仓和净值区分成分暴露和交易折溢价。'
-        '若调整这些因素后相对涨幅消失，或同类事件未重复出现差异，当前窗口无法支持PMI敏感度的排序。')
-    return dict(title=f'{_month(period)}制造业PMI与A港股市场反应', conclusion=conclusion,
-        sections=[macro,market,mechanism], organization='research',
-        risks=['发布前一致预期和同期扰动未纳入本次对比，宏观方向与价格方向的差异不能直接归因。',
-               '跨市场收盘时刻与报价币种不同，ETF交易价格也受折溢价影响，区间价格变化不等同于总回报。'])
+        '用同一市场的宽基和行业暴露相近的基准检查共同扰动。'
+        '若扣除同期市场和行业表现后，标的之间的差异消失，当前窗口就无法支持PMI敏感度的排序。'
+        + ('跨市场比较还要检查收盘时点和报价币种。' if cross_market else ''))
+    risks = ['发布前一致预期和同期扰动未纳入本次对比，宏观方向与价格方向的差异不能直接归因。']
+    price_limit = '区间收盘价变化未计入分红。'
+    if 'ETF' in task['question'].upper() or '基金' in task['question']:
+        price_limit += 'ETF交易价格还受折溢价影响。'
+    risks.append(price_limit)
+    return dict(title=f'{_month(period)}制造业PMI与{title_market}市场反应', conclusion=conclusion,
+        sections=[macro,market,mechanism], organization='research', risks=risks)
 
 
 def _retail_readout(task, scope, series, facts, calculations):
@@ -145,6 +156,11 @@ def _retail_readout(task, scope, series, facts, calculations):
         return None
     first, last = periods[0], periods[-1]
     previous = periods[-2]
+
+    def month_label(period):
+        label = _month(period)
+        return label if first[:4] == last[:4] else f'{period[:4]}年{label}'
+
     by_id = {row['id']: row for row in facts}
     rate_fields = ('retail', 'ex_auto', 'goods', 'catering')
     rates = {key: [series.get(key, {}).get(period) for period in periods] for key in rate_fields}
@@ -157,44 +173,69 @@ def _retail_readout(task, scope, series, facts, calculations):
         return _draft_section(title, '\n\n'.join(paragraphs), cited, used, notes, chart_fields=chart_fields)
 
     def signed_change(value):
-        return ('上升' if value > 0 else '下降') + _number(abs(value)) + '个百分点' if value else '持平'
+        if not value:
+            return '持平'
+        amount = _number(abs(value))
+        if amount == '0':
+            return '基本持平'
+        return ('上升' if value > 0 else '下降') + amount + '个百分点'
+
+    def contribution(points):
+        value = _number(abs(points))
+        if value == '0':
+            return '对社零同比的影响接近零'
+        return ('拉动' if points > 0 else '拖累') + f'社零同比约{value}个百分点'
 
     logics = []
     headline = [row for row in rates['retail'] if row]
     excluding = [row for row in rates['ex_auto'] if row]
     conclusion = ''
     judgment = '证据不足'
+    headline_title = '社零总量与增速'
+    latest_change = None
     if headline:
-        text = '、'.join(_month(row['period']) + _reading(row) for row in headline)
+        text = '、'.join(month_label(row['period']) + _reading(row) for row in headline)
         paragraphs = [f'社零名义同比为{text}。']
         if len(headline) > 1:
             latest = headline[-1]
-            change = Decimal(latest['raw_value']) - Decimal(headline[-2]['raw_value'])
-            level = '增长' if latest['value'] > 0 else ('下降' if latest['value'] < 0 else '持平')
-            value = (f'{_month(latest["period"])}社零同比{level}{_number(abs(Decimal(latest["raw_value"])))}%'
-                     if latest['value'] else f'{_month(latest["period"])}社零同比持平')
-            conclusion = f'{value}，较{_month(headline[-2]["period"])}{signed_change(change)}。'
+            prior = headline[-2]
+            change = Decimal(latest['raw_value']) - Decimal(prior['raw_value'])
+            if (prior['period'], latest['period']) == (previous, last):
+                latest_change = change
+            direction = '回升' if change > 0 else '回落' if change < 0 else '持平'
+            headline_title = f'社零同比增速{direction}'
+            level = '增长' if latest['value'] > 0 else '下降'
+            month = month_label(latest['period'])
+            value = (f'{month}社零同比{level}{_number(abs(Decimal(latest["raw_value"])))}%'
+                     if latest['value'] else f'{month}社零同比持平')
+            conclusion = f'{value}，较{month_label(prior["period"])}{signed_change(change)}。'
             if len(headline) == len(periods):
                 pace = [row['value'] for row in headline]
                 if len(pace) >= 3 and pace[-2] > pace[-3] and pace[-1] <= pace[-3]:
                     judgment = '阶段性回升后回落'
-                    paragraphs.append(f'{_month(previous)}的提速在{_month(last)}回吐，增速回到{_month(periods[-3])}水平附近。'
-                                      if pace[-1] == pace[-3] else
-                                      f'{_month(previous)}的提速在{_month(last)}回吐，增速低于{_month(periods[-3])}。')
+                    baseline = month_label(periods[-3])
+                    movement = f'回到{baseline}水平' if pace[-1] == pace[-3] else f'低于{baseline}'
+                    paragraphs.append(f'{month_label(previous)}的提速在{month_label(last)}回吐，增速{movement}。')
                 elif all(after > before for before, after in zip(pace, pace[1:])):
                     judgment = '社零连续改善' if len(pace) >= 3 else '社零增速回升'
                     paragraphs.append('所选月份的名义销售增速逐期改善，持续程度可结合分项确认。')
                 else:
                     judgment = ('社零同比回落' if change < 0 else
-                                '社零最近一月回升' if change > 0 else '社零最近一月持平')
+                                '社零同比回升' if change > 0 else '社零同比持平')
             if rates['ex_auto'][-2] and rates['ex_auto'][-1]:
-                split_pace = _movement(rates['ex_auto'][-2], rates['ex_auto'][-1])
-                paragraphs.append(f'剔除汽车后，最近两月增速{split_pace}。这一口径涵盖其他商品和餐饮，'
-                                  '有助于区分车市变动与更广的消费品需求。')
+                prior_other, latest_other = rates['ex_auto'][-2:]
+                split_pace = _movement(prior_other, latest_other)
+                paragraphs.append(f'剔除汽车后，{month_label(previous)}至{month_label(last)}的同比增速{split_pace}。')
+                other_change = Decimal(latest_other['raw_value']) - Decimal(prior_other['raw_value'])
+                if latest_change and latest_change * other_change > 0:
+                    judgment_direction = '加快' if latest_change > 0 else '放缓'
+                    paragraphs.append(f'两项名义增速同步{judgment_direction}，变化也出现在非汽车消费中。')
+                elif latest_change and latest_change * other_change < 0:
+                    paragraphs.append('总额与非汽车消费的增速方向不同，判断消费是否普遍改善需要区分两者。')
         else:
-            conclusion = f'{_month(headline[0]["period"])}社零名义同比为{_reading(headline[0])}。'
+            conclusion = f'{month_label(headline[0]["period"])}社零名义同比为{_reading(headline[0])}。'
         chart = ('retail', 'ex_auto') if len(headline) == len(excluding) == len(periods) >= 3 else ()
-        logics.append(section('社零总量与回暖节奏', [''.join(paragraphs)], ('retail', 'ex_auto'), chart_fields=chart,
+        logics.append(section(headline_title, [''.join(paragraphs)], ('retail', 'ex_auto'), chart_fields=chart,
                               notes=('同比采用当月名义值，使用各月最新已发布的统计局公报。',)))
 
     composition = []
@@ -202,23 +243,29 @@ def _retail_readout(task, scope, series, facts, calculations):
     for key in ('goods', 'catering'):
         before, current = rates[key][-2:]
         if current:
-            movement = '同比' + (_movement(before, current) if before else '为' + _reading(current))
-            composition.append(FIELDS[key][0].removesuffix('同比') + movement)
+            label = FIELDS[key][0].removesuffix('同比') + '同比'
+            if before and Decimal(before['raw_value']) != Decimal(current['raw_value']):
+                direction = '升至' if Decimal(current['raw_value']) > Decimal(before['raw_value']) else '降至'
+                composition.append(f'{label}由{month_label(previous)}的{_reading(before)}'
+                                   f'{direction}{month_label(last)}的{_reading(current)}')
+            else:
+                verb = '维持' if before else '为'
+                composition.append(f'{month_label(last)}{label}{verb}{_reading(current)}')
     if composition:
-        text = f'{_month(last)}' + '，'.join(composition) + '。'
+        text = '。'.join(composition) + '。'
         goods = next((row for row in used if row['component'] == '商品零售'), None)
         if goods:
             share = Decimal(goods['inputs']['subset']) / Decimal(goods['inputs']['total']) * 100
             text += f'商品零售约占社零{_number(share, 0)}%，其增速变化对总量读数影响更大。'
         if len(used) == 2:
             good, dining = (Decimal(row['exact']) for row in used)
-            if good >= Decimal('0.05') and dining >= Decimal('0.05'):
-                text += '按上年同期销售额加权估算，商品与餐饮分别拉动社零' + _number(good) + '和' + _number(dining) + '个百分点。'
+            text += (f'按上年同期销售额加权估算，{month_label(last)}商品零售{contribution(good)}，'
+                     f'餐饮{contribution(dining)}。')
             earlier = [contributions.get((label, previous)) for label in ('商品零售', '餐饮')]
             if all(earlier):
                 shifts = [value - Decimal(row['exact']) for value, row in zip((good, dining), earlier, strict=True)]
                 if shifts[0] < shifts[1] < 0:
-                    text += '两类消费对社零增长的贡献均较上月收窄，商品零售贡献回落更多。'
+                    text += f'两类消费对社零增长的贡献均较{month_label(previous)}收窄，商品零售贡献回落更多。'
                     used.extend(earlier)
         logics.append(section('商品零售与餐饮的贡献', [text], ('goods', 'catering'), used,
             notes=('商品与餐饮是互斥的消费类型。汽车归入商品零售，贡献不可重复加总。',)))
@@ -231,26 +278,18 @@ def _retail_readout(task, scope, series, facts, calculations):
     if auto and other:
         auto_points, other_points = [Decimal(row['exact']) for row in (auto, other)]
 
-        def contribution(points):
-            value = _number(abs(points))
-            if value == '0':
-                return '贡献接近零'
-            return ('拉动' if points > 0 else '拖累') + f'社零同比约{value}个百分点'
-
-        text = f'{_month(last)}剔除汽车后的消费品和餐饮合计{contribution(other_points)}，汽车{contribution(auto_points)}。'
+        text = f'{month_label(last)}剔除汽车后的消费品和餐饮合计{contribution(other_points)}，汽车{contribution(auto_points)}。'
         title = '汽车与其他消费的贡献分解'
         if auto_before and other_before:
             auto_change = auto_points - Decimal(auto_before['exact'])
             other_change = other_points - Decimal(other_before['exact'])
-            text += f'较{_month(previous)}，两者贡献分别{signed_change(other_change)}和{signed_change(auto_change)}。'
-            if auto_points < 0 and other_change < 0 < auto_change:
-                if auto_change + other_change < 0:
-                    conclusion += '汽车仍拖累总量，非汽车消费放缓主导本月回落。'
-                    text += '汽车拖累较上月减轻，部分抵消了其他消费放缓的影响。'
-                    title = '汽车拖累与社零降温的来源'
-        item = section(title, [text], ('retail', 'ex_auto'), attribution,
-            notes=('用当月金额及已公布同比反推上年同期基数。汽车按社零扣除非汽车部分估算。'
-                   '公报增速及金额四舍五入，贡献为估算值。',))
+            text += f'较{month_label(previous)}，两者贡献分别{signed_change(other_change)}和{signed_change(auto_change)}。'
+            if (latest_change is not None and latest_change < 0 and auto_points < 0
+                    and other_change < 0 < auto_change and auto_change + other_change < 0):
+                conclusion += f'汽车仍拖累总量，非汽车消费放缓是{month_label(last)}增速回落的主要来源。'
+                text += f'汽车拖累较{month_label(previous)}减轻，部分抵消了其他消费放缓的影响。'
+                title = '汽车拖累与社零降温的来源'
+        item = section(title, [text], ('retail', 'ex_auto'), attribution)
         if len(attribution) == 4:
             item['macro_retail_bridge'] = True
         logics.append(item)
@@ -269,10 +308,12 @@ def _retail_readout(task, scope, series, facts, calculations):
     count = requested_strategy_count(task['question'])
     if count and count < len(logics):
         related = logics[count-1:]
-        combined = dict(related[0], title='消费回暖的节奏与来源',
-                        analysis='\n\n'.join(logic['analysis'] for logic in related))
+        title = '社零增速与消费结构' if count == 1 else '商品、餐饮与汽车的贡献'
+        combined = dict(related[0], title=title, analysis='\n\n'.join(logic['analysis'] for logic in related))
         for key in ('data_refs', 'source_refs', 'calculation_refs', 'workpaper_notes'):
             combined[key] = list(dict.fromkeys(value for logic in related for value in logic[key]))
+        if any(logic.get('macro_retail_bridge') for logic in related):
+            combined['macro_retail_bridge'] = True
         logics[count-1:] = [combined]
     date_range = (f'{first[:4]}年{_month(first)}至{_month(last)}' if first[:4] == last[:4]
                   else f'{first[:4]}年{_month(first)}至{last[:4]}年{_month(last)}')
@@ -282,11 +323,56 @@ def _retail_readout(task, scope, series, facts, calculations):
         ])
 
 
+def _price_readout(scope, series, calculations):
+    periods, fields = scope['periods'], scope['fields']
+    readings = {period: [series.get(field, {}).get(period) for field in fields] for period in periods}
+    available = {period: [row for row in rows if row] for period, rows in readings.items() if any(rows)}
+    if not available:
+        return None
+
+    def date_label(period):
+        return period[:4] + '年' + _month(period)
+
+    def values_text(period):
+        return date_label(period) + '，' + '、'.join(row['label'] + '为' + _reading(row) for row in available[period]) + '。'
+
+    latest = max(available)
+    first, last = periods[0], periods[-1]
+    endpoints = {(group[first]['id'], group[last]['id']) for field, group in series.items()
+                 if field in fields and first != last and first in group and last in group}
+    moves = [row for row in calculations if row['method'] == 'raw_percentage_points_v1'
+             and tuple(row['data_refs']) in endpoints]
+    detail = [values_text(period) for period in available if period != latest]
+    if moves:
+        changes = []
+        for row in moves:
+            change = Decimal(row['exact'])
+            value = _number(abs(change)) + '个百分点'
+            changes.append(row['label'].removesuffix('变化') + ('持平' if not change else
+                           ('上升' if change > 0 else '下降') + value))
+        detail.append(date_label(last) + '与' + date_label(first) + '相比，' + '、'.join(changes) + '。')
+    if not detail:
+        detail.append('同比读数按本月与上年同月比较。'
+                      + ('核心CPI剔除食品和能源价格。' if 'core' in fields else ''))
+    facts = [row for rows in available.values() for row in rows]
+    section = _draft_section('各期读数与同比口径' if len(periods) > 1 else '指标口径', ''.join(detail),
+        facts, moves, ('均采用国家统计局当月同比口径。比较两个月份时，差值以百分点计。',))
+    gaps = [f'{date_label(period)}{FIELDS[field][0]}缺少已核验读数。' for period, rows in readings.items()
+            for field, row in zip(fields, rows, strict=True) if row is None]
+    title = date_label(last) if first == last else date_label(first) + '至' + date_label(last)
+    return dict(title=title+'中国价格读数', conclusion=values_text(latest), sections=[section],
+                organization='fact' if len(periods) == 1 else 'comparison',
+                gaps=gaps, workpaper_only_gaps=True, judgment='已核对',
+                risks=['同比变化会受上年基数影响。判断价格当月大致方向时，可结合相应环比指标。'])
+
+
 def macro_demand_readout(task, facts, calculations):
     if not (scope := study_scope(task)) or not (series := selected_series(facts)):
         return None
     if scope.get('study') == RETAIL_STUDY:
         return _retail_readout(task, scope, series, facts, calculations)
+    if scope.get('study') == PRICE_READOUT:
+        return _price_readout(scope, series, calculations)
     periods = scope['periods']
     first, last = periods[0], periods[-1]
     fields = ('cpi', 'core', 'ppi', 'retail', 'ex_auto')
@@ -314,7 +400,7 @@ def macro_demand_readout(task, facts, calculations):
             '判断是否持续，用相同观察区间继续对照核心CPI环比、服务价格和更多商品类别。',)),
         ('retail', 'ex_auto', '消费品销售与汽车影响', (
             '社零使用当月名义同比。社零统计范围与CPI覆盖内容不同，估计实际消费量宜使用匹配的价格口径。',
-            '判断居民总需求需同时核对服务零售及假日和普遍价格变化。剔除汽车后的读数只捕捉非汽车消费品。',)),
+            '剔除汽车后的社零涵盖其他商品零售和餐饮收入。判断居民总需求还需核对服务零售、节假日错位及价格变化。',)),
     ):
         group, derived = values_for(a, b)
         if not group:
@@ -348,7 +434,7 @@ def macro_demand_readout(task, facts, calculations):
                 if spread:
                     impact = '拉低' if spread > 0 else '抬高'
                     relative = '高' if spread > 0 else '低'
-                    follow = f'{_month(last)}非汽车商品零售同比更{relative}，汽车类零售{impact}社零整体增速。'
+                    follow = f'{_month(last)}剔除汽车后的社零同比更{relative}，汽车类零售{impact}社零整体增速。'
         complete_chart = all(len(rows(key)) == len(periods) for key in (a, b)) and len(periods) >= 3
         logics.append(_draft_section(title, text + follow, group, derived, notes,
                                      chart_fields=(a, b) if complete_chart else ()))

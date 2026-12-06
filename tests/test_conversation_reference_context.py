@@ -58,6 +58,96 @@ class ConversationReferenceTests(unittest.TestCase):
         _write(engine, task, [])
         return [payload['conversation_context'] for payload in captured]
 
+    def test_declined_or_quoted_selector_cannot_bind_a_current_logic_to_an_older_report(self):
+        first = self.completed_parent()
+        child = self.agent.follow_up(first['id'], '继续研究上一轮的渠道。', start=False)
+        second = deepcopy(REPORT)
+        second['logics'][1]['implication'] = '第二轮单独核对的判断。'
+        current = self.agent.start(child['id'], dict(draft_report=second, data_requests=[]))
+        reopened = self.open_agent()
+        for message in (
+                '不用展开逻辑一，只展开逻辑二。',
+                '不要沿用第1轮的逻辑一。请展开逻辑二。',
+                '第1轮的逻辑一不必再展开，请解释“逻辑二”。',
+                '“第1轮的第一条逻辑”是格式例子。请展开逻辑二。',
+                '不要展开第1轮的逻辑一和第2轮的逻辑一，请展开逻辑二。'):
+            with self.subTest(message=message):
+                follow = reopened.follow_up(current['id'], message, start=False)
+                plan, writing = self.request_contexts(follow)
+                self.assertEqual(plan['focus']['logic_indices'], [2])
+                self.assertEqual(writing['focus']['source']['delivery_digest'], current['delivery']['digest'])
+                self.assertEqual(writing['focus']['logics'][0]['judgment']['text'], '第二轮单独核对的判断。')
+                self.assertNotIn('previous_answer', writing)
+                self.assertEqual(reopened.archive.get(follow['id'])['question'], message)
+        follow = reopened.follow_up(current['id'], '不要展开“逻辑二”，谈谈新的研究方向。', start=False)
+        context = conversation_context(follow)
+        self.assertNotIn('focus', context)
+        self.assertNotIn('previous_answer', context)
+        self.assertEqual(context['parent_binding']['task_id'], current['id'])
+
+    def test_each_logic_binds_to_its_own_report_in_a_mixed_reference(self):
+        first = self.completed_parent(owner_account='admin')
+        follow = self.agent.follow_up(first['id'], '继续核对渠道。', start=False)
+        report = deepcopy(REPORT)
+        report['logics'][0]['analysis'] = '第二轮第一条逻辑正文。'
+        report['logics'][1]['implication'] = '第二轮单独核对的判断。'
+        current = self.agent.start(follow['id'], dict(draft_report=report, data_requests=[]))
+        self.assertTrue(current.get('delivery'), current.get('error'))
+        self.agent.prepare_update(first['id'], '2090-01-01T00:00:00+08:00')
+        reopened = self.open_agent()
+        for message, expected in (
+                ('展开本轮逻辑二，并对照第1轮的逻辑一。', [(2, 2), (1, 1)]),
+                ('展开第1轮的逻辑一，并对照当前轮逻辑二。', [(1, 1), (2, 2)]),
+                ('展开逻辑二，再回看第1轮的逻辑一。', [(2, 2), (1, 1)]),
+                ('先展开第1轮的逻辑一，再展开逻辑二。', [(1, 1), (2, 2)]),
+                ('比较这轮与第1轮的第2条逻辑。', [(2, 2), (1, 2)]),
+                ('比较“本轮的逻辑二”和“第1轮的逻辑一”。', [(2, 2), (1, 1)]),
+                ('比较本轮的逻辑二和“第1轮的逻辑一”。', [(2, 2), (1, 1)]),
+                ('展开“本轮的逻辑二”，再对照“第1轮的逻辑一”。', [(2, 2), (1, 1)])):
+            with self.subTest(message=message):
+                task = reopened.follow_up(current['id'], message, start=False)
+                saved = reopened.archive.get(task['id'])
+                planning, writing = self.request_contexts(saved)
+                self.assertEqual(writing, conversation_context(saved))
+                self.assertEqual(task['input_hash'], input_fingerprint(saved))
+                self.assertEqual(writing['focus']['status'], 'located')
+                self.assertNotIn('previous_answer', writing)
+                for (ordinal, index), planned, selected in zip(
+                        expected, planning['focus']['references'], writing['focus']['references'], strict=True):
+                    source = first if ordinal == 1 else current
+                    self.assertEqual(planned['logic_indices'], [index])
+                    self.assertEqual(planned['source'], selected['source'])
+                    self.assertEqual(selected.get('round', 2), ordinal)
+                    self.assertEqual(selected['source']['task_id'], source['id'])
+                    self.assertEqual(selected['source']['research_version'], source['version'])
+                    self.assertEqual(selected['source']['delivery_digest'], source['delivery']['digest'])
+                    self.assertEqual(selected['logics'][0]['index'], index)
+                    if (ordinal, index) == (2, 2):
+                        self.assertEqual(selected['logics'][0]['judgment']['text'], report['logics'][1]['implication'])
+                    elif (ordinal, index) == (1, 1):
+                        self.assertEqual(selected['logics'][0]['analysis']['text'], REPORT['logics'][0]['analysis'])
+
+        duplicate = reopened.follow_up(current['id'], '第2轮的逻辑一和本轮的逻辑二一起看。', start=False)
+        focus = conversation_context(duplicate)['focus']
+        self.assertEqual(focus['round'], 2)
+        self.assertEqual(focus['logic_indices'], [1, 2])
+        self.assertEqual(focus['source']['delivery_digest'], current['delivery']['digest'])
+
+        switched = reopened.follow_up(current['id'], '切回第1轮的标的，再展开本轮的逻辑二。', start=False)
+        context = conversation_context(switched)
+        self.assertEqual(context['subject_reference']['source']['task_id'], first['id'])
+        self.assertEqual(context['focus']['source']['task_id'], current['id'])
+
+        missing = reopened.follow_up(current['id'], '比较第9轮的逻辑一和这一轮的逻辑二。', start=False)
+        focus = conversation_context(missing)['focus']
+        self.assertEqual(focus['status'], 'partial')
+        unavailable, present = focus['references']
+        self.assertEqual(unavailable, {'round':9, 'logic_indices':[1], 'status':'unavailable'})
+        self.assertEqual(present['source']['task_id'], current['id'])
+
+        ordinary = reopened.follow_up(current['id'], '本轮重新核对600519.SH的营业收入。', start=False)
+        self.assertNotIn('focus', conversation_context(ordinary))
+
     def test_numbered_logic_keeps_judgment_risk_and_condition_independent_of_analysis_length(self):
         parent = self.completed_parent()
         child = self.agent.follow_up(parent['id'], '策略逻辑2的反证和失效条件是什么？', start=False)

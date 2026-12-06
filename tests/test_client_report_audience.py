@@ -136,10 +136,40 @@ class ClientReportAudienceTests(unittest.TestCase):
         tree=html.document_fromstring(detail['html']);text=''.join(tree.xpath('//main//text()'))
         self.assertEqual(client['document']['content_hash'],detail['document']['content_hash'])
         self.assertEqual(client['document']['dataset'],detail['document']['dataset'])
-        for word in ('内部口径核验备注。','仅内部保存的接口诊断。','10000000000','数据依据','风险提示'):
+        for word in ('内部口径核验备注。','仅内部保存的接口诊断。','10,000,000,000','数据依据','风险提示'):
             self.assertIn(word,text)
+        self.assertIn('10000000000', tree.get_element_by_id('complete-report-data').text_content())
         self.assertTrue(tree.xpath('//*[@data-logic-detail="logic-1"]'))
         self.assertTrue(tree.xpath('//main//table'))
+
+    def test_current_detail_uses_readable_values_with_the_exact_inputs_one_click_away(self):
+        from researchhelper.publication_content import DRAFT_READING_POLICY, DRAFT_READING_VERSION
+
+        content = deepcopy(self.content)
+        draft = content['draft']
+        draft[DRAFT_READING_POLICY] = DRAFT_READING_VERSION
+        content['title'] = draft['title'] = '贵州茅台经营变化研究草稿'
+        pe = next(row for row in draft['facts'] if row['field'] == 'ths_pe_ttm_stock')
+        pe['raw_value'] = pe['value'] = 19.106934187556
+        content['content_hash'] = fingerprint({key: value for key, value in content.items() if key != 'content_hash'})
+        before = canonical(content)
+        standard = design(content, ROOT)
+        detailed = design(content, ROOT, profile='detailed')
+        page = html.document_fromstring(detailed['html'])
+        main = page.find('.//main').text_content()
+        self.assertEqual(page.find('.//h1').text_content(), '贵州茅台经营变化研究报告')
+        self.assertIn('10,000,000,000', main)
+        self.assertIn('19.11', main)
+        self.assertNotIn('19.106934187556', main)
+        self.assertNotIn('原始单位待核对', main)
+        self.assertNotIn('相关金额的计量单位尚未核实', main)
+        self.assertTrue(page.xpath('//main//a[@href="#complete-report-data"]'))
+        original = page.get_element_by_id('complete-report-data')
+        value, unit = original.xpath('.//tr[@data-observation-id=$ref]/td/text()', ref=pe['id'])[-2:]
+        self.assertEqual((value, unit), ('19.106934187556', pe['unit']))
+        self.assertEqual(standard['document']['dataset'], detailed['document']['dataset'])
+        self.assertEqual(page.get_element_by_id('risk').xpath('following-sibling::*[not(self::footer)]'), [])
+        self.assertEqual(canonical(content), before)
 
     def test_risk_does_not_disappear_when_only_per_logic_risks_were_supplied(self):
         content=deepcopy(self.content);content['draft']['risks']=[]
@@ -196,7 +226,9 @@ class ClientReportAudienceTests(unittest.TestCase):
         upside = '若回款继续改善，利润表现可能更稳'
         trigger = '若主要客户延后付款，则判断失效'
         internal_trigger = '若应收融资中断，则判断被推翻'
+        detail_trigger = '若核心合同取消，则判断失效'
         logic['analysis'] = upside + '，' + trigger + '。历史订单仍可核对。'
+        logic['detail_analysis'] = '需复核历史订单的合同期限。' + detail_trigger + '。'
         logic['workpaper_notes'].append('内部约定以月报复核。风险：' + internal_trigger + '。')
         content['content_hash'] = fingerprint({key: val for key, val in content.items() if key != 'content_hash'})
         before = canonical(content)
@@ -210,8 +242,10 @@ class ClientReportAudienceTests(unittest.TestCase):
                 self.assertIn('历史订单仍可核对。', paper)
                 self.assertNotIn(trigger, paper)
                 self.assertNotIn(internal_trigger, paper)
+                self.assertNotIn(detail_trigger, paper)
                 self.assertEqual(risk.text_content().count(trigger), 1)
-                self.assertEqual(internal_trigger in risk.text_content(), profile == 'detailed')
+                self.assertEqual(risk.text_content().count(detail_trigger), 1)
+                self.assertEqual(risk.text_content().count(internal_trigger), int(profile == 'detailed'))
                 self.assertEqual('内部约定以月报复核。' in paper, profile == 'detailed')
                 self.assertEqual(tree.xpath('//aside[@class="report-toc"]//a/@href')[-1], '#risk')
                 self.assertEqual(canonical(content), before)

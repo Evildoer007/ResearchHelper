@@ -98,11 +98,50 @@ class PermanentReleaseCleanupTests(unittest.TestCase):
         self.assertTrue(demo.parent.joinpath('candidate.json').is_file())
         self.assertEqual(raw.read_bytes(),b'original research');self.assertEqual(report.read_text(),'original report')
 
+    def test_new_build_retires_its_displaced_deliveries_without_reading_historic_demo_bytes(self):
+        previous = self.demo()
+        recorded_release(self.root, 'demo-old', demo=directory_record(previous), artifacts={
+            'dmg': dict(path=str(self.old), sha256=retention.digest(self.old), bytes=self.old.stat().st_size)})
+        history = self.root/'result/build-candidates/older/demo'
+        history.mkdir(parents=True)
+        (history/'manifest.json').write_text('{}')
+        ancient = self.archive(b'older image', 'app')
+        recorded_release(self.root, 'older', demo=directory_record(history), artifacts={
+            'dmg': dict(path=str(ancient), sha256=retention.digest(ancient), bytes=ancient.stat().st_size)})
+        self.candidate['previous_artifacts'] = [str(self.old), str(self.old_skill)]
+        from artifact_integrity import verify_directory
+
+        def verify(record, payload):
+            self.assertNotEqual(Path(record['path']), history)
+            return verify_directory(record, payload)
+
+        with patch('artifact_integrity.verify_directory', side_effect=verify):
+            result = retention.apply_inventory(self.inventory(include_old_demos=True, replaced_only=True))
+        self.assertEqual(result['deleted'], 3)
+        self.assertFalse(self.old.exists())
+        self.assertFalse(self.old_skill.exists())
+        self.assertFalse(previous.exists())
+        self.assertTrue(ancient.is_file())
+        self.assertTrue((history/'manifest.json').is_file())
+
     def test_unknown_demo_file_prevents_selection(self):
         demo=self.demo();(demo/'original.sqlite').write_bytes(b'original')
         result=retention.apply_inventory(self.inventory(include_old_demos=True))
         self.assertEqual(result['status'],'retired_permanently')
         self.assertEqual((demo/'original.sqlite').read_bytes(),b'original')
+
+    def test_cloud_placeholders_do_not_block_verified_local_release_cleanup(self):
+        demo = self.demo()
+        placeholders = {self.old_skill, demo / 'index.html'}
+        with patch.object(retention, '_is_cloud_placeholder', side_effect=placeholders.__contains__), \
+             patch('artifact_integrity.verify_directory', side_effect=AssertionError('Cannot read cloud bytes')):
+            result = retention.apply_inventory(self.inventory(include_old_demos=True))
+        self.assertEqual(result['deleted'], 1)
+        self.assertFalse(self.old.exists())
+        self.assertEqual({row['path'] for row in result['skipped'] if '未下载' in row['reason']},
+                         {str(demo), str(self.old_skill)})
+        self.assertTrue(all(path.is_file() for path in placeholders))
+        self.assertTrue(self.current.is_file())
 
     def test_new_file_during_tree_deletion_is_preserved_and_not_called_success(self):
         demo=self.demo();original=Path.unlink
@@ -121,7 +160,8 @@ class PermanentReleaseCleanupTests(unittest.TestCase):
     def app(self):
         app=self.root/'versions/app/v0.9.0/ResearchHelper.app';(app/'Contents/MacOS').mkdir(parents=True)
         (app/'Contents/Info.plist').write_bytes(plistlib.dumps(dict(CFBundleName='ResearchHelper',
-            CFBundleIdentifier='io.researchhelper.app',CFBundleExecutable='ResearchHelper',CFBundleShortVersionString='0.9.0')))
+            CFBundleIdentifier='io.researchhelper.app',CFBundleExecutable='ResearchHelper',
+            CFBundleShortVersionString='0.9.0',CFBundleVersion='0.9.0')))
         (app/'Contents/MacOS/ResearchHelper').write_bytes(b'compiled fixture')
         (app/'Contents/alias').symlink_to('MacOS',target_is_directory=True)
         (app/'Contents/current').symlink_to('alias/ResearchHelper')

@@ -105,9 +105,9 @@ struct NativeWorkbenchRender {
         view))
     if desk {
       try check(
-        label + " five readable stage targets",
+        label + " four readable research views",
         truth(
-          "[...document.querySelectorAll('.views button')].length===5&&[...document.querySelectorAll('.views button')].every(el=>{let r=el.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth+1&&r.height>=44&&parseFloat(getComputedStyle(el).fontSize)>=13})",
+          "(()=>{const tabs=[...document.querySelectorAll('.views [role=tab]')];return tabs.map(tab=>tab.textContent.trim()).join(',')==='研究概览,数据来源,研究底稿,研究报告'&&tabs.every(el=>{const r=el.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth+1&&r.height>=44&&parseFloat(getComputedStyle(el).fontSize)>=13})})()",
           view))
     } else {
       try check(
@@ -198,11 +198,29 @@ struct NativeWorkbenchRender {
       _ = try script("document.querySelector('[data-mode=chat]').click();true", owner.webView)
       try layout("chat-1440-" + name, owner, desk: false)
       try check(
-        "chat-1440-" + name + " one link opens the saved standard report",
-        truth(
-          "(()=>{const cards=document.querySelectorAll('#chat a.artifact-card'),card=cards[0];if(cards.length!==1)return false;const rect=card.getBoundingClientRect();const route=new URL(card.href);return card.target==='_blank'&&route.pathname==='/api/tasks/'+selected.id+'/report/'+selected.delivery.version&&rect.width<=card.parentElement.getBoundingClientRect().width&&rect.height>=44&&getComputedStyle(card).borderWidth==='0px'&&card.querySelectorAll('svg').length===1&&!card.querySelector('a,button,[tabindex]')&&!card.closest('.message').querySelector('.message__action--workpaper')})()",
-          owner.webView))
-      try wait { owner.nativeControls[2].isHidden }
+        "chat-1440-" + name + " the report card previews and exports the saved edition",
+        truth("""
+          (() => {
+            const cards = document.querySelectorAll('#chat .message-artifact[data-chat-report-task]');
+            if (cards.length !== 1) return false;
+            const card = cards[0], preview = card.querySelector('.message-artifact__actions a.artifact-card');
+            const download = card.querySelector('button[data-action="download-chat-report"]');
+            if (!preview || !download) return false;
+            const route = new URL(preview.href), bounds = card.getBoundingClientRect();
+            return card.dataset.chatReportTask === selected.id && card.dataset.chatReportVersion === String(selected.delivery.version) &&
+              card.dataset.chatReportDigest === selected.delivery.digest && preview.target === '_blank' &&
+              route.pathname === '/api/tasks/' + selected.id + '/report/' + selected.delivery.version &&
+              route.searchParams.get('profile') === 'standard' && bounds.height >= 44 && bounds.right <= innerWidth + 1 &&
+              !preview.querySelector('a,button,[tabindex]') && download.getBoundingClientRect().width >= 28;
+          })()
+          """, owner.webView))
+      try wait { !owner.nativeControls[2].isHidden }
+      owner.openArtifacts()
+      try wait { truth("!document.querySelector('#task-context').hidden", owner.webView) }
+      try check("native delivery button opens the selected task report in Chat",
+        truth("document.querySelector('#context-report .report-item')?.dataset.chatReportDigest===selected.delivery.digest", owner.webView))
+      owner.openArtifacts()
+      try wait { truth("document.querySelector('#task-context').hidden", owner.webView) }
       let account = "document.querySelector('[data-account-menu-toggle]')"
       _ = try script("\(account).dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1}));true", owner.webView)
       try check(
@@ -224,7 +242,7 @@ struct NativeWorkbenchRender {
       try check(
         "chat-1440-" + name + " the Desk tab opens the current workpaper",
         truth("document.querySelector('#view-2').getAttribute('aria-selected')==='true'&&!document.querySelector('#artifacts').hidden", owner.webView))
-      for stage in 0..<5 {
+      for stage in 0..<4 {
         _ = try script("document.querySelector('#view-\(stage)').click();true", owner.webView)
         if stage == 3 {
           try wait {

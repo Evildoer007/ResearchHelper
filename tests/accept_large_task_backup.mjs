@@ -58,8 +58,9 @@ try {
     await page.waitForFunction(id => selected?.id === id, fixture.task_id);
     await page.locator('[data-mode-switch] [data-mode="desk"]').click();
     await page.locator('#view-3').click();
-    await page.locator('#content [data-work-menu-toggle]').click();
-    const downloaded = await saveFrom(page, page.locator('#report-more-menu [data-action="backup"]'));
+    await task.hover();
+    await page.locator('#task-list [data-menu-task="' + fixture.task_id + '"]').click();
+    const downloaded = await saveFrom(page, page.locator('.task-menu [data-menu-action="backup"]:visible'));
     assert.equal(downloaded.suggestedFilename(), 'ResearchHelper任务备份.zip');
     await downloaded.saveAs(RH_PACKAGE_FILE);
     const bytes = (await stat(RH_PACKAGE_FILE)).size;

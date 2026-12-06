@@ -24,6 +24,49 @@ _RESUME_RESEARCH = re.compile(r'(?:而是|还是|仍然|仍旧|仍|是)\s*(?=核
 QUOTED_TEXT = re.compile(
     r'“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|《[^》]*》|"(?:[^"\\]|\\.)*"|```[\s\S]*?```|`[^`\n]*`')
 
+_REQUEST_JOIN = re.compile(
+    r'另外|顺便|一并|同时|还(?:要|想)|另(?=查|看|列|取)|'
+    r'(?:以及|并|再)\s*(?=(?:请)?(?:查询|查|核对|列出|注明|给出|比较|对比|提供|解释|分析|测算|计算))')
+_REPORT_INSTRUCTION = re.compile(
+    r'(?:请)?(?:按(?:最新|最近)?(?:两|2)期)?(?:做|写|给|出|生成|整理)(?:一)?份?'
+    r'(?:简短)?(?:研究)?报告')
+_SECURITY_DISPLAY_BOUNDARY = r'^|[，,、；;。与及和]|比较|对比|对照|核对|查询|列出'
+_SECURITY_DISPLAY_PREFIX = rf'(?P<prefix>{_SECURITY_DISPLAY_BOUNDARY})\s*'
+_SECURITY_DISPLAY_NAME = r'(?P<name>[A-Za-z0-9\u4e00-\u9fff·]{1,24}?)\s*'
+_SECURITY_DISPLAY_CODE = r'\d{4,6}\.(?:SH|SZ|HK)'
+_SECURITY_DISPLAY_LABEL = re.compile(_SECURITY_DISPLAY_PREFIX + _SECURITY_DISPLAY_NAME
+                                     + rf'[（(]\s*{_SECURITY_DISPLAY_CODE}\s*[）)]')
+_BARE_SECURITY_DISPLAY_PREFIX = rf'(?P<prefix>{_SECURITY_DISPLAY_BOUNDARY}|相对于?|相较于?|相比于?|以|用)\s*'
+_BARE_SECURITY_DISPLAY_LABEL = re.compile(_BARE_SECURITY_DISPLAY_PREFIX + _SECURITY_DISPLAY_NAME
+                                          + rf'(?P<bracket>[（(]\s*)?(?P<code>{_SECURITY_DISPLAY_CODE})(?(bracket)\s*[）)])')
+_SECURITY_DISPLAY_QUALIFIER = re.compile(
+    r'另外|同时|并|及|与|和|的|在|查询|研究|比较|分析|核对|市[盈净]率|成交|收益率|历史|最新|'
+    r'价格|数据|复权|(?:CPI|PPI|PE|PB)(?![A-Z])', re.I)
+
+
+def research_request_clauses(text):
+    """Separate independent requests when considering a fixed readout."""
+    text = QUOTED_TEXT.sub(' ', text)
+    for sentence in _CLAUSE.finditer(text):
+        for clause in _REQUEST_JOIN.split(sentence.group()):
+            compact = ''.join(clause.split())
+            if compact and not _REPORT_INSTRUCTION.fullmatch(compact):
+                yield compact
+
+
+def without_security_display_labels(text, *, bare_codes=(), additional_qualifiers=None):
+    """Remove display names attached to codes already checked by the caller."""
+    pattern = _BARE_SECURITY_DISPLAY_LABEL if bare_codes else _SECURITY_DISPLAY_LABEL
+
+    def remove(match):
+        name = re.sub(r'^(?:比较|对比|对照|核对|查询|列出)', '', match['name'])
+        if (bare_codes and match['code'] not in bare_codes or not name or _SECURITY_DISPLAY_QUALIFIER.search(name)
+                or additional_qualifiers is not None and additional_qualifiers.search(name)):
+            return match[0]
+        return match['prefix']
+
+    return pattern.sub(remove, text)
+
 
 def object_mentions(text, task, names=()):
     """Use the source grammars and retain literal spans in user order."""

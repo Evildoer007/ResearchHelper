@@ -8,6 +8,7 @@ const {chromium}=createRequire(import.meta.url)('/Users/haoranxu/.cache/codex-ru
 const source=process.env.RESEARCHHELPER_LABEL_REPORT;
 const output=process.env.RESEARCHHELPER_LABEL_OUTPUT;
 assert(source&&output,'Set the report and isolated acceptance output');
+const count=Number(process.env.RESEARCHHELPER_LABEL_COUNT||2);
 await mkdir(output,{recursive:true});
 const record={status:'running',report:source,cases:[],errors:[],externalRequests:0,model_calls:0,data_requests:0};
 const browser=await chromium.launch({channel:'chrome',headless:true});
@@ -36,10 +37,13 @@ try{
      const y=Math.min(labels[a].bottom,labels[b].bottom)-Math.max(labels[a].top,labels[b].top);
      if(x>1&&y>1)collisions.push([labels[a].text,labels[b].text]);
     }
-    return [{id:node.id,labels:labels.map(row=>row.text),clipped,collisions,
+    const symbols=option.series.filter(series=>series.type==='line'&&series.showSymbol!==false).length;
+    const annotations=option.series.some(series=>series.id?.startsWith('line-annotations'));
+    return [{id:node.id,labels:labels.map(row=>row.text),clipped,collisions,symbols,annotations,
      values:option.series.filter(series=>series.type==='line').map(series=>series.data)}];
    }));
-   assert.equal(geometry.length,2,'Both actual price and PE charts must be measured');
+   assert.equal(geometry.length,count,'Every expected line chart must be measured');
+   assert.ok(geometry.every(chart=>chart.annotations&&chart.symbols===0),'Line paths and annotation layers are separate');
    assert.equal(await page.locator('#rh-publication-document').textContent(),original,'The same frozen publication data must survive print layout');
    record.cases.push({width,media,geometry});
   }

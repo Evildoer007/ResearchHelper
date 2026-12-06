@@ -1,4 +1,4 @@
-"""Launch the unchanged DMG App and operate its actual UI through accessibility.
+"""Launch the signed DMG or installed App and operate its UI through accessibility.
 
 Independent tests only: fresh Store, private preferences, owned-process controls,
 no production installation, no shared SDK, no JavaScript or response injection.
@@ -14,29 +14,48 @@ import sys
 import tempfile
 import time
 import re
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / 'packaging/tests/native_app_accessibility.swift'
 
 
+class NativeSessionUnavailable(RuntimeError):
+    """An external desktop state, never evidence of a broken App."""
+
+
 class ActualNativeApp:
-    def __init__(self, output, record, candidate):
+    def __init__(self, output, record, candidate, *, installed=False):
         self.output, self.record, self.candidate = output, record, candidate
         self.process = self.log = self.mount = self.binary = None
         self.attached = False
+        self.installed = installed
         self.bundle = None
         self.previous_pid = 0
         self.owned_backend_pids = set()
+        self.downloads_marker = 'ResearchHelper-QA-' + uuid4().hex[:12]
 
     def control(self, command, *arguments, check=True):
         values = [str(self.binary), command]
-        if command not in ('trusted', 'frontmost'):
+        if command not in ('trusted', 'frontmost', 'session'):
             values.append(str(self.process.pid))
         checked = subprocess.run(values + list(arguments), capture_output=True, text=True, timeout=15)
         result = json.loads(checked.stdout)
+        if check and result.get('desktop_unavailable') is True:
+            raise NativeSessionUnavailable('macOS交互桌面不可用；未发送输入。')
         if check and checked.returncode:
-            raise RuntimeError('native control: ' + result.get('error', command) + ': ' + result.get('selector', ''))
+            label = result.get('selector', arguments[0] if arguments and command in ('press','set','focus','click','open-folder','value') else '')
+            code = ' AX'+str(result['code']) if 'code' in result else ''
+            raise RuntimeError('native control: ' + result.get('error', command) + ': ' + label + code)
         return result
+
+    def require_interactive_console(self):
+        state = self.control('session')
+        self.record['desktop_session'] = state
+        if state.get('interactive_console') is not True:
+            self.record['native_input_unavailable'] = True
+            raise NativeSessionUnavailable('macOS交互桌面不可用；锁屏或用户切换时不启动原生验收、不发送输入。')
+        return state
 
     def prepare(self):
         spec = importlib.util.spec_from_file_location('rh_ax_build_options', ROOT / 'packaging/app/build_app.py')
@@ -53,22 +72,36 @@ class ActualNativeApp:
             raise RuntimeError('Accessibility helper compilation failed; see compiler.log')
         if self.control('trusted')['trusted'] is not True:
             raise RuntimeError('Accessibility unavailable; no permission popup or global-input fallback')
+        self.require_interactive_console()
         self.previous_pid = self.control('frontmost')['pid']
-        self.mount = self.output / 'mount'
-        self.mount.mkdir()
-        subprocess.run(['/usr/bin/hdiutil', 'attach', self.candidate['artifacts']['dmg']['path'],
-                        '-readonly', '-nobrowse', '-mountpoint', str(self.mount)],
-                       check=True, capture_output=True, timeout=30)
-        self.attached = True
-        bundle = self.mount / 'ResearchHelper.app'
-        sys.path.insert(0, str(ROOT / 'maintenance'))
-        from candidate_acceptance import verify_mounted_bundle
-        verify_mounted_bundle(bundle, self.candidate)
+        if self.installed:
+            bundle = Path('/Applications/ResearchHelper.app')
+            running = subprocess.check_output(['/bin/ps', '-ww', '-axo', 'comm='], text=True).splitlines()
+            if str(bundle / 'Contents/MacOS/ResearchHelper') in running:
+                raise NativeSessionUnavailable('ResearchHelper已有打开的实例，保留当前用户窗口。')
+        else:
+            self.mount = self.output / 'mount'
+            self.mount.mkdir()
+            subprocess.run(['/usr/bin/hdiutil', 'attach', self.candidate['artifacts']['dmg']['path'],
+                            '-readonly', '-nobrowse', '-mountpoint', str(self.mount)],
+                           check=True, capture_output=True, timeout=30)
+            self.attached = True
+            bundle = self.mount / 'ResearchHelper.app'
+        if self.installed:
+            sys.path.insert(0, str(ROOT / 'packaging/app/macos'))
+            from install_app import recorded_manifest, verify_bundle
+            manifest = recorded_manifest(Path(self.candidate['payload']) / 'candidate.json')
+            verify_bundle(bundle, manifest)
+        else:
+            sys.path.insert(0, str(ROOT / 'maintenance'))
+            from candidate_acceptance import verify_mounted_bundle
+            verify_mounted_bundle(bundle, self.candidate)
         subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(bundle)],
                        check=True, capture_output=True, timeout=30)
         self.bundle = bundle
 
     def launch(self):
+        self.require_interactive_console()
         # Network denial is appropriate for the backend-only test harness, not
         # its AppKit/WebKit parent and OS services. Native snapshots and file
         # panels must run under the installed App's GUI policy. Financial
@@ -78,11 +111,16 @@ class ActualNativeApp:
         self.record['normal_native_gui_services_allowed'] = True
         for path in (ROOT / 'core', ROOT / 'modules', ROOT / 'products', Path('/opt/anaconda3'),
                      Path('/Users/haoranxu/Desktop/OptionHelper'), Path('/Users/haoranxu/Desktop/DataFetcher'),
-                     Path('/Applications/ResearchHelper.app'),
                      Path('/Users/haoranxu/Library/Application Support/ResearchHelper')):
             policy += '(deny file-read* file-write* (subpath ' + json.dumps(str(path)) + '))'
+        policy += '(deny file-write* (subpath ' + json.dumps(str(Path.home() / 'Downloads')) + '))'
+        installed = json.dumps('/Applications/ResearchHelper.app')
+        policy += '(deny file-write* (subpath ' + installed + '))'
+        if not self.installed:
+            policy += '(deny file-read* (subpath ' + installed + '))'
         preferences = self.output / 'private-preferences'
         preferences.mkdir(exist_ok=True)
+        (preferences / 'Downloads' / self.downloads_marker).mkdir(parents=True, exist_ok=True)
         self.log = (self.output / 'native-launch.log').open('a')
         environment = {'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8',
             'RESEARCHHELPER_STORE': str(self.output / 'store'), 'CFFIXED_USER_HOME': str(preferences),
@@ -95,35 +133,47 @@ class ActualNativeApp:
         self.record.update(actual_packaged_launcher=True, recompiled_shell=False,
                            production_paths_denied=True, script_injected=False, global_input_posted=False)
 
+    def remember_backend_children(self):
+        table = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid='], text=True)
+        pairs = [tuple(map(int, line.split())) for line in table.splitlines()]
+        owned = {self.process.pid}
+        while True:
+            expanded = owned | {pid for pid, parent in pairs if parent in owned}
+            if expanded == owned:
+                break
+            owned = expanded
+        self.owned_backend_pids.update(owned - {self.process.pid})
+        return owned
+
     def backend_url(self):
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            table = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid='], text=True)
-            pairs = [tuple(map(int, line.split())) for line in table.splitlines()]
-            owned = {self.process.pid}
-            while True:
-                expanded = owned | {pid for pid, parent in pairs if parent in owned}
-                if expanded == owned:
-                    break
-                owned = expanded
+            # Record children even when the listener never becomes available.
+            owned = self.remember_backend_children()
             checked = subprocess.run(['/usr/sbin/lsof', '-n', '-P', '-a', '-p', ','.join(map(str, owned)),
                                       '-iTCP', '-sTCP:LISTEN', '-Fn'], capture_output=True, text=True, timeout=8)
             ports = re.findall(r'^n127\.0\.0\.1:(\d+)$', checked.stdout, flags=re.M)
             if len(set(ports)) == 1:
-                self.owned_backend_pids |= owned - {self.process.pid}
                 return 'http://127.0.0.1:' + ports[0] + '/'
             time.sleep(.3)
         raise RuntimeError('Could not locate the owned packaged backend loopback listener')
 
-    def observe(self, label):
-        data = self.control('snapshot')
+    def observe(self, label, data=None):
+        if data is None:
+            data = self.control('snapshot')
         (self.output / (label + '.json')).write_text(json.dumps(data, ensure_ascii=False, indent=2))
         return data
 
     def wait_control(self, selector, timeout=30):
         deadline = time.monotonic() + timeout
+        data = None
         while time.monotonic() < deadline:
-            data = self.control('snapshot')
+            try:
+                data = self.control('snapshot')
+            except subprocess.TimeoutExpired:
+                if self.process.poll() is not None:
+                    raise RuntimeError('Actual native App exited before ' + selector) from None
+                continue
             if any((any(selector[1:] in item[key] for key in ('id', 'title', 'description')) if selector.startswith('~')
                     else selector in (item['id'], item['title'], item['description'])) and item['enabled']
                    for item in data['items']):
@@ -131,7 +181,8 @@ class ActualNativeApp:
             if self.process.poll() is not None:
                 raise RuntimeError('Actual native App exited before ' + selector)
             time.sleep(.5)
-        self.observe('failed-' + ('login' if selector == '登录' else 'workspace'))
+        if data is not None:
+            self.observe('failed-' + ('login' if selector == '登录' else 'workspace'), data)
         raise RuntimeError('Actual App control unavailable: ' + selector)
 
     def login(self):
@@ -142,7 +193,6 @@ class ActualNativeApp:
         self.control('set', '账号', 'admin')
         self.control('set', '密码', '66666666')
         self.control('press', '登录')
-        self.wait_control('任务要求')
         self.wait_control('收起任务栏')
         self.control('activate')
         time.sleep(1.5)
@@ -152,7 +202,8 @@ class ActualNativeApp:
         self.wait_control(label)
         self.control('press', label)
 
-    def capture(self, label):
+    def capture(self, label, *, frontmost=False):
+        self.require_interactive_console()
         import ctypes
         library = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
         library.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
@@ -162,7 +213,7 @@ class ActualNativeApp:
         windows = [item for item in self.control('snapshot')['windows'] if item['layer'] == 0]
         if not windows:
             return
-        window_id = max(windows, key=lambda item: item['bounds'].get('Width', 0))['id']
+        window_id = (windows[0] if frontmost else max(windows, key=lambda item: item['bounds'].get('Width', 0)))['id']
         destination = self.output / (label + '.png')
         checked = subprocess.run(['/usr/sbin/screencapture', '-x', '-l', str(window_id), str(destination)],
                                  capture_output=True, timeout=10)
@@ -170,40 +221,121 @@ class ActualNativeApp:
             self.record.setdefault('screens', []).append(str(destination))
 
     def open_report(self, prefix, client, task):
-        self.press('~研究报告')
-        self.wait_control('保存HTML')
-        self.wait_control('完整研究报告')
-        time.sleep(1)
-        state = self.observe(prefix + '-report')
-        report = client.request('api/tasks/' + task['id'] + '/report', html=True)
+        delivery = task['delivery']
+        path = '/api/tasks/' + task['id'] + '/report/' + str(delivery['version'])
+        title = delivery.get('title') or (task.get('draft_report') or {}).get('title') or '研究报告'
+        kind = '草稿，' if delivery.get('kind') == 'research_draft' else ''
+        label = f'预览，{title}，{kind}版本{delivery["version"]}'
+        self.wait_control(label)
+        self.control('press-report', path, label)
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            state = self.control('snapshot')
+            if (any(item.get('report_path') == path and item['role'] == 'AXWebArea' for item in state['items'])
+                    and any(item['role'] == 'AXHeading' and title in (
+                        item['title'], item['description'], item.get('value')) for item in state['items'])):
+                break
+            time.sleep(.35)
+        else:
+            self.observe(prefix + '-report-unavailable')
+            raise RuntimeError('Saved report did not open in actual App WebKit')
+        self.observe(prefix + '-report')
+        report = client.request(path.lstrip('/') + '?profile=standard', html=True)
         (self.output / (prefix + '-report.html')).write_text(report)
         self.record[prefix + '_report_sha256'] = hashlib.sha256(report.encode()).hexdigest()
-        self.record[prefix + '_report_frozen'] = bool(task['delivery'])
-        self.capture(prefix + '-report')
-        if not any(item['role'] == 'AXWebArea' and '完整研究报告' in (item['title'], item['description'])
-                   for item in state['items']):
-            raise RuntimeError('Saved report did not open in actual App WebKit')
+        self.record[prefix + '_report_frozen'] = True
+        self.record[prefix + '_report_path'] = path
+        self.capture(prefix + '-report', frontmost=True)
         return report
 
-    def export_report(self, prefix, report):
-        self.press('保存HTML')
-        self.wait_control('存储')
-        self.control('key', 'folder')
-        time.sleep(.4)
-        self.observe(prefix + '-save-panel')
-        self.control('set', '@focused', str(self.output))
-        self.control('key', 'return')
-        time.sleep(.4)
-        self.observe(prefix + '-save-location')
-        self.control('set', '@focused', prefix + '-export.html')
-        self.press('存储')
-        target = self.output / (prefix + '-export.html')
-        deadline = time.monotonic() + 8
-        while not target.exists() and time.monotonic() < deadline:
+    def save_panel_file(self, prefix, target):
+        """Save the suggested filename in an isolated directory, then collect it."""
+        target = Path(target)
+        if target.parent.resolve() != self.output.resolve():
+            raise RuntimeError('Native save target must stay in the private acceptance folder')
+        downloads = self.output / 'private-preferences' / 'Downloads'
+        if not downloads.is_dir() or downloads.resolve() != downloads.absolute():
+            raise RuntimeError('Isolated Downloads folder unavailable')
+        if target.exists() or target.is_symlink():
+            raise RuntimeError('Native export target already exists; do not overwrite acceptance evidence')
+
+        def is_private_location(panel):
+            items = panel['items']
+            if any(item.get('id') == 'GoToWindow' for item in items):
+                return False
+            folder = any(item.get('id') == 'where popup' and item.get('value') == downloads.name for item in items)
+            marker = any(self.downloads_marker in (item.get('title'), item.get('description'), item.get('value'))
+                         for item in items)
+            return folder and marker
+
+        panel = self.wait_control('saveAsNameTextField')
+        if not is_private_location(panel):
+            disclosure = 'NS_OPEN_SAVE_DISCLOSURE_TRIANGLE'
+            deadline = time.monotonic() + 5
+            requested_expansion = False
+            while time.monotonic() < deadline:
+                if not requested_expansion and any(
+                    item.get('id') == disclosure
+                    and any(label in item.get('description', '').casefold() for label in ('show more', '显示更多'))
+                    for item in panel['items']
+                ):
+                    self.control('press', disclosure, check=False)
+                    requested_expansion = True
+                panel = self.control('snapshot')
+                if is_private_location(panel):
+                    break
+                time.sleep(.2)
+        if not is_private_location(panel):
+            raise RuntimeError('Native panel did not show the private Downloads marker')
+        self.observe(prefix + '-save-panel', panel)
+        selected = self.wait_control('OKButton')
+        if not is_private_location(selected):
+            raise RuntimeError('Native panel changed away from the verified private Downloads folder')
+        fields = [item.get('value') for item in selected['items'] if item['id'] == 'saveAsNameTextField']
+        filename = fields[0] if len(fields) == 1 else None
+        if not filename or filename.startswith('.') or Path(filename).name != filename or '\x00' in filename:
+            raise RuntimeError('Native panel did not show a safe suggested export filename')
+        if not filename.lower().endswith('.html'):
+            filename += '.html'
+        selected_file = downloads / filename
+        if selected_file.exists() or selected_file.is_symlink():
+            raise RuntimeError('Native export target already exists; do not overwrite acceptance evidence')
+        self.observe(prefix + '-save-location', selected)
+        try:
+            self.control('press', 'OKButton')
+        except RuntimeError as error:
+            # AppKit can destroy its Save control after writing, before AXPress
+            # returns. Do not press it twice; the file and exact-content check
+            # below must still prove completion, or this acceptance fails.
+            if str(error) != 'native control: press: OKButton AX-25204':
+                raise
+            self.record['native_save_action_response_lost'] = True
+        self.record.update(native_panel_input='isolated_default_downloads_and_filename',
+                           native_panel_private_directory_verified=True,
+                           native_panel_keyboard_global_events=False)
+        deadline = time.monotonic() + 12
+        while not selected_file.exists() and time.monotonic() < deadline:
             time.sleep(.2)
-        if not target.exists() or target.read_text() != report:
+        if not selected_file.is_file() or selected_file.is_symlink():
+            raise RuntimeError('Native save panel did not write into the isolated Downloads folder')
+        # Publish the verified native output without overwriting a file that
+        # appeared while the save panel was open.
+        os.link(selected_file, target, follow_symlinks=False)
+        selected_file.unlink()
+        return target
+
+    def export_report(self, prefix, report):
+        target = self.output / (prefix + '-export.html')
+        if target.exists():
+            raise RuntimeError('Native export target already exists; do not overwrite acceptance evidence')
+        self.control('activate')
+        self.press('导出')
+        self.press('HTML')
+        self.save_panel_file(prefix, target)
+        exported = target.read_bytes()
+        if exported != report.encode('utf-8'):
             raise RuntimeError('Native save panel did not export the exact frozen report to the private folder')
-        self.record[prefix + '_native_export_sha256'] = hashlib.sha256(target.read_bytes()).hexdigest()
+        self.record[prefix + '_native_export_sha256'] = hashlib.sha256(exported).hexdigest()
 
     def close(self):
         restore_previous=False
@@ -211,15 +343,7 @@ class ActualNativeApp:
             try:restore_previous=self.control('frontmost')['pid']==self.process.pid
             except (subprocess.SubprocessError,ValueError,KeyError):pass
         if self.process:
-            table = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid='], text=True)
-            pairs = [tuple(map(int, line.split())) for line in table.splitlines()]
-            owned = {self.process.pid}
-            while True:
-                expanded = owned | {pid for pid, parent in pairs if parent in owned}
-                if expanded == owned:
-                    break
-                owned = expanded
-            self.owned_backend_pids |= owned - {self.process.pid}
+            self.remember_backend_children()
         if self.process and self.process.poll() is None:
             self.process.terminate()
             try:
@@ -275,11 +399,12 @@ def run():
     from build_current import verify_current_build
     candidate = verify_current_build(selected, ROOT)
     output = Path(tempfile.mkdtemp(prefix='actual-native-report-flow-', dir=ROOT / 'result/acceptance'))
+    installed = os.environ.get('RESEARCHHELPER_NATIVE_INSTALLED') == '1'
     record = {'status': 'executing', 'candidate': str(selected), 'checks': [],
-              'installed': False, 'production_store_touched': False, 'model_calls': 0,
+              'installed': installed, 'production_store_touched': False, 'model_calls': 0,
               'real_data_requests': 0, 'full_real_research_verified': False,
               'probe_sha256': hashlib.sha256(PROBE.read_bytes()).hexdigest()}
-    app = ActualNativeApp(output, record, candidate)
+    app = ActualNativeApp(output, record, candidate, installed=installed)
     client = configuration = settings = None
     protected = {}
     task = None
@@ -291,7 +416,7 @@ def run():
         app.observe('login')
         app.login()
         app.observe('workspace')
-        record['checks'].append('actual DMG App launched and logged in through accessibility')
+        record['checks'].append('actual signed App launched and logged in through accessibility')
         record['status'] = 'diagnostic_passed'
         if os.environ.get('RESEARCHHELPER_NATIVE_FLOW') in ('offline_report', 'live_report'):
             from tests.accept_current_live_document_reading import PrivateAppClient
@@ -304,7 +429,7 @@ def run():
             app.press('合成案例')
             example = next(item for item in boot['cases'] if item['id'] == 'etf')
             app.press('~' + example['title'])
-            app.press('开始研究')
+            app.press('发送研究问题')
             deadline = time.monotonic() + 25
             task = None
             while time.monotonic() < deadline:
@@ -322,8 +447,20 @@ def run():
             record['offline_ledger'] = task['ledger']
             record['checks'].append('actual UI selected and ran the labelled offline ETF case')
             report = app.open_report('offline', client, task)
-            app.export_report('offline', report)
-            record['checks'].append('actual native report opened and exact frozen HTML exported')
+            app.control('close-report', record['offline_report_path'])
+            app.press('ResDesk')
+            app.press('研究报告')
+            app.wait_control('~完整研究报告')
+            app.export_report('offline-standard', report)
+            app.press('详细报告')
+            detail_path = record['offline_report_path'].lstrip('/') + '?profile=detailed'
+            detail = client.request(detail_path, html=True)
+            assert report != detail
+            app.export_report('offline-detailed', detail)
+            record['checks'].append('actual native report opened and both frozen HTML editions exported')
+            app.control('quit')
+            assert app.process.wait(timeout=20) == 0
+            record['normal_menu_exit'] = True
             app.close()
             client = None
             app.launch()
@@ -333,9 +470,15 @@ def run():
             reopened = client.request('api/tasks/' + task['id'])
             assert reopened['ledger'] == task['ledger'] and reopened['delivery'] == task['delivery']
             assert client.request('api/tasks/' + task['id'] + '/report', html=True) == report
+            assert client.request(detail_path, html=True) == detail
+            app.wait_control('详细报告')
+            app.press('ResChat')
             app.press('~' + example['title'])
             app.open_report('restart', client, reopened)
             record['checks'].append('actual App restart preserved the frozen report and budget ledger')
+            app.control('quit')
+            assert app.process.wait(timeout=20) == 0
+            record['normal_exit_after_restart'] = True
             record['status'] = 'offline_report_passed'
         if os.environ.get('RESEARCHHELPER_NATIVE_FLOW') == 'live_report':
             from tests.accept_current_live_document_reading import PRODUCTION, eligible_configuration, file_identity
@@ -399,6 +542,8 @@ def run():
             record['checks'].append('ordinary question submitted through actual App used real configured model and delivered')
             record['status'] = 'scoped_passed'
         verify_current_build(selected, ROOT)
+    except NativeSessionUnavailable as error:
+        record.update(status='not_run_desktop_unavailable', error=str(error))
     except Exception as error:
         record.update(status='failed', error=str(error))
     finally:

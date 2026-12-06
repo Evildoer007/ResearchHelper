@@ -7,6 +7,12 @@ original=importlib.import_module('tests.test_complete_table_reading' if __packag
 
 
 class RetainedTableReadingTests(original.RetainedTableReadingTests):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.new = reader.read(cls.task, cls.old['selection'], cls.old['binding'],
+                              cls.old['artifact_ids'], reader_version=3)
+
     def test_version_two_replay_and_term_coverage_are_deterministic(self):
         reader.validate_reading(self.task,self.new)
         self.assertEqual(self.new['reader_version'],3)

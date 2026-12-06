@@ -19,7 +19,8 @@ internal static class WindowsReportNavigationChecks
         var otherVersion = new Uri(origin, "api/tasks/rh_case/report/2?profile=standard");
         var otherProfile = new Uri(origin, "api/tasks/rh_case/report/1?profile=detailed");
         var otherTask = new Uri(origin, "api/tasks/rh_other/report/1?profile=standard");
-        Check("legacy reader would allow the wrong saved version", new LegacyReportGate(origin).Allows(otherVersion));
+        Check("an alternate saved version is selectable through its own route",
+            ReportNavigation.IsReport(origin, otherVersion));
         Check("explicit standard and detailed editions can be opened",
             ReportNavigation.IsReport(origin, expected) && ReportNavigation.IsReport(origin, otherProfile));
         Check("saved default standard report can be opened",
@@ -75,6 +76,36 @@ internal static class WindowsReportNavigationChecks
         Check("historical HTML binds by example key",
             new ReportNavigation(example).ReadResponse(example.AbsoluteUri, 200, "text/html", null, null)
                 is { Example: "broker", Profile: "standard", Digest: null });
+        var workbench = new WorkbenchRecovery();
+        Check("a fresh workbench starts healthy", workbench.Failure == WorkbenchFailure.None);
+        workbench.Start(17);
+        workbench.Start(18);
+        Check("an older page callback cannot complete a replacement navigation",
+            !workbench.Complete(17) && workbench.Complete(18) && !workbench.Complete(18));
+        workbench.Start(19);
+        workbench.Fail(WorkbenchFailure.Page);
+        Check("the crashed page invalidates its outstanding navigation",
+            workbench.Failure == WorkbenchFailure.Page && !workbench.Complete(19));
+        workbench.Start(20);
+        Check("renderer failure allows a new page within the same browser",
+            workbench.Complete(20));
+        workbench.PageReady();
+        Check("a confirmed page clears the recovery condition", workbench.Failure == WorkbenchFailure.None);
+        workbench.Start(21);
+        workbench.Fail(WorkbenchFailure.Browser);
+        workbench.Fail(WorkbenchFailure.Page);
+        workbench.Start(22);
+        Check("a crashed browser cannot be downgraded or confirm a later page",
+            workbench.Failure == WorkbenchFailure.Browser && !workbench.Complete(21) && !workbench.Complete(22));
+        workbench.BrowserReplaced();
+        Check("replacing the browser still requires its own page to load",
+            workbench.Failure == WorkbenchFailure.Page && !workbench.Complete(22));
+        workbench.Start(null);
+        Check("untracked documents cannot clear recovery", !workbench.Complete(23));
+        workbench.Start(24);
+        Check("the new browser can acknowledge its own page", workbench.Complete(24));
+        workbench.PageReady();
+        Check("the workbench is healthy after confirmed browser recovery", workbench.Failure == WorkbenchFailure.None);
         Console.WriteLine(JsonSerializer.Serialize(new { status = "passed", checks }));
     }
 }

@@ -8,6 +8,20 @@ from tests import test_earnings_cash_methods_offline as earnings
 from tests import test_knowledge_market_interfaces_offline as interfaces
 
 
+def assert_publication_scope(test, entry):
+    if entry['id'] == 'rh_k_mortgage_repricing':
+        test.assertEqual(entry['version'], 2)
+        test.assertEqual(entry['publication_date'], '2024-11-07')
+        test.assertEqual(entry['source_reference']['publication_date'], '2024-11-07')
+        test.assertIn('2024-09-29', entry['source_reference']['source_version'])
+        test.assertIn('首发时间未经核对', entry['publication_date_status'])
+        test.assertIn('2024-11-01', entry['temporal_scope'])
+    else:
+        test.assertIsNone(entry['publication_date'])
+        test.assertIn('未知', entry['publication_date_status'])
+        test.assertIn('不是历史当时规则', entry['temporal_scope'])
+
+
 class CurrentCatalogBoundaryTests(unittest.TestCase):
     def test_every_published_domain_definition_has_source_conditions_and_verification(self):
         entries = [item for item in ENTRIES if 'knowledge_role' in item]
@@ -15,14 +29,21 @@ class CurrentCatalogBoundaryTests(unittest.TestCase):
                         issubset({item['id'] for item in entries}))
         for item in entries:
             with self.subTest(entry=item['id']):
-                self.assertIsNone(item['publication_date'])
-                self.assertIn('未知', item['publication_date_status'])
+                assert_publication_scope(self, item)
                 self.assertEqual(item['access'], 'public')
                 self.assertTrue(item['source_reference']['sections'])
                 self.assertTrue(item['source_reference']['url'].startswith('https://'))
                 self.assertTrue(item['conditions'] and item['counterexample'] and item['verification_indicators'])
                 self.assertTrue(item['dependencies'])
-                self.assertIn('不是历史当时规则', item['temporal_scope'])
+
+    def test_dated_mortgage_source_does_not_replace_the_archived_entry(self):
+        knowledge = ResearchKnowledge()
+        older = next(entry for entry in knowledge.catalog(5) if entry['id'] == 'rh_k_mortgage_repricing')
+        current = next(entry for entry in knowledge.catalog() if entry['id'] == 'rh_k_mortgage_repricing')
+        self.assertEqual(older['version'], 1)
+        self.assertEqual(older['publication_date'], '2024-09-29')
+        self.assertEqual(current['previous_version'], 1)
+        self.assertEqual(current['source_reference']['sections'], ['第一条', '第三条', '第四条'])
 
     def test_registered_earnings_methods_keep_dependencies_and_fee_definition(self):
         knowledge = ResearchKnowledge()
@@ -38,6 +59,13 @@ class CurrentCatalogBoundaryTests(unittest.TestCase):
         fixture = interfaces.KnowledgeMarketInterfacesTests()
         fixture.setUp();self.addCleanup(fixture.doCleanups)
         bootstrap = fixture.fixture.request('/api/bootstrap')[0]
+        guides = bootstrap['research_guides']
+        methods = dict(guides['questions'])
+        self.assertEqual(len(methods), 9)
+        self.assertIn('同一份额类别', methods['ETF跟踪、交易与持仓'])
+        self.assertIn('香港开市前的声明', methods['跨市场比较与传导'])
+        self.assertIn('## 风险提示', guides['report'])
+        self.assertIn('## 风险与适用范围', guides['workpaper'])
         ids = {item['id'] for item in bootstrap['knowledge']}
         self.assertEqual(ids, {item['id'] for item in ResearchKnowledge().catalog()})
         self.assertTrue({'rh_k_cash_profit', 'rh_k_rate_transmission', 'rh_k_index_structure',

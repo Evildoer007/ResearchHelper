@@ -30,7 +30,7 @@ try{
  await page.evaluate(value=>{tasks=[value];selected=value;artifactsOpen=true;stage=2;render()},task);
  for(const [width,height] of [[1440,900],[1024,768],[390,844]]){
   await page.setViewportSize({width,height});
-  for(let stage=0;stage<5;stage++){
+  for(let stage=0;stage<4;stage++){
    await page.locator('#view-'+stage).click();
    await page.waitForTimeout(100);
    check(width+' stage '+stage+' reachable',await page.locator('#view-'+stage).getAttribute('aria-selected')==='true');
@@ -42,8 +42,8 @@ try{
  if(capture==='after'){
   await page.setViewportSize({width:1440,height:900});
   await page.locator('#view-0').click();
-  check('overview presents four actual output links',await page.locator('.desk-pipeline button').count()===4);
-  for(const stage of [1,2,3,4]){
+  check('overview presents three actual output links',await page.locator('.desk-pipeline button').count()===3);
+  for(const stage of [1,2,3]){
    await page.locator('#view-0').click();await page.locator('.desk-pipeline [data-stage="'+stage+'"]').click();
    check('overview output link reaches view '+stage,await page.locator('#view-'+stage).getAttribute('aria-selected')==='true');
   }
@@ -51,7 +51,10 @@ try{
   check('all actual observations retained',await page.locator('.desk-sources [data-observation]').count()===22);
   check('data source table starts with original catalog collapsed',await page.locator('.source-library').getAttribute('open')===null);
   await page.locator('.source-library>summary').click();
-  check('six originals have identifiable metrics and coverage',await page.locator('.source-library-row').count()===task.source_records.length&&await page.locator('.source-library-row time').count()===new Set(task.draft_report.facts.map(fact=>fact.artifact_id)).size);
+  check('all six originals remain accessible and observations show their coverage',
+    await page.locator('.source-library-row').count()===task.source_records.length&&
+    await page.locator('.source-library .source-library-row').filter({has:page.locator('.source-library-date,time')}).count()===
+      new Set(task.draft_report.facts.map(fact=>fact.artifact_id)).size);
   await page.screenshot({path:path.join(shots,'source-catalog.png'),animations:'disabled'});record.screens.push('source-catalog.png');
   const observation=page.locator('[data-draft-source="D7"]').first();await observation.click();
   await page.locator('#dialog[open]').waitFor();
@@ -92,10 +95,13 @@ try{
   }
   await page.setViewportSize({width:1440,height:900});
   await page.locator('#view-3').click();await page.frameLocator('#report-frame').locator('h1').waitFor();
-  const [standard,detailed,exported]=await Promise.all([page.locator('[data-report-profile=standard]').boundingBox(),page.locator('[data-report-profile=detailed]').boundingBox(),page.locator('[data-action=export]').boundingBox()]);
-  check('report controls use consistent accessible geometry',standard.height>=36&&detailed.height===standard.height&&exported.height===44);
-  await page.locator('[data-work-menu-toggle]').focus();await page.keyboard.press('ArrowDown');
-  check('report secondary actions keep keyboard menu access',await page.locator('[data-action=print]').evaluate(node=>document.activeElement===node));await page.keyboard.press('Escape');
+  const reportControls=page.locator('.desk-report-actions');
+  const heights=await Promise.all(['[data-report-profile=standard]','[data-report-profile=detailed]',
+   '[data-work-menu-toggle]'].map(async control=>(await reportControls.locator(control).boundingBox()).height));
+  check('report controls use consistent accessible geometry',heights.every(height=>height===heights[0]&&height>=36));
+  check('only one report action is visible on the right',await reportControls.locator('.report-export-actions button:visible').count()===1);
+  await reportControls.locator('[data-work-menu-toggle]').focus();await page.keyboard.press('ArrowDown');
+  check('export menu opens with keyboard focus on HTML',await reportControls.locator('[data-export-format=html]').evaluate(node=>document.activeElement===node));await page.keyboard.press('Escape');
   const preserved=await page.evaluate(()=>JSON.stringify(selected));
   for(const count of [0,1,8]){
    await page.evaluate(({task,count})=>{const copy=structuredClone(task);copy.draft_report.logics=count?Array.from({length:count},(_,i)=>({...copy.draft_report.logics[i%3],title:'长内容测试'+(i+1)+'：'+copy.draft_report.logics[i%3].title})):[];selected=copy;tasks=[copy];stage=2;render()}, {task,count});

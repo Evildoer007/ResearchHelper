@@ -52,3 +52,11 @@ test('both native shells clear report windows on identity invalidation',()=>{
   assert.match(swift,/private func leaveWorkspace\(\)[\s\S]*?for reportWindow in Array\(reportWindows\.keys\) \{ reportWindow\.close\(\) \}/);
   assert.match(csharp,/source\.AbsolutePath != "\/" && type\.GetString\(\) != "set_theme"/);
 });
+
+test('Windows defers user close for a confirmed export before flushing the draft',()=>{
+  const close=csharp.split('protected override void OnFormClosing(')[1].split('private async Task FlushDraftThenClose(')[0];
+  assert.match(close,/if \(eventArgs\.CloseReason == CloseReason\.UserClosing && artifactSave\.DeferClose\(\)\)\s*\{\s*eventArgs\.Cancel = true;\s*return;\s*\}[\s\S]*?FlushDraftThenClose\(/);
+  const save=csharp.split('private async Task SaveArtifactToFile(')[1].split('private bool OwnsArtifactSave(')[0];
+  assert.match(save,/dialog\.ShowDialog\(this\) == DialogResult\.OK[\s\S]*?closeAfterSave = await artifactSave\.WriteSelectedAsync\(destination, file\.Data\)/);
+  assert.match(save,/ReplyArtifactSave\(generation, operationId, status, name, error\);\s*if \(closeAfterSave && !IsDisposed && !Disposing\) Close\(\);/);
+});

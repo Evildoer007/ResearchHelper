@@ -137,9 +137,26 @@ def build_candidate(root=ROOT, runner=None, *, workspace=None):
     return receipt
 
 
-def verify_release_binding(release, payload, target, *, source_root=None):
-    from shared_payload import runtime_identity
-    expected = runtime_identity(Path(source_root) if source_root else Path(payload).parents[2])
+def verify_release_binding(release, payload, target, *, source_root=None, retained=False):
+    from shared_payload import runtime_identity, runtime_manifest, verify_runtime
+    if retained:
+        # Recover the original flat runtime from the manifest's frozen source paths.
+        # The retained demo supplies independently verifiable bytes and VERSION.
+        from release_contract import MODULES
+        runtime_dirs = {Path('core/src/researchhelper'), *(Path('modules') / name / 'src' for name in MODULES)}
+        sources = release['source_hashes']
+        files = {'VERSION': sources['VERSION']}
+        for name, checksum in sources.items():
+            source = Path(name)
+            if source.parent in runtime_dirs and source.suffix == '.py':
+                if source.name in files:
+                    raise RuntimeError('冻结源码中的研究内核文件重名')
+                files[source.name] = checksum
+        runtime = Path(payload) / 'demo/researchhelper'
+        verify_runtime(runtime, {'files': files})
+        expected = runtime_manifest((runtime / 'VERSION').read_text().strip(), files)
+    else:
+        expected = runtime_identity(Path(source_root) if source_root else Path(payload).parents[2])
     if release.get('platform') != target or release.get('runtime') != expected or release.get('version') != expected['version']:
         raise RuntimeError('发行平台或共享内核身份不一致')
     expected_arch = 'arm64' if target == 'macos' else 'x64'
@@ -170,6 +187,8 @@ def verify_release_binding(release, payload, target, *, source_root=None):
             raise RuntimeError('Windows安装物缺少本次安装、报告或同源Skill验收')
         from accept_current import verify_report_parity
         verify_report_parity(reports.get('app_reports'), reports.get('skill_reports'))
+        from app.windows.verify_windows import verify_installed_receipt
+        verify_installed_receipt(app, reports['app_reports'])
 
 
 if __name__ == '__main__':

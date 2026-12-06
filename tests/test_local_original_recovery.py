@@ -223,6 +223,56 @@ def test_model_with_no_prose_uses_the_same_original_in_first_delivery(agent, rep
     assert_publication(render_html(report['content'], ROOT), POLICY, POLICY_TITLE, '段落')
 
 
+@pytest.mark.parametrize('instruction,has_authored_prose,attach', [
+    ('请在报告中附上原文段落。', True, True),
+    ('请不要附上原文。', True, False),
+    ('请不要在报告中附上原文。', False, False),
+    ('编辑批注中的“附上原文”仅供阅读。', True, False),
+    ('请保留原文金额单位。', True, False),
+])
+def test_report_keeps_requested_original_without_extra_calls(agent, instruction, has_authored_prose, attach):
+    task = agent.create(POLICY_QUESTION + instruction, entry='宏观', research_mode='current')
+    task.update(status='运行中', run_mode='model', batch=1)
+    original = seed_policy(task)
+    task['status'] = '失败'
+    agent.archive.save(task)
+    calls = []
+    conclusion = '资格备案是申请前置条件，受理安排仍依照政策。'
+    authored = dict(title=POLICY_TITLE, conclusion=conclusion,
+                    logics=[dict(title='申请和受理', analysis='先完成备案，再按分批安排提出申请。')])
+
+    class Writer:
+        def reason(self, current, messages, *, phase, delivery=False, **options):
+            calls.append(phase)
+            charge(current['ledger'], 'model_calls', delivery=delivery)
+            if phase == 'draft_plan':
+                return '{"data_requests":[]}'
+            return json.dumps(authored if has_authored_prose else {}, ensure_ascii=False)
+
+    agent.offline = False
+    agent.model = Writer()
+    with patch.object(agent.collector, 'external', side_effect=AssertionError('No source retry')):
+        result = agent.start(task['id'])
+    assert result['delivery']
+    assert result['draft_report']['origin'] == ('model' if has_authored_prose else 'data_outline')
+    assert calls == ['draft_plan', 'draft_report']
+    assert result['ledger']['used']['data_requests'] == task['ledger']['used']['data_requests']
+    assert result['source_records'] == task['source_records']
+    report = agent.archive.report(task['id'], 1)
+    originals = [item for item in report['content']['draft']['logics'] if item.get('document_excerpts')]
+    assert [row['source_refs'] for row in originals] == ([[original['id']]] if attach else [])
+    if attach:
+        assert originals[0]['display_heading'] == '二、公开原文'
+    for profile in ('standard', 'detailed'):
+        rendered = render_html(report['content'], ROOT, profile=profile)
+        if has_authored_prose:
+            assert conclusion in html.document_fromstring(rendered).find('.//main').text_content()
+        if attach:
+            assert_publication(rendered, POLICY, POLICY_TITLE, '段落')
+        else:
+            assert not html.document_fromstring(rendered).xpath('//main//q[text()=$text]', text=POLICY)
+
+
 def test_restart_after_empty_reply_keeps_proof_and_does_not_reissue(agent):
     task = interrupted_task(agent, 'policy')
     seed_policy(task)

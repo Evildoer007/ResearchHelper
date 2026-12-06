@@ -43,8 +43,10 @@ from .official_sources import REGISTRY as OFFICIAL_REQUEST_REGISTRY
 from .etf_sources import REGISTRY as ETF_REQUEST_REGISTRY
 from .etf_listing import OPERATION as ETF_LISTING, REGISTRY as ETF_LISTING_REGISTRY
 from .etf_trading import REGISTRY as ETF_TRADING_REGISTRY
+from .mainland_quotes import REGISTRY as STOCK_DAILY_REGISTRY, STOCK_DAILY
 from .index_sources import (INDEX_REQUEST_REGISTRY, index_request_shapes,
                             validate_index_request, index_response, callable_member_codes)
+from .settings import ifind_credential_field
 from .subject_scope import excluded_subjects, scope_question, subject_allowed, subject_key
 
 CAPABILITIES = {
@@ -60,6 +62,53 @@ CAPABILITIES = {
 
 IFIND_MANUAL = "https://quantapi.51ifind.com/gwstatic/static/ds_web/quantapi-web/help-center/manual.html"
 IFIND_HTTP_REJECTIONS = {401: "authentication_failed", 403: "permission_denied", 429: "rate_limited"}
+
+
+class IfindCredentialsUnavailable(ContractError):
+    """Local credential preflight stopped before sending a request."""
+
+
+def ifind_authentication_replaced(task, event):
+    """Only a confirmed earlier 401 can be superseded by a changed credential."""
+    previous = event.get('ifind_authorization_revision')
+    active = task.get('ifind_authorization_revision')
+    batch = event.get('batch')
+    return (event.get('kind') == 'data_requests' and event.get('source') == 'ifind'
+            and event.get('http_status') == 401
+            and event.get('supplier_rejection_category') == 'authentication_failed'
+            and type(batch) is int and batch < task.get('batch', 0)
+            and bool(previous and active and previous != active))
+
+
+def ifind_recovery_reason(task, previous, dispatches):
+    """Explain why this exact request can be issued in an explicit later batch."""
+    batch = previous.get('batch')
+    if (previous.get('source') != 'ifind' or type(batch) is not int or batch >= task['batch']
+            or previous.get('status') not in ('失败或中断', '待响应')):
+        return None
+    if dispatches:
+        if len(dispatches) < 3 and all(ifind_authentication_replaced(task, event) for event in dispatches):
+            return '用户更换iFinD凭据后恢复，前次查询均由服务商拒绝认证'
+        return None
+    if previous.get('failure_code') == 'ifind_credentials_unavailable' and task.get('ifind_authorization_revision'):
+        return '用户配置iFinD凭据后恢复，前次请求未派发'
+    offset = previous.get('dispatch_offset')
+    events = task['ledger']['dispatches']
+    if type(offset) is int and 0 <= offset < len(events):
+        event = events[offset]
+        if event.get('batch') == batch and event.get('operation') == 'get_access_token' and ifind_authentication_replaced(task, event):
+            return '用户更换iFinD凭据后恢复，前次查询止于鉴权'
+    return None
+
+
+def _ifind_http_rejection(task, event, status):
+    event['http_status'] = status
+    if status in IFIND_HTTP_REJECTIONS:
+        event['supplier_rejection_category'] = IFIND_HTTP_REJECTIONS[status]
+    if status == 401 and task.get('ifind_authorization_revision'):
+        event['ifind_authorization_revision'] = task['ifind_authorization_revision']
+
+
 # HTTP API user manual, error table. These codes describe account-wide usage,
 # not an empty response, a missing security or a bad request parameter.
 IFIND_QUOTA_ERRORS = {
@@ -250,6 +299,7 @@ FIELD_REGISTRY['official.index_file']=dict(version=1,fields={'weight':WEIGHT_FIE
     limitations='仅登记当前官方XLS的百分比权重，仍须实际取数、目录、原件与逐行核验；不是价格或基金持仓。')
 from .event_market import (INDEX_CODE_PATTERN as HK_EVENT_INDEX_PATTERN, MAINLAND_OPERATION as MAINLAND_EVENT_HISTORY,
                            OPERATION as HK_EVENT_HISTORY)
+from .hkex_quotes import CATALOGUE as HKEX_QUOTES_CATALOGUE, OPERATION as HKEX_DAY_CLOSE
 from .treasury_rates import FIELD as H15_YIELD_FIELD, METHOD_SOURCE as H15_METHOD_SOURCE, OPERATION as H15_TREASURY_YIELDS
 from .lpr_rates import FIELD as LPR_FIELD, HISTORY_PAGE as LPR_PAGE, OPERATION as LPR_HISTORY
 from .nfra_bank_statistics import (CATALOGUE_PAGE as NFRA_BANK_PAGE, FIELD as NFRA_BANK_FIELD,
@@ -262,6 +312,10 @@ FIELD_REGISTRY['official.'+MAINLAND_EVENT_HISTORY] = dict(version=1, frequency='
     fields=dict(close=dict(raw_unit='点', unit='点', factor=1, definition='价格指数日收盘点位')),
     kind='沪深交易所事件窗口指数行情', documentation='https://www.sse.com.cn/market/price/trends/',
     limitations='限已核对政策声明的境内价格指数窗口，按各指数原交易日保留收盘值。')
+FIELD_REGISTRY['official.'+HKEX_DAY_CLOSE] = dict(version=1, frequency='日', markets=['港股'],
+    fields=dict(close=dict(definition='主板日报逐证券所列收盘价，保留日报币种')),
+    kind='香港交易所主板日报', documentation=HKEX_QUOTES_CATALOGUE,
+    limitations='限事件两端的确切交易日及已声明代码。无实际成交、币种不符或证券不在主板原表时，不采纳收盘。')
 FIELD_REGISTRY['official.'+H15_TREASURY_YIELDS] = dict(version=1, frequency='日', markets=['美国国债'],
     fields={H15_YIELD_FIELD: dict(raw_unit='%', unit='%', factor=1, definition='名义固定期限国债收益率')},
     kind='H.15美债固定期限收益率', documentation=H15_METHOD_SOURCE,
@@ -291,7 +345,8 @@ for _registry, _category in ((FIELD_REGISTRY, "字段"), (IDENTITY_REQUEST_REGIS
                               (INTRADAY_REQUEST_REGISTRY, "盘中行情"),
                               (OFFICIAL_REQUEST_REGISTRY, "固定官方原文"),
                               (ETF_LISTING_REGISTRY, "ETF证券名录"),
-                              (ETF_TRADING_REGISTRY, "ETF二级市场与单位净值")):
+                              (ETF_TRADING_REGISTRY, "ETF二级市场与单位净值"),
+                              (STOCK_DAILY_REGISTRY, "个股收盘价")):
     for _qualified, _definition in _registry.items():
         if _qualified=='official.index_file' and _registry is INDEX_REQUEST_REGISTRY:
             continue  # Retrieval contract and numeric field share one inventory entry.
@@ -367,6 +422,10 @@ def acquisition_channels(task=None):
         channel['registered_hosts']=sorted(set(channel.get('registered_hosts', ['www.stats.gov.cn'])+[
             'www.pbc.gov.cn', '*.mof.gov.cn', 'www.cninfo.com.cn', 'static.cninfo.com.cn',
             'query.sse.com.cn', 'www.sse.com.cn', 'www1.hkexnews.hk']))
+        from .event_market import hk_listed_enabled
+
+        if task is None or hk_listed_enabled(task):
+            channel['registered_hosts'].append('www.hkex.com.hk')
         if task is None or task.get(MIIT_POLICY) == 1:
             channel['registered_channels'].extend(MIIT_CHANNELS)
             channel['registered_hosts'].append('www.miit.gov.cn')
@@ -882,7 +941,7 @@ def data_request_contract(task, *, first_report=False):
     tools = []
     for qualified, definition in FIELD_REGISTRY.items():
         if qualified in ('official.index_file', 'official.etf_pcf', 'official.'+HK_EVENT_HISTORY,
-                         'official.'+MAINLAND_EVENT_HISTORY, 'official.'+H15_TREASURY_YIELDS,
+                         'official.'+MAINLAND_EVENT_HISTORY, 'official.'+HKEX_DAY_CLOSE, 'official.'+H15_TREASURY_YIELDS,
                          'official.'+LPR_HISTORY, 'official.'+NFRA_BANK_STATISTICS):
             continue  # These sources own their task-bound request shapes, not quotation parameters.
         source, operation = qualified.split(".", 1)
@@ -1012,11 +1071,37 @@ def data_request_contract(task, *, first_report=False):
     tools.extend(request_shapes(task, html_only=html_only))
     from .etf_sources import request_shapes as etf_request_shapes
     tools.extend(etf_request_shapes(task))
-    from .event_market import mainland_request_shape, request_shape as event_market_request_shape
-    tools.append(event_market_request_shape(task))
+    from .event_market import POLICY as HK_EVENT_POLICY, mainland_request_shape, request_shape as event_market_request_shape
+    if task.get(HK_EVENT_POLICY) == 1:
+        tools.append(event_market_request_shape(task))
     mainland_event = mainland_request_shape(task)
     if mainland_event['available_parameter_sets']:
         tools.append(mainland_event)
+    from .hkex_quotes import available_requests as hkex_requests
+
+    if parameters := hkex_requests(task):
+        tools.append(dict(qualified_id_for_lookup_only='official.'+HKEX_DAY_CLOSE, source='official',
+            operation=HKEX_DAY_CLOSE, parameter_keys=['codes', 'day', 'currency'], numeric_fields=['close'],
+            credential_required=False, available_parameter_sets=parameters,
+            selection_rule='按本题已明确的港股代码、已结束的交易日及交易所日报本币收盘价取数。'))
+    from .draft_sources import local_sources_only, validate_stated_source
+    from .mainland_quotes import DAILY_OPERATIONS, close_windows as mainland_close_windows, latest_close_scope
+
+    if not local_sources_only(task):
+        try:
+            validate_stated_source(task, 'official')
+        except ContractError:
+            pass
+        else:
+            codes = dict((latest_close_scope(task) or {}).get('operations', {}))
+            codes.update((scope['code'], scope['operation']) for scope in mainland_close_windows(task))
+            for operation in DAILY_OPERATIONS:
+                parameters = [dict(ts_code=code) for code, registered in sorted(codes.items()) if registered == operation]
+                if parameters:
+                    tools.append(dict(qualified_id_for_lookup_only='official.' + operation, source='official',
+                        operation=operation, parameter_keys=['ts_code'], numeric_fields=['close'],
+                        credential_required=False, available_parameter_sets=parameters,
+                        selection_rule='iFinD不可用或指定区间仍有缺数时，从上市交易所补取已收盘且实际成交的日期。'))
     from .treasury_rates import request_shape as h15_request_shape, study_scope as h15_scope
 
     if scope := h15_scope(task):
@@ -1033,7 +1118,11 @@ def data_request_contract(task, *, first_report=False):
                 operation=NFRA_BANK_STATISTICS, parameter_keys=list(dict.fromkeys(key for row in parameters for key in row)),
                 available_parameter_sets=parameters, numeric_fields=[NFRA_BANK_FIELD], credential_required=False,
                 selection_rule='银行息差研究使用金融监管总局当期合计表，先定位目录及附件，再读取正式表格。'))
-    from .draft_sources import historical_structured_issue, historical_structured_scope
+    from .draft_sources import fed_website_only, historical_structured_issue, historical_structured_scope
+
+    if fed_website_only(task):
+        tools = [item for item in tools
+                 if f"{item['source']}.{item['operation']}" in OFFICIAL_REQUEST_REGISTRY]
     if historical_structured_scope(task):
         tools = [item for item in tools if not historical_structured_issue(task, item['source'], item['operation'])]
     observation = observation_selection(task)
@@ -1281,24 +1370,23 @@ def validate_market_request(task, source, operation, params, *, require_identity
     if not isinstance(codes, str) or not codes or not isinstance(fields, str) or not fields:
         raise ContractError("iFinD行情代码及字段须为非空文字")
     selected_codes, selected_fields = codes.split(","), fields.split(",")
+    from .event_market import HK_LISTED_MARKET, hk_listed_code, ifind_parameters, price_request_scopes
+
+    listed_event = all(hk_listed_code(code) for code in selected_codes) and any(
+        ifind_parameters(scope) == params for scope in price_request_scopes(task, HK_LISTED_MARKET))
     hk_event = any(re.fullmatch(HK_EVENT_INDEX_PATTERN, code) for code in selected_codes)
     if hk_event:
-        from .event_market import ifind_parameters, market_scope
-        scope = market_scope(task)
-        if not scope or ifind_parameters(scope) != params:
-            raise ContractError('港股指数行情请求须匹配当前政策事件时点和登记对象')
-    elif (len(set(selected_codes)) != len(selected_codes) or any(not re.fullmatch(
+        if not any(ifind_parameters(scope) == params for scope in price_request_scopes(task, 'hong_kong')):
+            raise ContractError('港股指数行情请求须匹配已登记的指数和收盘窗口')
+    elif not listed_event and (len(set(selected_codes)) != len(selected_codes) or any(not re.fullmatch(
             r"(?:\d{6}\.(?:SH|SZ)|\d{4,5}\.HK)", code) for code in selected_codes)
             or require_identity and not set(selected_codes).issubset(declared)):
-        from .event_market import ifind_parameters, market_scopes
-
-        scope = market_scopes(task).get('mainland')
-        if not scope or ifind_parameters(scope) != params:
+        if not any(ifind_parameters(scope) == params for scope in price_request_scopes(task, 'mainland')):
             raise ContractError("行情请求对象未由本任务明确声明或核验映射，不能重复代码或扩大研究范围")
     requestable = definition["fields"].keys() | definition["raw_observation_fields"].keys()
     if len(set(selected_fields)) != len(selected_fields) or not set(selected_fields).issubset(requestable):
         raise ContractError("iFinD行情字段未登记或重复")
-    if params["functionpara"] != IFIND_QUOTE_FUNCTION:
+    if not listed_event and params["functionpara"] != IFIND_QUOTE_FUNCTION:
         raise ContractError("行情请求不能更改登记币种、复权和缺失填充口径")
     dates = []
     for key in ("startdate", "enddate"):
@@ -1321,10 +1409,15 @@ def validate_source_request(task, source, operation, params, *, require_identity
     resolves. Every actual send and cache reuse still requires verified identity.
     """
     params = safe_parameters(params)
-    from .draft_sources import historical_structured_issue
+    from .draft_sources import fed_website_only, historical_structured_issue, validate_stated_source
+
+    qualified = str(source) + "." + str(operation)
+    if fed_website_only(task):
+        validate_stated_source(task, source)
+        if qualified not in OFFICIAL_REQUEST_REGISTRY:
+            raise ContractError('本次仅使用美联储会议日历及对应声明。')
     if issue := historical_structured_issue(task, source, operation):
         raise ContractError(issue)
-    qualified = str(source) + "." + str(operation)
     if qualified in ETF_REQUEST_REGISTRY:
         from .etf_sources import validate_request as validate_etf_request
         validate_etf_request(task, params, require_identity=require_identity)
@@ -1334,6 +1427,9 @@ def validate_source_request(task, source, operation, params, *, require_identity
     elif qualified in ETF_TRADING_REGISTRY:
         from .etf_trading import validate_request as validate_etf_trading
         validate_etf_trading(task, operation, params)
+    elif qualified in STOCK_DAILY_REGISTRY:
+        from .mainland_quotes import validate_stock_request
+        validate_stock_request(task, params)
     elif qualified in OFFICIAL_REQUEST_REGISTRY:
         from .official_sources import canonical_request_parameters
         params = canonical_request_parameters(task, operation, params)
@@ -1346,6 +1442,10 @@ def validate_source_request(task, source, operation, params, *, require_identity
     elif qualified == 'official.'+MAINLAND_EVENT_HISTORY:
         from .event_market import validate_mainland_request
         validate_mainland_request(task, params)
+    elif qualified == 'official.'+HKEX_DAY_CLOSE:
+        from .hkex_quotes import validate_request as validate_hkex_request
+
+        validate_hkex_request(task, params)
     elif qualified == 'official.'+H15_TREASURY_YIELDS:
         from .treasury_rates import validate_request as validate_h15_request
         validate_h15_request(task, params)
@@ -1897,7 +1997,7 @@ def _query_request_operations():
     return (set(FIELD_REGISTRY) | set(FINANCIAL_REQUEST_REGISTRY) | set(FINANCIAL_QUERY_REGISTRY) | set(IFIND_METADATA_REGISTRY)
             | set(ECONOMIC_REQUEST_REGISTRY) | set(SERIES_REQUEST_REGISTRY) | set(CALENDAR_REQUEST_REGISTRY) | set(INDEX_REQUEST_REGISTRY)
             | set(INTRADAY_REQUEST_REGISTRY) | {'ifind.get_thscode', 'ifind.report_query', 'official.release_catalog'}
-            | set(ETF_LISTING_REGISTRY) | set(ETF_TRADING_REGISTRY))
+            | set(ETF_LISTING_REGISTRY) | set(ETF_TRADING_REGISTRY) | set(STOCK_DAILY_REGISTRY))
 
 
 def _query_response_received(record):
@@ -2481,7 +2581,8 @@ def validate_ifind_report_request(task, params, *, require_identity=True):
 
 _DIRECT_FILING_OPTION = re.compile(
     r'(?:(?:仅|只|优先)?(?:用|使用)iFinD(?:查询)?|(?:不|别|不要|无需)下载PDF|'
-    r'(?:可|允许|不用|不使用)(?:查|查询|使用|用)?(?:官方(?:渠道|公告|目录|来源)?|巨潮(?:资讯)?|披露易)|'
+    r'(?:可|允许|不用|不使用)(?:查|查询|使用|用)?'
+    r'(?:官方(?:渠道|公告|目录|来源)?|巨潮(?:资讯)?|披露易|上交所|上海证券交易所)|'
     r'(?:不|不要|无需)(?:分析|核对)正文|(?:生成|整理成)(?:一份|一页)?报告)', re.I)
 _DIRECT_FILING_QUESTION = re.compile(
     r'(?:请|帮我)?(?:(?:仅|只)?(?:使用|用)iFinD)?(?:仅|只)?'
@@ -2549,8 +2650,8 @@ def filing_directory_result(task, parameters=None, *, include_official=True):
         return result
     from .announcement_sources import directory_coverage, directory_query, exhaustive_directory
 
-    if exhaustive_directory(task, parameters['codes']):
-        query = directory_query(task, parameters)
+    query = directory_query(task, parameters, primary_status=result['status'])
+    if query is not None or exhaustive_directory(task, parameters['codes']):
         official = directory_coverage(task, query) if query else None
         result.update(ifind_status=result['status'], official=official)
         if official and official['complete']:
@@ -4255,6 +4356,9 @@ def validate_provenance(item, task):
     """Bare success flags are never sufficient for non-fixture material."""
     if _registered_fixture_evidence(item, task):
         return
+    if (item.get("task_id") != task["id"] or type(item.get("research_version")) is not int
+            or item["research_version"] != task["version"]):
+        raise ContractError("证据须属于本任务的当前研究版本")
     registered = task.get("source_records", []) + task.get("materials", [])
     artifact = item.get("artifact")
     retained = _unique_artifact(registered, _evidence_artifact_id(item))
@@ -4699,17 +4803,18 @@ class EvidenceCollector:
             return self._official(task, operation, params)
         if source == "ifind" and operation == "filing_original":
             return self._filing_original(task, params, credentials)
-        if not isinstance(credentials, dict):
-            raise ContractError("数据源凭据必须来自ResearchHelper独立配置")
         if source == "ifind":
-            access = self._credential(credentials.get("access_token", ""))
-            refresh = self._credential(credentials.get("refresh_token", ""))
-            if not access and not refresh:
-                raise ContractError("请配置ResearchHelper独立Access Token或Refresh Token")
-            token = self._resolve_ifind_access(task, refresh) if refresh else access
+            access, refresh, use_refresh = self._ifind_credentials(credentials)
+            if not access and not use_refresh:
+                if refresh:
+                    raise IfindCredentialsUnavailable('iFinD Refresh Token已过期，请在设置中更新令牌。')
+                raise IfindCredentialsUnavailable('请配置ResearchHelper独立Access Token或Refresh Token')
+            token = self._resolve_ifind_access(task, refresh) if use_refresh else access
             if operation in IFIND_METADATA_OPERATIONS:
                 return self._ifind_metadata(task, operation, params, token, (access, refresh))
             return self._ifind(task, operation, params, token, (access, refresh))
+        if not isinstance(credentials, dict):
+            raise ContractError("数据源凭据必须来自ResearchHelper独立配置")
         if source == "tinyshare":
             token = credentials.get("token")
             if not isinstance(token, str) or not token:
@@ -4720,9 +4825,10 @@ class EvidenceCollector:
         raise ContractError("未知数据源")
 
     def _official(self, task, operation, params):
-        if operation in ('etf_pcf', ETF_LISTING) or 'official.'+operation in ETF_TRADING_REGISTRY:
-            return self._official_etf(task, params, operation=operation)
-        if operation in (HK_EVENT_HISTORY, MAINLAND_EVENT_HISTORY, H15_TREASURY_YIELDS, LPR_HISTORY, NFRA_BANK_STATISTICS):
+        if operation in ('etf_pcf', ETF_LISTING, STOCK_DAILY) or 'official.'+operation in ETF_TRADING_REGISTRY:
+            return self._official_exchange(task, operation, params)
+        if operation in (HK_EVENT_HISTORY, MAINLAND_EVENT_HISTORY, HKEX_DAY_CLOSE,
+                         H15_TREASURY_YIELDS, LPR_HISTORY, NFRA_BANK_STATISTICS):
             return self._official_event_history(task, operation, params)
         if 'official.'+operation in INDEX_REQUEST_REGISTRY:
             return self._official_index(task,operation,params)
@@ -4888,15 +4994,18 @@ class EvidenceCollector:
             charge(task['ledger'], 'seconds', max(0, time.monotonic()-started), delivery=True)
             if self.journal: self.journal(task)
 
-    def _official_etf(self, task, params, *, operation='etf_pcf'):
+    def _official_exchange(self, task, operation, params):
         from .etf_sources import validate_request, parse_snapshot
         from .etf_listing import validate_request as validate_etf_listing
         from .etf_trading import validate_request as validate_etf_trading
-        from .source_transport import official_etf, official_etf_listing, official_etf_trading
+        from .mainland_quotes import validate_stock_request
+        from .source_transport import official_etf, official_etf_listing, official_etf_trading, official_stock_trading
 
         listing = operation == ETF_LISTING
         if listing:
             validate_etf_listing(task, params)
+        elif operation == STOCK_DAILY:
+            validate_stock_request(task, params)
         elif operation != 'etf_pcf':
             validate_etf_trading(task, operation, params)
         else:
@@ -4906,7 +5015,7 @@ class EvidenceCollector:
             active(task)
         remaining = task['ledger']['limits']['seconds']-task['ledger']['used']['seconds']-task['ledger']['reserve']['seconds']
         if remaining <= 0:
-            raise ContractError('ETF清单获取预算不足，保留交付预留')
+            raise ContractError('交易所数据获取预算不足，保留交付预留')
         digest = fingerprint(dict(source='official', operation=operation, parameters=params))
         charge(task['ledger'], 'data_requests')
         event = dict(kind='data_requests', source='official', operation=operation, fingerprint=digest,
@@ -4921,7 +5030,8 @@ class EvidenceCollector:
             if listing:
                 snapshot = official_etf_listing(task, params['market'], started, min(30, remaining), event, **options)
             elif operation != 'etf_pcf':
-                snapshot = official_etf_trading(task, operation, params['ts_code'], started,
+                collect = official_stock_trading if operation == STOCK_DAILY else official_etf_trading
+                snapshot = collect(task, operation, params['ts_code'], started,
                     min(30, remaining), event, **options)
             else:
                 payload = official_etf(task, params['ts_code'], started, min(30, remaining), event, **options)
@@ -4950,9 +5060,10 @@ class EvidenceCollector:
 
     def _official_event_history(self, task, operation, params):
         from .event_market import parse_close_history, validated_mainland_history
+        from .hkex_quotes import validated_snapshot as validated_hkex_day
         from .lpr_rates import validated_snapshot as validated_lpr_history
         from .nfra_bank_statistics import validate_snapshot as validate_nfra_snapshot, validated_request as nfra_request
-        from .source_transport import (official_h15_treasury_yields, official_hsi_history, official_lpr_history,
+        from .source_transport import (official_h15_treasury_yields, official_hkex_day_close, official_hsi_history, official_lpr_history,
                                        official_mainland_index_history, official_nfra_bank_statistics)
         from .treasury_rates import validated_snapshot as validated_h15_history
 
@@ -4981,6 +5092,9 @@ class EvidenceCollector:
             elif operation == MAINLAND_EVENT_HISTORY:
                 snapshot = official_mainland_index_history(task, params, started, min(20, remaining), event, **options)
                 validated_mainland_history(snapshot, params)
+            elif operation == HKEX_DAY_CLOSE:
+                snapshot = official_hkex_day_close(task, params, started, min(35, remaining), event, **options)
+                validated_hkex_day(snapshot, params)
             elif operation == LPR_HISTORY:
                 snapshot = official_lpr_history(task, params, started, min(20, remaining), event, **options)
                 validated_lpr_history(snapshot, params)
@@ -5205,15 +5319,18 @@ class EvidenceCollector:
             return cache[1]
         return None
 
-    def ifind_authentication_cost(self, credentials):
-        """Count the additional authentication request for an iFinD sequence."""
+    def _ifind_credentials(self, credentials):
         if not isinstance(credentials, dict):
             raise ContractError('数据源凭据必须来自ResearchHelper独立配置')
-        self._credential(credentials.get('access_token', ''))
+        access = self._credential(credentials.get('access_token', ''))
         refresh = self._credential(credentials.get('refresh_token', ''))
-        if not refresh:
-            return 0
-        return int(self._cached_ifind_access(hashlib.sha256(refresh.encode()).hexdigest()) is None)
+        use_refresh = ifind_credential_field(dict(access_token=access, refresh_token=refresh)) == 'refresh_token'
+        return access, refresh, use_refresh
+
+    def ifind_authentication_cost(self, credentials):
+        """Count the additional authentication request for the selected iFinD route."""
+        _, refresh, use_refresh = self._ifind_credentials(credentials)
+        return int(use_refresh and self._cached_ifind_access(hashlib.sha256(refresh.encode()).hexdigest()) is None)
 
     def _resolve_ifind_access(self, task, refresh):
         """Official get_access_token obtains the current token; never force-update it.
@@ -5260,8 +5377,8 @@ class EvidenceCollector:
             return token
         except urllib.error.HTTPError as error:
             error.close()
-            event.update(status="鉴权HTTP未通过", http_status=error.code,
-                supplier_rejection_category=IFIND_HTTP_REJECTIONS.get(error.code, "http_failure"))
+            event.update(status="鉴权HTTP未通过", supplier_rejection_category="http_failure")
+            _ifind_http_rejection(task, event, error.code)
             raise ContractError("iFinD鉴权未通过：get_access_token，HTTP状态" + str(error.code)
                 + "。检查ResearchHelper的Refresh Token与账号权限") from None
         except ContractError:
@@ -5326,8 +5443,8 @@ class EvidenceCollector:
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
-            event.update(status='元数据HTTP未通过', http_status=status,
-                supplier_rejection_category=IFIND_HTTP_REJECTIONS.get(status, 'http_failure'))
+            event.update(status='元数据HTTP未通过', supplier_rejection_category='http_failure')
+            _ifind_http_rejection(task, event, status)
             raise ContractError('iFinD元数据HTTP状态'+str(status)+'，保留一次用量，不重试或换源') from None
         except Exception:
             event['status'] = '元数据调用失败'
@@ -5425,11 +5542,9 @@ class EvidenceCollector:
             except ContractError:
                 raise
             except urllib.error.HTTPError as error:
-                event["http_status"] = error.code
                 error.close()
                 event["status"] = "HTTP请求未通过" if error.code in (401, 403) else "HTTP调用失败"
-                if error.code in IFIND_HTTP_REJECTIONS:
-                    event["supplier_rejection_category"] = IFIND_HTTP_REJECTIONS[error.code]
+                _ifind_http_rejection(task, event, error.code)
                 if error.code == 401:
                     raise ContractError("iFinD认证未通过：" + operation + "，HTTP状态401。检查ResearchHelper的iFinD令牌") from None
                 # Only a known gateway/service failure of a read-only business

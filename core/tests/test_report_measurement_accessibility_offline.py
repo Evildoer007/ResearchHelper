@@ -19,6 +19,11 @@ def chart_data(source):
     return result
 
 
+def measurement_details(figure):
+    targets = figure.xpath('.//*[@aria-details]/@aria-details | .//a[starts-with(@href,"#figure-detail-")]/@href')
+    return list(dict.fromkeys(target.removeprefix('#') for target in targets))
+
+
 class MeasurementTables:
     """Follow each measurement to its inline or referenced original table."""
     def __init__(self, source):
@@ -27,7 +32,7 @@ class MeasurementTables:
         for figure in tree.xpath('//main//figure[@data-calculation-ref]'):
             tables=figure.xpath('.//table')
             if not tables:
-                for ident in dict.fromkeys(figure.xpath('.//*[@aria-details]/@aria-details')):
+                for ident in measurement_details(figure):
                     targets=tree.xpath('//*[@id=$ident]',ident=ident)
                     if len(targets)!=1:
                         raise AssertionError('Measurement has no unique data target: '+ident)
@@ -60,8 +65,9 @@ class ReportMeasurementAccessibilityTests(unittest.TestCase):
                 tree=html.document_fromstring(paper)
                 measurements=tree.xpath('//main//figure[@data-calculation-ref]')
                 self.assertEqual(len(measurements),len(descriptors))
-                self.assertEqual([node.get('data-presentation') for node in measurements],
-                                 [descriptor['presentation'] for descriptor in descriptors])
+                self.assertEqual(chart_data(paper), [])
+                self.assertTrue(all(item['presentation'] == 'table' for item in descriptors))
+                self.assertTrue(all(node.get('data-presentation') == 'inline' for node in measurements))
                 self.assertEqual(content, before)
 
     def test_frozen_two_price_content_and_original_export_remain_unchanged(self):

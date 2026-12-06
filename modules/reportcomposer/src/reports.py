@@ -25,7 +25,7 @@ from .planning import thesis_obligations
 from .layout import resource_directory
 
 TEMPLATE_VERSION = "rh-paper-3"
-READER_VERSION = "rh-reader-38"
+READER_VERSION = "rh-reader-43"
 VERSION_CHANGES_CONTRACT = 2
 DRAFT_VERSION_CHANGES_CONTRACT = 3
 CALCULATION_COMPARISON_FIELDS = (
@@ -655,13 +655,16 @@ def _official_document_heading(content):
     identities = set()
     for item in selected:
         artifact = item.get('artifact', {})
-        origin = artifact.get('snapshot', {}).get('official_origin', {})
+        snapshot = artifact.get('snapshot')
         if (item.get('source') != 'official'
                 or item.get('source_check') != item.get('applicability_check') or item.get('source_check') != '通过'
                 or artifact.get('source') != 'official' or artifact.get('operation') != 'release_original'
                 or artifact.get('kind') != 'material' or item.get('artifact_id') != artifact.get('id')
-                or not item.get('snapshot_hash') or item['snapshot_hash'] != artifact.get('snapshot_hash')):
+                or not isinstance(snapshot, dict) or not item.get('snapshot_hash')
+                or item['snapshot_hash'] != artifact.get('snapshot_hash')
+                or item['snapshot_hash'] != fingerprint(snapshot)):
             return None
+        origin = snapshot.get('official_origin', {})
         title, url = origin.get('title'), origin.get('url')
         if (not isinstance(title, str) or not title or len(title) > 36
                 or any(character in title for character in '\n\r。；;！？!?<>')):

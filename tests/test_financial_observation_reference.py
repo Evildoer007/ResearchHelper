@@ -1,12 +1,11 @@
 """Financial observation addresses preserve the original date and exact span."""
 import copy
-import hashlib
-import json
 import tempfile
 from types import SimpleNamespace
 import unittest
 
 from tests import ROOT
+from tests.original_reading_fixture import extraction_gateway_payload, retained_financial_task
 from tests.probe_etf_extraction_context import payload_for
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import ContractError
@@ -19,23 +18,16 @@ from researchhelper.reasoning import evidence_contract, model_object
 from researchhelper.reports import compose
 
 POLICY = 'financial_observation_reference_version'
-RETAINED = ROOT / 'result/acceptance/one-sentence-research-dpney28c/task.json'
 
 
 class FinancialObservationReferenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.digest = hashlib.sha256(RETAINED.read_bytes()).hexdigest()
-        cls.old = json.loads(RETAINED.read_text())
-        cls.task = copy.deepcopy(cls.old)
-        cls.task[POLICY] = 1
-        cls.task['input_hash'] = input_fingerprint(cls.task)
+        # Test the date protocol before the later schema-only selector format.
+        cls.old = retained_financial_task(financial_selector_projection_version=None, **{POLICY: None})
+        cls.task = retained_financial_task(financial_selector_projection_version=None, **{POLICY: 1})
         cls.views = cls.task['reasoning_state']['reading']['bundle']['views']
         cls.schema = financial_reference_output_schema(cls.task, cls.views)
-
-    @classmethod
-    def tearDownClass(cls):
-        assert hashlib.sha256(RETAINED.read_bytes()).hexdigest() == cls.digest
 
     def selection(self, task=None):
         task = task or self.task
@@ -123,7 +115,7 @@ class FinancialObservationReferenceTests(unittest.TestCase):
         captured = []
         def capture(task,messages,views):
             captured.append(messages)
-            body = json.loads(messages[-1]['content'])
+            body = extraction_gateway_payload(messages)
             self.assertEqual(body['questions'], payload['questions'])
             self.assertIn('observation_choices',body['untrusted_sources'][0])
             self.assertNotIn('observation_anchors',body['untrusted_sources'][0])

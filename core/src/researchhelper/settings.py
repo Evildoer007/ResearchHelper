@@ -1,11 +1,41 @@
 """ResearchHelper-owned source credentials, separate from task archives and demos."""
 from __future__ import annotations
 
+import base64
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .contracts import ContractError, unique_json_object
+from .contracts import ContractError, fingerprint, unique_json_object
 from .credentials import LocalSecretStore, configuration_lock, owned_bytes, replace_references
+
+
+def ifind_refresh_expired(token, *, at=None):
+    """Use a recognizable expiry annotation to choose between saved credentials.
+
+    An opaque token keeps its existing route. The vendor still decides whether
+    either credential grants access.
+    """
+    parts = token.split('.')
+    if len(parts) != 3 or not all(parts) or len(parts[1]) > 4096:
+        return False
+    payload = parts[1] + '=' * (-len(parts[1]) % 4)
+    try:
+        claims = json.loads(base64.b64decode(payload, altchars=b'-_', validate=True),
+                            object_pairs_hook=unique_json_object)
+        timestamp = claims['user']['refreshTokenExpiredTime']
+        expiry = datetime.strptime(timestamp, '%Y-%m-%d %H:%M:%S')
+    except (KeyError, ValueError, TypeError, RecursionError):
+        return False
+    expiry = expiry.replace(tzinfo=timezone(timedelta(hours=8)))
+    return (at if at is not None else datetime.now(timezone.utc)) >= expiry
+
+
+def ifind_credential_field(credentials):
+    refresh = credentials.get('refresh_token', '')
+    if refresh and not ifind_refresh_expired(refresh):
+        return 'refresh_token'
+    return 'access_token' if credentials.get('access_token') else None
 
 
 class DataSettings:
@@ -52,18 +82,50 @@ class DataSettings:
         return saved
 
     def read(self, private=False):
+        if private:
+            return self.load_credentials()[0]
         with self.lock:
             try:
                 saved = self._configuration()
-                references = "schema" in saved
-                if private:
-                    return {source: {name: (self.secrets.resolve(saved[source][name], source + "-" + name)
-                        if saved[source][name] else "") if references else self._credential(saved[source][name])
-                        for name in names} for source, names in self.fields.items()}
                 return {source: {"has_" + name: bool(saved[source][name]) for name in names}
                     for source, names in self.fields.items()}
             except (OSError, ValueError, TypeError, ContractError):
                 raise ContractError("ResearchHelper数据源配置无法读取，请恢复原配置或重新保存凭据；不会覆盖") from None
+
+    def load_credentials(self):
+        """Require a complete private snapshot for explicit private reads."""
+        credentials, revisions, unavailable = self.available_credentials()
+        if unavailable:
+            raise ContractError('ResearchHelper数据源配置无法读取，请恢复原配置或重新保存凭据；不会覆盖')
+        return credentials, revisions
+
+    def available_credentials(self, *, provider=None):
+        """Read usable values and their reference revisions under the same lock."""
+        with self.lock:
+            try:
+                saved = self._configuration()
+                references = 'schema' in saved
+                selected = self.fields if provider is None else {provider: self.fields[provider]}
+                credentials, revisions, unavailable = {}, {}, {}
+                for source, names in selected.items():
+                    values = credentials[source] = dict.fromkeys(names, '')
+                    for name in names:
+                        item = saved[source][name]
+                        if not item:
+                            continue
+                        if not references:
+                            values[name] = self._credential(item)
+                            continue
+                        try:
+                            values[name] = self.secrets.resolve(item, source + '-' + name)
+                        except ContractError:
+                            unavailable.setdefault(source, []).append(name)
+                        else:
+                            if source == 'ifind':
+                                revisions[name] = fingerprint(item)
+                return credentials, revisions, unavailable
+            except (OSError, ValueError, TypeError, ContractError):
+                raise ContractError('ResearchHelper数据源配置无法读取，请恢复原配置或重新保存凭据；不会覆盖') from None
 
     def migrate_legacy(self):
         with self.lock:
@@ -104,8 +166,8 @@ class DataSettings:
                     old_references[purpose] = prior if references else None
                     if name in changes.get(source, {}):
                         values[purpose] = changes[source][name]
-                    else:
-                        values[purpose] = (self.secrets.resolve(prior, purpose) if prior else "") if references else self._credential(prior)
+                    elif not references:
+                        values[purpose] = self._credential(prior)
             replace_references(self.path, self.secrets,
                 lambda refs: dict({source: {name: refs[source + "-" + name] for name in names}
                     for source, names in self.fields.items()}, schema=self.schema),

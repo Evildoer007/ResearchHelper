@@ -20,12 +20,22 @@ class MethodLiteralUnitTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         fixtures.MethodSpanProjectionTests.setUpClass()
-        cls.base=fixtures.MethodSpanProjectionTests()
-        cls.task=dict(copy.deepcopy(cls.base.task),method_literal_quantity_version=1)
-        cls.task['input_hash']=input_fingerprint(cls.task)
-        cls.views,cls.payload=cls.base.views,copy.deepcopy(cls.base.payload)
         from tests.probe_etf_extraction_context import payload_for
-        cls.payload=payload_for(cls.task)
+        cls.base = fixtures.MethodSpanProjectionTests()
+        # The literal shorthand applies to the published context-free fee method.
+        # Its successor requires individual context fields and uses the explicit path.
+        cls.base.task = copy.deepcopy(cls.base.task)
+        cls.base.task['questions'][0]['method_needs'] = ['fee_difference_v1']
+        cls.base.task['input_hash'] = input_fingerprint(cls.base.task)
+        cls.base.payload = payload_for(cls.base.task)
+        cls.base.views = cls.base.payload['untrusted_sources']
+        cls.base.schema = original_span_output_schema(cls.base.task, cls.base.views)
+        cls.base.prompt = original_span_prompt(cls.base.payload, cls.base.task)
+        cls.base.choices = _original_span_choices(cls.base.task, cls.base.views)
+        cls.task = dict(copy.deepcopy(cls.base.task), method_literal_quantity_version=1)
+        cls.task['input_hash'] = input_fingerprint(cls.task)
+        cls.payload = payload_for(cls.task)
+        cls.views = cls.payload['untrusted_sources']
         cls.schema=original_span_output_schema(cls.task,cls.views)
         cls.prompt=original_span_prompt(cls.payload,cls.task)
 

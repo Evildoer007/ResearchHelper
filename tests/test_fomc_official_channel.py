@@ -14,7 +14,7 @@ from researchhelper.contracts import ContractError, fingerprint
 from researchhelper.evidence import EvidenceCollector, data_request_contract
 from researchhelper.official_sources import (article_url, catalogue_url, parse_catalogue,
     release_choices, validate_request, validate_original, fomc_rate_statement, fomc_statement_release_clock,
-    fomc_statement_requests)
+    fomc_rate_dates, fomc_runoff_statement, fomc_statement_requests)
 from researchhelper.output_schema import _planned_request_schemas, _matches
 from researchhelper.reasoning import extractable_source_views
 
@@ -71,6 +71,47 @@ class FOMCOfficialChannelTests(unittest.TestCase):
         self.assertIsNone(fomc_rate_statement(record, [*parts[:3], dissent]))
         self.assertIsNone(fomc_rate_statement(record, [*parts, dict(parts[3], locator='段落5')]))
 
+    def test_committee_decision_can_follow_other_sentences_in_the_same_paragraph(self):
+        day = '2022-03-16'
+        record = dict(source='official', operation='release_original', snapshot=dict(official_origin=dict(
+            path_date_hint=day, url='https://www.federalreserve.gov/newsevents/pressreleases/monetary20220316a.htm')))
+        context = 'The statement discusses inflation. '
+        headings = [dict(locator='段落1', text='March 16, 2022'),
+                    dict(locator='段落2', text='For release at 2:00 p.m. EDT')]
+        scenarios = (
+            ('In support of these goals, the Committee decided to raise', '1/4 to 1/2', (Fraction(1, 4), Fraction(1, 2))),
+            ('In light of these developments, the Committee decided to lower', '0 to 1/4', (Fraction(0), Fraction(1, 4))),
+            ('The Committee decided to maintain', '4.25 to 4.50', (Fraction(17, 4), Fraction(9, 2))),
+        )
+        for opening, interval, expected in scenarios:
+            with self.subTest(opening=opening):
+                sentence = opening + ' the target range for the federal funds rate to ' + interval + ' percent.'
+                paragraph = dict(locator='段落3', text=context + sentence + ' The Committee will monitor conditions.')
+                readout = fomc_rate_statement(record, [*headings, paragraph])
+                self.assertIsNotNone(readout)
+                self.assertEqual(readout['rates'], expected)
+                self.assertEqual(readout['start'], len(context))
+                self.assertEqual(paragraph['text'][readout['start']:readout['end']], sentence)
+                self.assertEqual(fomc_statement_release_clock(record, readout, [*headings, paragraph])['scheduled_at'],
+                                 '2022-03-16T14:00:00-04:00')
+                quoted = dict(paragraph, text='A member suggested that ' + sentence)
+                self.assertIsNone(fomc_rate_statement(record, [*headings, quoted]))
+                ambiguous = dict(paragraph, text=paragraph['text'] + ' ' + sentence)
+                self.assertIsNone(fomc_rate_statement(record, [*headings, ambiguous]))
+
+    def test_runoff_is_bound_to_one_decision_sentence_and_its_own_date(self):
+        record = dict(source='official', operation='release_original', snapshot=dict(
+            official_origin=dict(path_date_hint='2026-09-16', url=URL)))
+        line = 'The Committee decided to conclude the reduction of its aggregate securities holdings on October 5.'
+        parts = [dict(locator='段落1', text='September 16, 2026'),
+                 dict(locator='段落2', text='The Committee will assess incoming data. ' + line)]
+        reading = fomc_runoff_statement(record, parts)
+        self.assertEqual(reading['effective'], '10月5日')
+        self.assertEqual(parts[1]['text'][reading['start']:reading['end']], line)
+        self.assertIsNone(fomc_runoff_statement(record, parts + [parts[1]]))
+        self.assertIsNone(fomc_runoff_statement(record, [parts[0], dict(text='A participant preferred to end the balance sheet runoff on October 5.')]))
+        self.assertIsNone(fomc_runoff_statement(record, [parts[0], dict(text=line.replace('October 5', 'February 30'))]))
+
     def test_only_pinned_fomc_statement_paths_are_accepted(self):
         self.assertEqual(article_url(URL, channel='fed_fomc'), URL)
         for bad in (URL+'?token=x', URL+'#x', URL.replace('https:', 'http:'),
@@ -102,6 +143,19 @@ class FOMCOfficialChannelTests(unittest.TestCase):
         self.assertIsNone(data['entries'][0]['published_at'])
         self.assertEqual(data['coverage']['skipped_future'], 1)
         self.assertEqual(data['coverage']['completeness'], '未证实')
+
+    def test_prior_rate_decision_skips_policy_strategy_notation_vote_without_rewriting_catalogue(self):
+        raw = ('<a href="/newsevents/pressreleases/monetary20250730a.htm">HTML</a>'
+               '<a href="/newsevents/pressreleases/monetary20250822a.htm">Statement on Longer-Run Goals</a>'
+               '<a href="/newsevents/pressreleases/monetary20250917a.htm">HTML</a>').encode()
+        with patch('researchhelper.source_transport.official_html', return_value=raw):
+            record = self.collector.external(self.task, 'official', 'release_catalog', dict(channel='fed_fomc', page='0'), {})
+        self.task['source_records'].append(record)
+        before = fingerprint(record)
+        request = dict(dates=('2025-09-17',), previous=True, compare=True)
+        self.assertEqual(fomc_rate_dates(self.task, request), ('2025-07-30', '2025-09-17'))
+        self.assertEqual(len(release_choices(self.task)), 3)
+        self.assertEqual(fingerprint(record), before)
 
     def test_original_requires_current_task_catalogue_before_spending(self):
         with self.assertRaises(ContractError):

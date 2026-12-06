@@ -10,7 +10,7 @@ from .contracts import (ContractError, METHOD_REGISTRY, fingerprint, DOCUMENT_CO
 GENERAL_DEFINITION_SCOPE = "general_definition"
 DRAFT_DEFINITION_POLICY = "draft_definition_branches_version"
 CATALOGUE_POLICY = 'knowledge_catalogue_revision'
-CATALOGUE_REVISION = 5
+CATALOGUE_REVISION = 6
 
 
 _DEFINITION_LEAD = re.compile(
@@ -651,6 +651,20 @@ _etf_premium.update(version=2, previous_version=1, catalogue_introduced=4,
         '对同一ETF份额，市场价格高于可比的单位净值称为溢价，低于可比的单位净值称为折价。'
         'IOPV是按申购赎回清单等信息估算的盘中参考值；官方单位净值按基金估值规则和估值时点计算。'))
 RETAINED_VERSIONS[(_etf_premium['id'], 2)] = copy.deepcopy(_etf_premium)
+
+# Keep the signed date, effective date and dated public page separate.
+_mortgage = next(item for item in ENTRIES if item['id'] == 'rh_k_mortgage_repricing')
+_mortgage.update(version=2, previous_version=1, catalogue_introduced=6,
+    publication_date='2024-11-07', publication_date_status='上海市政府转载发布日期，首发时间未经核对',
+    source_sections=['第一条', '第三条', '第四条'],
+    source_reference=dict(url=_mortgage['source'], publisher='中国人民银行',
+        sections=['第一条', '第三条', '第四条'], publication_date='2024-11-07',
+        source_version='中国人民银行公告〔2024〕第11号，署期2024-09-29。上海市政府2024-11-07转载。',
+        summary_status='依据公告说明合同基准、存量重定价及加点渠道。首发时点和具体合同以对应原件为准。'),
+    temporal_scope='第三条自2024-11-01起适用。本站转载日期只验证该页面可查时间，历史可得性以独立时点证据为准。',
+    revision_reason='核对条款位置，区分公告署期、条款生效与政府转载日期。')
+RETAINED_VERSIONS[(_mortgage['id'], 2)] = copy.deepcopy(_mortgage)
+
 
 def _runtime_available(entry):
     """Normal research has public access only, including retained revisions.

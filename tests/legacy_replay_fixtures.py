@@ -14,19 +14,26 @@ from researchhelper.evidence import EvidenceCollector, IFIND_REPORT_FIELDS, cand
 from researchhelper.planning import input_fingerprint
 
 
-@lru_cache(maxsize=2)
-def _financial_fixture(both_ratios):
+@lru_cache(maxsize=3)
+def _financial_fixture(both_ratios, supplemental_notes):
     with TemporaryDirectory(prefix='rh-financial-replay-') as folder, patch(
             'socket.socket.connect', side_effect=AssertionError('No network')):
-        agent = ResearchAgent(ResearchArchive(folder), ROOT, offline=True)
+        agent = ResearchAgent(ResearchArchive(folder), ROOT, offline=True,
+                              require_argument_support=bool(supplemental_notes))
         try:
-            task, original = prepare_chain(agent)
+            task, original = prepare_chain(agent, supplemental_notes=supplemental_notes)
             task = agent.archive.get(task['id'])
             if not both_ratios:
                 task['questions'][0]['method_needs'] = [METHODS[0]]
                 task['questions'][1]['method_needs'] = [METHODS[1]]
             for question in task['questions']:
                 question['status'] = '未回答'
+            if supplemental_notes:
+                # Exercise the saved analysis profile whose request body is
+                # ordinary JSON and whose schema sharing is opt-in.
+                for flag in ('analysis_schema_sharing_version', 'analysis_input_presentation_version',
+                             'request_schema_sharing_version'):
+                    task.pop(flag, None)
             task['input_hash'] = input_fingerprint(task)
             task['run_mode'] = 'model'
             task['reasoning_state'] = {}
@@ -48,8 +55,8 @@ def _financial_fixture(both_ratios):
             agent.close_runtime()
 
 
-def financial_task(*, both_ratios=False):
-    return deepcopy(_financial_fixture(both_ratios))
+def financial_task(*, both_ratios=False, supplemental_notes=()):
+    return deepcopy(_financial_fixture(both_ratios, tuple(supplemental_notes)))
 
 
 def numeric_proposal(*, valid):

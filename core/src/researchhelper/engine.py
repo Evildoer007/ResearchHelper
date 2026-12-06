@@ -20,10 +20,10 @@ from .contracts import (ContractError, ExecutionTimeExhausted, FollowupParentCha
                         ENTRIES, INTENTS, METHOD_REGISTRY, FINANCIAL_PERIOD_METHODS, budget, calculate, calculation_dependency_hash, canonical,
                         charge, context, dependency_versions, fingerprint, module_result, now, recovery_time_block, request, supplement, timepoint,
                         tracking_record, validate_tracking, validate_evidence, validate_request, validate_result)
-from .evidence import (EvidenceCollector, FILING_REQUEST_REGISTRY, business_payload, candidate_evidence, data_request_contract,
+from .evidence import (EvidenceCollector, IfindCredentialsUnavailable, FILING_REQUEST_REGISTRY, business_payload, candidate_evidence, data_request_contract,
                        extract_material, filing_record, material_record, snapshot_record,
                        validate_filing_original_request, validate_ifind_report_request,
-                       available_security_codes, identity_resolutions, original_download_recovery)
+                       available_security_codes, identity_resolutions, ifind_recovery_reason, original_download_recovery)
 from .evidence import filing_candidate_choices, record_request_purpose
 from .evidence import (FIELD_REGISTRY, reference_groups, current_snapshot_reference, api_calculation_context_contract,
                        expand_api_cell_selections, API_CELL_CHOICE_COVERAGE_VERSION, current_query_reference, CURRENT_MARKET_OBSERVATION_VERSION)
@@ -59,16 +59,38 @@ _ARGUMENT_GAP_TEXT = {
     'argument_answer_withheld': '本问题的回答未通过论证复核，未采用该陈述；原始资料与登记计算保留。',
     'argument_claims_withheld': '部分陈述缺少足够依据，未采用对应回答或论点；已核验原值和计算保留。',
 }
-_ORDINAL = r'([0-9]{1,2}|[一二两三四五六七八九十]{1,3})(?![0-9一二两三四五六七八九十百千万])'
-_ROUND_REFERENCE = re.compile(r'第\s*' + _ORDINAL + r'\s*轮(?!融资|补证|实验|比赛|谈判)')
+_ORDINAL_NUMBER = (r'(?:[0-9]{1,2}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])'
+                   r'(?=一起|一并|(?![0-9一二两三四五六七八九十百千万]))')
+_ORDINAL = '(' + _ORDINAL_NUMBER + ')'
+_ROUND_PATTERN = r'第\s*{number}\s*轮(?!融资|补证|实验|比赛|谈判)'
+_CURRENT_ROUND_PATTERN = r'(?:本轮|当前轮|这轮|这一轮)(?!融资|补证|实验|比赛|谈判)'
+_ROUND_REFERENCE = re.compile(_ROUND_PATTERN.format(number=_ORDINAL) + '|' + _CURRENT_ROUND_PATTERN)
+_CURRENT_ROUND = object()
 _ROUND_SUBJECT_REFERENCE = re.compile(
     r'^\s*(?:(?:那么|请|那|先)\s*){0,3}(?:切回|回到|改回|改看|换回|换成|沿用|重新研究|继续研究|再看|只看|研究|用)\s*'
     r'第\s*' + _ORDINAL + r'\s*轮\s*(?:的|[里中]的?)?\s*(?:那(?:只|个|家)|两(?:只|个))?'
     r'(?:研究标的|研究对象|标的|对象|个股|股票|公司|基金|ETF|指数|指标)'
     r'(?=\s*(?:$|[，,。；;！？?!、：:的在于]|\d))')
-_LOGIC_REFERENCE = re.compile(r'(?:策略逻辑|逻辑|策略)\s*(?:第\s*)?' + _ORDINAL
-                              + r'|第\s*' + _ORDINAL + r'\s*条(?:策略逻辑|逻辑|策略)')
-_ROUND_JOINER = re.compile(r'[\s、，,]*(?:(?:以及|和|与|及|或|对比|相比)\s*)?')
+_LOGIC_PATTERN = r'(?:策略逻辑|逻辑|策略)\s*(?:第\s*)?{number}|第\s*{number}\s*条(?:策略逻辑|逻辑|策略)'
+_LOGIC_REFERENCE = re.compile(_LOGIC_PATTERN.format(number=_ORDINAL))
+_LOGIC_SELECTOR = _LOGIC_PATTERN.format(number=_ORDINAL_NUMBER)
+_ROUND_SELECTOR = rf'(?:{_ROUND_PATTERN.format(number=_ORDINAL_NUMBER)}|{_CURRENT_ROUND_PATTERN})'
+_REPORT_SELECTOR = rf'(?:{_ROUND_SELECTOR}(?:\s*的?\s*(?:{_LOGIC_SELECTOR}|结论|报告))?|{_LOGIC_SELECTOR})'
+_REPORT_LIST_JOIN = r'\s*(?:以及|和|与|及|、)\s*'
+_REPORT_SELECTORS = rf'{_REPORT_SELECTOR}(?:{_REPORT_LIST_JOIN}{_REPORT_SELECTOR})*'
+_FOCUS_ACTION = r'(?:展开|详述|解释|引用|沿用|参考|分析|比较|对比|对照|讨论|回看|看|提及|提)'
+_NEGATED_FOCUS = r'(?:不要|不用|无需|不必|不再|不需要|别|不)\s*(?:再|继续)?\s*'
+_DECLINED_REPORT_SELECTION = re.compile(
+    rf'(?:{_NEGATED_FOCUS}{_FOCUS_ACTION}?|跳过|忽略|排除)\s*{_REPORT_SELECTORS}'
+    rf'|{_REPORT_SELECTORS}\s*{_NEGATED_FOCUS}{_FOCUS_ACTION}')
+_QUOTED_SELECTION_ACTION = re.compile(rf'{_FOCUS_ACTION}\s*(?:{_REPORT_SELECTORS}{_REPORT_LIST_JOIN})?$')
+_QUOTED_SELECTION = re.compile(_REPORT_SELECTORS)
+_QUOTED_SELECTION_JOIN = re.compile(_REPORT_LIST_JOIN)
+_ROUND_JOINER = re.compile(r'[\s、，,]*(?:(?:以及|和|与|及|或|对比|对照|相比)\s*)?')
+_CURRENT_REPORT_SELECTION = re.compile(rf'\s*(?:的|[里中]的?)?\s*(?:{_LOGIC_SELECTOR}|结论|报告|判断|反证)')
+_REPORT_REFERENCE_CLAUSE = re.compile(
+    rf'[。；;！？!?\n]+|[，,]\s*(?=(?:(?:并且?|再|然后|另外|接着|同时|请)\s*){{0,2}}{_FOCUS_ACTION})'
+    rf'|(?:并且?|然后|接着|再)\s*(?={_FOCUS_ACTION})')
 _FOCUSED_ROUND_LIMIT = 3
 _FOCUSED_LOGIC_LIMIT = 3
 _COMPARISON_WORDS = re.compile(r'比较|对比|相比|对照')
@@ -248,32 +270,56 @@ def _conversation_binding(task):
                 delivery_digest=(task.get('delivery') or {}).get('digest'))
 
 
+def _report_reference_text(message):
+    from .subject_scope import QUOTED_TEXT
+
+    last_selected_end = None
+
+    def literal_or_selection(match):
+        nonlocal last_selected_end
+        # A quoted example is not a navigation request. A literal selector
+        # directly governed by “展开” etc. still names the desired report.
+        literal = match.group()[1:-1].strip()
+        if _QUOTED_SELECTION.fullmatch(literal):
+            if (_QUOTED_SELECTION_ACTION.search(message[:match.start()])
+                    or last_selected_end is not None
+                    and _QUOTED_SELECTION_JOIN.fullmatch(message, last_selected_end, match.start())):
+                last_selected_end = match.end()
+                return literal
+        return ' '
+
+    return _DECLINED_REPORT_SELECTION.subn(' ', QUOTED_TEXT.sub(literal_or_selection, message))
+
+
 def _conversation_references(message):
-    def logic_indices(phrase):
-        return list(dict.fromkeys(_reference_ordinal(match.group(1) or match.group(2))
-                                  for match in _LOGIC_REFERENCE.finditer(phrase)))
+    def logic_indices(clause, start, end):
+        return dict.fromkeys(_reference_ordinal(match[1] or match[2])
+                             for match in _LOGIC_REFERENCE.finditer(clause, start, end))
 
-    rounds = list(_ROUND_REFERENCE.finditer(message))
-    if not rounds:
-        indices = logic_indices(message)
-        return [(None, indices)] if indices else []
-    if len(rounds) == 1:
-        return [(_reference_ordinal(rounds[0].group(1)), logic_indices(message))]
-
-    end = len(message)
-    indices = []
-    selections = []
-    for match in reversed(rounds):
-        phrase = message[match.end():end]
-        # “第1轮和第3轮的第2条逻辑” shares the trailing selector. A
-        # complete clause such as “第1轮的结论” has its own selection.
-        if not _ROUND_JOINER.fullmatch(phrase):
-            indices = logic_indices(phrase)
-        selections.append((_reference_ordinal(match.group(1)), indices))
-        end = match.start()
     grouped = {}
-    for ordinal, selected in reversed(selections):
-        grouped.setdefault(ordinal, {}).update(dict.fromkeys(selected))
+    for clause in _REPORT_REFERENCE_CLAUSE.split(message):
+        mentions = list(_ROUND_REFERENCE.finditer(clause))
+        rounds = []
+        for i, match in enumerate(mentions):
+            # “本轮重新取数” describes the new task. “本轮逻辑” or a
+            # coordinated list of rounds points to saved reports.
+            if (match[1] is not None or _CURRENT_REPORT_SELECTION.match(clause, match.end())
+                    or i > 0 and _ROUND_JOINER.fullmatch(clause, mentions[i-1].end(), match.start())
+                    or i+1 < len(mentions) and _ROUND_JOINER.fullmatch(clause, match.end(), mentions[i+1].start())):
+                rounds.append(match)
+        if indices := logic_indices(clause, 0, rounds[0].start() if rounds else len(clause)):
+            grouped.setdefault(None, {}).update(indices)
+        shared_rounds = []
+        for i, match in enumerate(rounds):
+            shared_rounds.append(_CURRENT_ROUND if match[1] is None else _reference_ordinal(match[1]))
+            end = rounds[i+1].start() if i+1 < len(rounds) else len(clause)
+            # A coordinated list shares its trailing choice of logic.
+            if i+1 < len(rounds) and _ROUND_JOINER.fullmatch(clause, match.end(), end):
+                continue
+            indices = logic_indices(clause, match.end(), end)
+            for ordinal in shared_rounds:
+                grouped.setdefault(ordinal, {}).update(indices)
+            shared_rounds.clear()
     return [(ordinal, list(selected)) for ordinal, selected in grouped.items()]
 
 
@@ -312,7 +358,9 @@ class _ExecutionTimer:
 
 
 class ResearchAgent:
-    def __init__(self, archive: ResearchArchive, resources=None, offline=True, model=None, source_credentials=None, isolate_sources=False, isolate_materials=False, require_argument_support=False, draft_first=False):
+    def __init__(self, archive: ResearchArchive, resources=None, offline=True, model=None, source_credentials=None,
+                 isolate_sources=False, isolate_materials=False, require_argument_support=False, draft_first=False,
+                 *, ifind_credential_revisions=None):
         if type(require_argument_support) is not bool:
             raise ContractError('论证复核策略必须由产品入口明确指定')
         # Bare engine callers retain the old contract. Both public products
@@ -330,6 +378,7 @@ class ResearchAgent:
         # In-memory, explicitly provided secrets only. Never serialize credentials
         # into a task, dispatch journal, Skill installation or raw response.
         self.source_credentials = source_credentials or {}
+        self.ifind_credential_revisions = ifind_credential_revisions or {}
         self.collector = EvidenceCollector(offline, journal=self._journal)
         self.material_parser = None
         if not isinstance(isolate_materials, bool):
@@ -520,6 +569,8 @@ class ResearchAgent:
     @staticmethod
     def _apply_official_source_policies(task):
         """Current channels apply to new studies and explicit new versions only."""
+        from .announcement_sources import DIRECTORY_FALLBACK_POLICY
+        from .draft_sources import FED_WEBSITE_SCOPE_POLICY
         from .etf_comparison import HOLDING_POLICY
         from .event_market import (MAINLAND_POLICY, POLICY as HK_EVENT_POLICY, READING_POLICY as EVENT_READING_POLICY,
                                    READING_VERSION as EVENT_READING_VERSION)
@@ -527,28 +578,33 @@ class ResearchAgent:
         from .index_sources import BROKER_READING_POLICY
         from .lpr_rates import POLICY as LPR_POLICY
         from .miit_releases import POLICY as MIIT_POLICY
-        from .monthly_statistics import POLICY as MONTHLY_STATISTICS_POLICY, VERSION as MONTHLY_STATISTICS_VERSION
+        from .monthly_statistics import (POLICY as MONTHLY_STATISTICS_POLICY, PRICE_READOUT_POLICY,
+                                         VERSION as MONTHLY_STATISTICS_VERSION)
         from .nfra_bank_statistics import POLICY as NFRA_STATISTICS_POLICY
         from .stock_quality import (COMPANY_SCOPE_VERSION, OPEN_COMPANY_POLICY, POLICY as STOCK_QUALITY_POLICY,
                                     QUALITY_BRIDGE_VERSION, STRATEGY_POLICY as STOCK_STRATEGY_POLICY)
         from .stock_quality_readout import PUBLICATION_POLICY as STOCK_PUBLICATION_POLICY
-        from .treasury_rates import POLICY as H15_POLICY
+        from .treasury_rates import CURVE_WRITING_POLICY, POLICY as H15_POLICY
 
         task[HK_EVENT_POLICY] = 1
         task[EVENT_READING_POLICY] = EVENT_READING_VERSION
         task[H15_POLICY] = 1
+        task[CURVE_WRITING_POLICY] = 1
         task[LPR_POLICY] = 1
         task[NFRA_STATISTICS_POLICY] = 1
         task[BROKER_READING_POLICY] = 1
         task[MAINLAND_POLICY] = 1
         task[MIIT_POLICY] = 1
         task[MONTHLY_STATISTICS_POLICY] = MONTHLY_STATISTICS_VERSION
+        task[PRICE_READOUT_POLICY] = 1
         task[STOCK_QUALITY_POLICY] = QUALITY_BRIDGE_VERSION
-        task[STOCK_PUBLICATION_POLICY] = 1
+        task[STOCK_PUBLICATION_POLICY] = 2
         task[STOCK_STRATEGY_POLICY] = 1
         task[OPEN_COMPANY_POLICY] = COMPANY_SCOPE_VERSION
         task[PEER_PROFIT_POLICY] = PEER_PROFIT_DETAIL_VERSION
         task[HOLDING_POLICY] = 1
+        task[FED_WEBSITE_SCOPE_POLICY] = 1
+        task[DIRECTORY_FALLBACK_POLICY] = 1
         task.update(official_source_expansion_version=1, official_channels_version=1,
             official_etf_pcf_version=2, official_etf_listing_version=1, official_etf_trading_version=1,
             official_catalogue_pagination_version=1,
@@ -622,9 +678,11 @@ class ResearchAgent:
         task["original_input"]["questions"] = copy.deepcopy(questions)
         if not fixture:
             from .contracts import METHOD_CATALOGUE_VERSION
-            from .numeric_integrity import ORIGINAL_QUANTITY_QUALIFIER_POLICY, ORIGINAL_QUANTITY_QUALIFIER_VERSION
+            from .numeric_integrity import (CALCULATION_RESULT_UNIT_POLICY, ORIGINAL_QUANTITY_QUALIFIER_POLICY,
+                                            ORIGINAL_QUANTITY_QUALIFIER_VERSION)
             task['method_catalogue_version'] = METHOD_CATALOGUE_VERSION
             task[ORIGINAL_QUANTITY_QUALIFIER_POLICY] = ORIGINAL_QUANTITY_QUALIFIER_VERSION
+            task[CALCULATION_RESULT_UNIT_POLICY] = 1
             # An explicitly supplied legacy method remains an obligation.
             # Only an unplanned new study uses the source-aware fee catalogue.
             task['fee_method_catalogue_version'] = (1 if any(isinstance(item, dict)
@@ -864,12 +922,17 @@ class ResearchAgent:
                                     HISTORICAL_ORIGINAL_POLICY)
         from .economic_sources import (CATALOGUE_READOUT_POLICY, DIRECT_ECONOMIC_POLICY, DIRECT_ECONOMIC_VERSION,
                                        DRAFT_PERIOD_POLICY, DRAFT_PERIOD_VERSION)
-        from .financial_sources import PEER_FINANCIAL_POLICY, STATED_FINANCIAL_POLICY, STATED_FINANCIAL_VERSION
+        from .financial_sources import FINANCIAL_ANSWER_POLICY, PEER_FINANCIAL_POLICY, STATED_FINANCIAL_POLICY, STATED_FINANCIAL_VERSION
         from .financial_data import CASH_BRIDGE_POLICY
+        from .mainland_quotes import ETF_LATEST_POLICY as ETF_LATEST_CLOSE_POLICY, STOCK_LATEST_POLICY
+        from .mainland_quotes import WINDOW_POLICY as MAINLAND_CLOSE_WINDOW_POLICY
         from .draft_filing_amounts import SEGMENT_COMPARISON_POLICY
         from .index_sources import (DRAFT_WEIGHT_POLICY, DRAFT_WEIGHT_VERSION, INDUSTRY_SAMPLE_POLICY,
                                     INDUSTRY_SAMPLE_VERSION)
-        from .market_calendar import (LATEST_SESSION_CALCULATION_POLICY, LATEST_SESSION_CALCULATION_VERSION, LIQUIDITY_POLICY,
+        from .hkex_quotes import WINDOW_POLICY as HK_CLOSE_WINDOW_POLICY
+        from .hkex_schedule import POLICY as HKEX_SCHEDULE_POLICY, VERSION as HKEX_SCHEDULE_VERSION
+        from .mainland_schedule import POLICY as MAINLAND_SCHEDULE_POLICY, VERSION as MAINLAND_SCHEDULE_VERSION
+        from .market_calendar import (CLOSE_ANSWER_POLICY, LATEST_SESSION_CALCULATION_POLICY, LATEST_SESSION_CALCULATION_VERSION, LIQUIDITY_POLICY,
                                       NAMED_INDEX_MARKET_POLICY, NAMED_INDEX_MARKET_VERSION,
                                       QUOTE_ENDPOINT_POLICY, QUOTE_ENDPOINT_VERSION)
         from .market_series import (DRAFT_SERIES_WINDOW_POLICY, HISTORICAL_DAILY_POLICY, NAV_INTERVAL_POLICY,
@@ -887,6 +950,7 @@ class ResearchAgent:
         task[DISCLOSURE_POLICY] = 1
         task[EXCERPT_LOCATION_POLICY] = EXCERPT_LOCATION_VERSION
         task[FINANCIAL_PERIOD_GAP_POLICY] = FINANCIAL_PERIOD_GAP_VERSION
+        task[FINANCIAL_ANSWER_POLICY] = 1
         task[STATED_FINANCIAL_POLICY] = STATED_FINANCIAL_VERSION
         task[PEER_FINANCIAL_POLICY] = 2
         task[INDUSTRY_SAMPLE_POLICY] = INDUSTRY_SAMPLE_VERSION
@@ -898,6 +962,13 @@ class ResearchAgent:
         task[CATALOGUE_READOUT_POLICY] = 1
         task[DRAFT_WEIGHT_POLICY] = DRAFT_WEIGHT_VERSION
         task[QUOTE_ENDPOINT_POLICY] = QUOTE_ENDPOINT_VERSION
+        task[HK_CLOSE_WINDOW_POLICY] = 1
+        task[ETF_LATEST_CLOSE_POLICY] = 1
+        task[STOCK_LATEST_POLICY] = 1
+        task[MAINLAND_CLOSE_WINDOW_POLICY] = 1
+        task[HKEX_SCHEDULE_POLICY] = HKEX_SCHEDULE_VERSION
+        task[MAINLAND_SCHEDULE_POLICY] = MAINLAND_SCHEDULE_VERSION
+        task[CLOSE_ANSWER_POLICY] = 1
         task[INTRADAY_POLICY] = 1
         task[LIQUIDITY_POLICY] = 1
         task[NAMED_INDEX_MARKET_POLICY] = NAMED_INDEX_MARKET_VERSION
@@ -1029,11 +1100,9 @@ class ResearchAgent:
         subject_match = _ROUND_SUBJECT_REFERENCE.match(message)
         subject_round = _reference_ordinal(subject_match[1]) if subject_match else None
         report_request = message[subject_match.end():] if subject_match else message
-        selections = _conversation_references(report_request)
-        if subject_match:
-            selections = [(subject_round if ordinal is None else ordinal, indices) for ordinal, indices in selections]
-        retained = selections[:_FOCUSED_ROUND_LIMIT]
-        ordinals = [ordinal for ordinal, _ in retained if ordinal is not None]
+        selection_text, declined = _report_reference_text(report_request)
+        selections = _conversation_references(selection_text)
+        ordinals = [ordinal for ordinal, _ in selections if type(ordinal) is int][:_FOCUSED_ROUND_LIMIT]
         if subject_match:
             ordinals.append(subject_round)
         position, sources = self._conversation_rounds(previous, ordinals, parent_context)
@@ -1043,20 +1112,32 @@ class ResearchAgent:
             if source is not None and source['input_hash'] != input_fingerprint(source):
                 source = None
             subject = (subject_round, source, report_request.lstrip(' ，,。；;：:的'))
+
+        by_round, named_rounds = {}, set()
+        for reference, indices in selections:
+            if reference is None and subject_match:
+                reference = subject_round
+            # A bare logic follows a requested subject switch. An explicit
+            # “本轮” still names the report the user is following up from.
+            ordinal = position if reference is None or reference is _CURRENT_ROUND else reference
+            by_round.setdefault(ordinal, {}).update(dict.fromkeys(indices))
+            if reference is not None:
+                named_rounds.add(ordinal)
+        retained = list(by_round.items())[:_FOCUSED_ROUND_LIMIT]
         if not retained:
-            return position, None, subject
-        references = [self._conversation_report_focus(previous if ordinal is None else sources.get(ordinal),
-            ordinal, indices, len(retained)) for ordinal, indices in retained]
+            return position, None, subject, declined
+        references = [self._conversation_report_focus(previous if ordinal == position else sources.get(ordinal),
+            ordinal if ordinal in named_rounds else None, list(indices), len(retained)) for ordinal, indices in retained]
         if len(references) == 1:
-            return position, references[0], subject
-        omitted = len(selections) - len(references)
+            return position, references[0], subject, declined
+        omitted = len(by_round) - len(references)
         statuses = {item['status'] for item in references}
         status = 'unavailable' if statuses == {'unavailable'} else (
             'located' if statuses == {'located'} and not omitted else 'partial')
         focus = dict(status=status, references=references)
         if omitted:
             focus['omitted_round_count'] = omitted
-        return position, focus, subject
+        return position, focus, subject, declined
 
     def _conversation_report_focus(self, source, ordinal, selected, reference_count):
         indices = selected[:_FOCUSED_LOGIC_LIMIT]
@@ -1174,10 +1255,10 @@ class ResearchAgent:
                                   objects=[], limits=previous["ledger"]["limits"], parent=ident,
                                   cutoff=previous['cutoff'] if previous.get('research_mode') == 'historical' else None,
                                   research_mode=previous.get("research_mode"), submission=submission, inherited_cutoff=True)
-            position, focus, subject = self._follow_up_references(previous, scope_question(related), parent_context)
+            position, focus, subject, declined = self._follow_up_references(previous, scope_question(related), parent_context)
             if position == CONVERSATION_ROUND_LIMIT:
                 raise ContractError("本对话已达到50轮，请新建研究；旧记录仍保留")
-            objects, entry, conversation = self._follow_up_context(previous, related, working_answer,
+            objects, entry, conversation = self._follow_up_context(previous, related, None if declined else working_answer,
                 round_number=position + 1 if position is not None else None, focus=focus, subject=subject)
             related['entry'] = entry
             related["objects"] = objects
@@ -1346,7 +1427,7 @@ class ResearchAgent:
                     '观察期间不改变研究截止时点。')
         if relation != 'replace' and not narrowed and not subject and not removed_subject:
             context['previous_question'] = conversation_excerpt(previous['question'], 1800)
-            if not focus:
+            if not focus and prior_answer:
                 context['previous_answer'] = conversation_excerpt(prior_answer, 2000)
         market_window = resolve_market_date_reference(related, scope_task, objects, read_report=self.archive.report)
         if market_window is not None:
@@ -1804,6 +1885,15 @@ class ResearchAgent:
                         message['attachments'] = names
             task["status"], task["error"] = "运行中", None
             task["batch"] += 1
+            from .settings import ifind_credential_field
+
+            field = ifind_credential_field(self.source_credentials.get('ifind', {})) if self.ifind_credential_revisions else None
+            authorization = self.ifind_credential_revisions.get(field)
+            task.pop('ifind_authorization_revision', None)
+            if authorization and not self.offline and task['run_mode'] in ('direct', 'model', 'host'):
+                task['ifind_authorization_revision'] = fingerprint({
+                    'task_id': ident, 'version': task['version'], 'revision': authorization,
+                })
             task.pop('draft_composition_binding', None)
             action = '现有资料出稿' if local_draft else '启动' if task['batch'] == 1 else '恢复'
             task["revisions"].append({"action": action, "batch": task["batch"], "time": now(), "draft_report_supplied": fresh_draft})
@@ -4119,9 +4209,6 @@ class ResearchAgent:
         from .financial_sources import has_account_policy
 
         request = dict(source='ifind', operation='get_limit_policy', parameters={})
-        previous = task.get('source_attempts', {}).get(fingerprint(request))
-        if previous and not (previous.get('status') == '待响应' and previous.get('batch') != task['batch']):
-            raise ContractError('本版账号策略尚不可用，依赖它的请求未派发。')
         ledger = task['ledger']
         required = 2 + self.collector.ifind_authentication_cost(self.source_credentials.get('ifind', {}))
         if ledger['limits']['data_requests'] - ledger['used']['data_requests'] < required:
@@ -4132,7 +4219,7 @@ class ResearchAgent:
             raise ContractError('未取得本任务有效账号策略，依赖它的请求未派发。')
 
     def _acquire_sources(self, task, needs, *, metadata_dependency=False, yield_on_readable_financial=False,
-                         first_report=False):
+                         first_report=False, retained_responses_only=False):
         """Execute a preflighted batch after checking each resolved dependency."""
         from .evidence import calendar_query_reference
 
@@ -4168,7 +4255,7 @@ class ResearchAgent:
         refresh_market = first_report and market_refresh_enabled(task)
         refresh_economic = first_report and economic_refresh_enabled(task)
         skip_pdf = pdf_download_disabled(task)
-        retained_only = local_sources_only(task)
+        retained_only = retained_responses_only or local_sources_only(task)
         prepared = self._validated_data_needs(task, needs, first_report=first_report)
         from .source_requirements import register
         if register(task,[need for need,source,operation,params in prepared]):
@@ -4259,12 +4346,34 @@ class ResearchAgent:
                 # Aliases are explicit references, not repeated independent evidence.
                 reuse_record(cached, need, selected)
                 continue
+            attempted = task.setdefault("source_attempts", {})
+            dispatches = [d for d in task["ledger"]["dispatches"] if d.get("kind") == "data_requests" and d.get("fingerprint") == expected]
+            previous = attempted.get(expected, {})
+            if pdf_original and previous and previous.get('batch') != task['batch']:
+                receipt = next((event['download_receipt'] for event in dispatches
+                                if event.get('batch') == previous.get('batch')
+                                and isinstance(event.get('download_receipt'), dict)), None)
+                if receipt is not None:
+                    try:
+                        record = self._resume_downloaded_pdf(task, expected, receipt)
+                        self._check_run_control(task)
+                        self._retain_acquired_source(task, record, need, previous)
+                        self._journal(task)
+                    except ContractError as error:
+                        self._active(task['id'], task['batch'])
+                        issue(f'数据需求{ident}：{error}', selected)
+                    continue
             if retained_only:
-                message = '本次仅使用现有资料，未派发外部取数请求。'
-                if first_report:
-                    raise ContractError(message)
-                issue(f'数据需求{ident}：{message}', selected)
-                continue
+                from .announcement_sources import catalogue_recovery
+
+                ready = ((source, operation) == ('official', 'release_catalog')
+                         and catalogue_recovery(task, params, main_dispatched=True) == 'catalogue')
+                if not ready:
+                    message = '本次仅使用现有资料，未派发外部取数请求。'
+                    if first_report:
+                        raise ContractError(message)
+                    issue(f'数据需求{ident}：{message}', selected)
+                    continue
             if skip_pdf and pdf_original:
                 message = '本次研究要求不下载PDF，未派发PDF原件请求。'
                 if first_report:
@@ -4277,14 +4386,11 @@ class ResearchAgent:
             if supplement_request_blocked(task, source, selected):
                 self._gap(task, f"数据需求{ident}：来源或对应问题已遇到授权权限失败；保留已有证据与用量，不继续派发或换源规避。", selected)
                 continue
-            attempted = task.setdefault("source_attempts", {})
             if source == 'ifind' and operation == 'filing_original' and any(
                     digest != expected and attempt.get('original_identity') == identity
                     for digest, attempt in attempted.items()):
                 self._gap(task, f"数据需求{ident}：同一原件已通过另一目录尝试，保留失败与用量，不改编号重试。", selected)
                 continue
-            dispatches = [d for d in task["ledger"]["dispatches"] if d.get("kind") == "data_requests" and d.get("fingerprint") == expected]
-            previous = attempted.get(expected, {})
             retry_discarded = (previous.get("status") == "响应已返回但取消丢弃" and previous.get("discarded_batch") != task["batch"]
                                and len(dispatches) < 3)
             resume_unstarted = False
@@ -4304,12 +4410,15 @@ class ResearchAgent:
                     and previous.get('batch')!=task['batch']):
                 from .announcement_sources import catalogue_recovery
                 official_recovery=catalogue_recovery(task,params,main_dispatched=bool(dispatches))
-            if (expected in attempted or dispatches) and not (retry_discarded or resume_unstarted) and official_recovery is None:
+            auth_recovery = ifind_recovery_reason(task, previous, dispatches) if source == 'ifind' else None
+            if (expected in attempted or dispatches) and not (retry_discarded or resume_unstarted or official_recovery or auth_recovery):
                 issue(f"数据需求{ident}：本版本已经尝试，未获可复用响应；保留用量，不重复派发。", selected)
                 continue
             recovery_reason = '首次登记'
             if official_recovery:
                 recovery_reason = '用户恢复任务，继续已留存官方响应，不重复已完成请求'
+            elif auth_recovery:
+                recovery_reason = auth_recovery
             elif retry_discarded:
                 recovery_reason = '用户恢复已取消任务；前次响应已返回但被丢弃，在同一请求三次总上限内重新取数'
             elif resume_unstarted:
@@ -4321,6 +4430,11 @@ class ResearchAgent:
                     "recovery_reason": recovery_reason,
                     "pending_purpose": {key: copy.deepcopy(need[key])
                         for key in ("id", "question_ids", "selection_reason", "observation_scope") if key in need}}
+                task_id, version, input_hash = (task.get(key) for key in ('id', 'version', 'input_hash'))
+                if (isinstance(task_id, str) and task_id and type(version) is int and version > 0
+                        and isinstance(input_hash, str) and input_hash and type(task['batch']) is int):
+                    attempted[expected]['permission_scope'] = dict(task_id=task_id, research_version=version,
+                        input_hash=input_hash, question_ids=list(selected))
                 if source == 'ifind' and operation == 'filing_original':
                     attempted[expected]['original_identity'] = identity
                 self._save_model_checkpoint(task)
@@ -4329,18 +4443,22 @@ class ResearchAgent:
                 raw=(self.collector._recover_official_catalogue(task,params)
                      if source=='official' and operation=='release_catalog' else None)
                 if raw is None:
+                    if retained_only:
+                        raise ContractError('当前目录没有可采用的留存响应。')
                     raw = self.collector.external(task, source, operation, params, self.source_credentials.get(source, {}))
                 if attempted[expected]["status"] != "已留存":
                     self._retain_acquired_source(task, raw, need, attempted[expected])
                 if raw["status"] != "成功待核验":
                     from .evidence import filing_directory_result
 
-                    directory = filing_directory_result(task) if operation == 'report_query' else None
-                    if not directory or directory['status'] != 'empty' or directory['source_ref'] != raw['id']:
+                    directory = filing_directory_result(task, include_official=False) if operation == 'report_query' else None
+                    if not directory or directory['status'] != 'empty' or directory.get('source_ref') != raw['id']:
                         issue(f"数据需求{ident}：{raw['status']}，不自动扩大时点或换源。", selected)
                 self._journal(task)  # response checkpoint precedes any interpretation
             except ContractError as error:
                 attempted[expected]["status"] = "失败或中断"
+                if isinstance(error, IfindCredentialsUnavailable):
+                    attempted[expected]['failure_code'] = 'ifind_credentials_unavailable'
                 attempted[expected].pop("pending_purpose", None)
                 issue(f"数据需求{ident}：{error}", selected)
                 # Cancellation and stale batches stop the whole run. Missing or
@@ -5299,6 +5417,7 @@ class ResearchAgent:
                 item['research_version'] = new['version']
         for key in ('pending_content', 'pending_html', 'pending_html_binding', 'host_result', 'knowledge', 'supplement_history',
                     'supplement_decisions', 'supplement_decision', 'supplement_stop_reason', 'source_attempts',
+                    'ifind_authorization_revision',
                     'gap_records', 'reasoning_state', 'source_readings', 'host_checkpoint', 'defer_delivery',
                     'changes', 'version_changes_contract', 'resolved_gap_records', 'judgment_review_contract',
                     'judgment_review_baseline', 'judgment_review_proposals', 'judgment_reviews', 'judgment_review_pending',
@@ -5312,8 +5431,10 @@ class ResearchAgent:
         if new.get('draft_first_version') == 1:
             self._apply_draft_policies(new)
         if not new.get('fixture'):
-            from .numeric_integrity import ORIGINAL_QUANTITY_QUALIFIER_POLICY, ORIGINAL_QUANTITY_QUALIFIER_VERSION
+            from .numeric_integrity import (CALCULATION_RESULT_UNIT_POLICY, ORIGINAL_QUANTITY_QUALIFIER_POLICY,
+                                            ORIGINAL_QUANTITY_QUALIFIER_VERSION)
             new[ORIGINAL_QUANTITY_QUALIFIER_POLICY] = ORIGINAL_QUANTITY_QUALIFIER_VERSION
+            new[CALCULATION_RESULT_UNIT_POLICY] = 1
             self._apply_official_source_policies(new)
         prior_report = self.archive.report(old['id'], old['version'])
         if (prior_report['digest'] != old['delivery']['digest']
@@ -5549,6 +5670,35 @@ class ResearchAgent:
             record['data_need_ids'] = list(dict.fromkeys(record.get('data_need_ids', []) + [need['id']]))
             record['question_ids'] = list(dict.fromkeys(record.get('question_ids', []) + selected))
             record_request_purpose(record, need, selected)
+        return record
+
+    def _resume_downloaded_pdf(self, task, request_hash, receipt):
+        """Parse this request's durable PDF with the same isolated parser as the first run."""
+        from .evidence import official_material_record
+
+        original, payload = self.archive.original(task, receipt.get('original_id'))
+        recovery = original_download_recovery(task, original)
+        if (not recovery or recovery['receipt'] != receipt or receipt['request_hash'] != request_hash
+                or not original['name'].endswith('.pdf')):
+            raise ContractError('留存公告原件与本次请求不匹配，未采用正文')
+        self._check_run_control(task)
+        ledger = task['ledger']
+        remaining = ledger['limits']['seconds'] - ledger['used']['seconds'] - ledger['reserve']['seconds']
+        if remaining <= 0:
+            raise ContractError('剩余执行时间不足，公告原件已保留')
+        if receipt['source'] == 'ifind':
+            record = self.collector._original_record(task, recovery['directory'], payload, remaining, {})
+            parsed_status = record['stages']['parse']
+            record.update(operation=receipt['operation'], parameters=copy.deepcopy(receipt['parameters']),
+                          request_hash=request_hash, obtained_at=receipt['obtained_at'])
+        else:
+            parsed = self.collector._parse_official_material(task, original['name'], payload, remaining, {})
+            parsed_status = parsed['status']
+            record = official_material_record(task, parsed, payload, receipt['parameters'],
+                                              recovery['origin'], receipt['obtained_at'])
+        record.update(download_receipt=copy.deepcopy(receipt),
+                      status='成功待核验' if parsed_status == '已解析' else '解析受限',
+                      local_reparse=dict(version=2, original_id=original['id'], reparsed_at=now()))
         return record
 
     def retry_original(self, ident, original_id):

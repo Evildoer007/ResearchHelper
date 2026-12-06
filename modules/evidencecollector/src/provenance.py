@@ -1,8 +1,8 @@
 """Query lineage is a scoped reference, never a financial evidence item.
 
-Project only the retained, budgeted request and business-response identity.
-The current implementation accepts the kernel's current-acquisition receipt;
-imported snapshots and successful HTTP flags alone cannot mint this reference.
+Project the retained, budgeted request and business-response identity. Proof
+comes from a current acquisition receipt or a verified publisher checkpoint
+adopted during recovery.
 """
 
 from __future__ import annotations
@@ -37,15 +37,22 @@ def query_projection(task, record):
     """Reject stale, fabricated or private source metadata before projection."""
     if not isinstance(record, dict) or task.get("intent") == DOCUMENT_CONTENT_INTENT:
         raise ContractError("查询留痕只用于普通研究的实际取数记录")
-    if (type(record.get("research_version")) is not int or type(record.get("content_version")) is not int
-            or not isinstance(record.get("acquisition"), dict)
-            or type(record["acquisition"].get("version")) is not int):
+    if type(record.get("research_version")) is not int or type(record.get("content_version")) is not int:
         raise ContractError("查询留痕的版本必须为登记整数")
     retained = [r for r in task.get("source_records", []) if r.get("id") == record.get("id")]
-    availability = (current_original_reference(task, record) if record.get('kind') == 'filing'
-                    else current_query_reference(task, record))
-    if (len(retained) != 1 or fingerprint(retained[0]) != fingerprint(record)
-            or availability is None):
+    if len(retained) != 1 or fingerprint(retained[0]) != fingerprint(record):
+        raise ContractError("查询留痕缺少同任务同版的实际取数与响应绑定")
+    recovery = None
+    if 'acquisition' in record:
+        if not isinstance(record['acquisition'], dict) or type(record['acquisition'].get('version')) is not int:
+            raise ContractError("查询留痕的版本必须为登记整数")
+        availability = (current_original_reference(task, record) if record.get('kind') == 'filing'
+                        else current_query_reference(task, record))
+    else:
+        from .announcement_sources import recovered_catalogue_query
+
+        availability = recovery = recovered_catalogue_query(task, record)
+    if availability is None:
         raise ContractError("查询留痕缺少同任务同版的实际取数与响应绑定")
     if (safe_parameters(record["parameters"]) != record["parameters"] or
             business_payload(record["snapshot"]) != record["snapshot"]):
@@ -59,6 +66,8 @@ def query_projection(task, record):
         "snapshot_hash": record["hash"], "content_version": record["content_version"],
         "obtained_at": record["obtained_at"], "response_status": record["status"],
         "limitation": LIMITATION}
+    if recovery is not None:
+        projection['response_recovery'] = recovery
     payload = record["snapshot"]
     if record["source"] == "ifind":
         projection["response_fields"] = sorted({field for table in payload.get("tables", [])
@@ -70,17 +79,21 @@ def query_projection(task, record):
     return projection
 
 
+def _projection_reference(projection):
+    return {"version": 1, "artifact_id": projection["artifact_id"], "request_hash": projection["request_hash"],
+        "snapshot_hash": projection["snapshot_hash"], "projection_hash": fingerprint(projection)}
+
+
 def query_reference(task, record):
-    projection = query_projection(task, record)
-    return {"version": 1, "artifact_id": record["id"], "request_hash": record["request_hash"],
-        "snapshot_hash": record["hash"], "projection_hash": fingerprint(projection)}
+    return _projection_reference(query_projection(task, record))
 
 
 def query_candidates(task):
     result = []
     for record in task.get("source_records", []):
         try:
-            result.append({"reference": query_reference(task, record), "record": query_projection(task, record)})
+            projection = query_projection(task, record)
+            result.append({"reference": _projection_reference(projection), "record": projection})
         except ContractError:
             continue  # Imported or unbound sources remain readable, not approved.
     return result
@@ -159,13 +172,14 @@ def bind_query_references(task, question, submitted):
         source = next((r for r in task.get("source_records", []) if r.get("id") == proposal["artifact_id"]), None)
         if isinstance(source, dict) and "question_ids" in source and question["id"] not in source["question_ids"]:
             raise ContractError("查询记录不属于所选问题的数据需求")
-        expected = query_reference(task, source)
+        projection = query_projection(task, source)
+        expected = _projection_reference(projection)
         if fingerprint({key: proposal[key] for key in REFERENCE_FIELDS}) != fingerprint(expected):
             raise ContractError("查询引用的请求、响应或元数据版本已变化")
         if proposal["artifact_id"] in seen:
             raise ContractError("同一查询引用不能重复计为不同来源")
         seen.add(proposal["artifact_id"])
-        records.append(query_projection(task, source))
+        records.append(projection)
         refs.append(copy.deepcopy(proposal))
         covered.update(needs)
     result = {"refs": refs, "records": records, "covered_need_ids": sorted(covered)}

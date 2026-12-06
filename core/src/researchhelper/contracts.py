@@ -572,7 +572,7 @@ def tracking_contract():
     """A future observation rule is not a forecast or an observed outcome."""
     return {"required_fields": ["indicator", "source", "window", "condition"],
             "optional_fields": ["benchmark"], "not_applicable": None,
-            "rule": "需要持续验证时记录明确观察规则；比较基准有依据才填写；不适用时省略或填null",
+            "rule": "需要持续验证时，condition写明触发复核的事实或阈值，以及什么结果会使判断失效。阈值和比较基准须有依据；无适用条件时省略或填null。",
             "automatic_monitoring": False, "condition_is_observed_result": False}
 
 

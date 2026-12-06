@@ -1,10 +1,10 @@
 """Literature counts are not fund shares; financial quantities stay bound."""
-import hashlib
-import json
+from unittest.mock import patch
 import unittest
 
-from tests import ROOT
-from researchhelper.contracts import ContractError
+from tests import test_verbatim_evidence_segments as quote_fixture
+from researchhelper.engine import ResearchAgent
+from researchhelper.contracts import ContractError, fingerprint
 from researchhelper.numeric_integrity import _statement_quantities,_segments
 from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import analysis_numeric_review
@@ -28,21 +28,36 @@ class DocumentExcerptCountTests(unittest.TestCase):
             task={} if version is None else dict(nonfinancial_count_grammar_version=version)
             self.assertTrue(_statement_quantities('两份摘录',task))
 
-    def test_closed_proposal_reclassifies_only_text_without_reusing_old_approvals(self):
-        path=ROOT/'result/acceptance/one-sentence-research-onlmhtfa/task.json'
-        raw=path.read_bytes();before=hashlib.sha256(raw).hexdigest();old=json.loads(raw)
-        self.assertFalse(analysis_numeric_review(old,old['host_result'])['accepted'])
-        task=dict(old,nonfinancial_count_grammar_version=2);task['input_hash']=input_fingerprint(task)
-        parts=old['host_result']['answers']['q1']['numeric_segments']['answer']
-        plain=[p['text'] for p in parts if 'text' in p]
-        self.assertTrue(any(_statement_quantities(text,old) for text in plain))
-        self.assertTrue(all(not _statement_quantities(text,task) for text in plain))
-        result=analysis_numeric_review(task,old['host_result'])
-        # A different policy hash cannot reuse the old task's financial
-        # approvals. Only the text classifier was independently corrected.
+    def test_excerpt_count_cannot_reuse_a_quote_review_bound_to_an_earlier_policy(self):
+        # Issue the synthetic source and semantic review under the earlier input policy.
+        create = ResearchAgent.create
+        def create_legacy(agent, *args, **kwargs):
+            task = create(agent, *args, **kwargs)
+            task['nonfinancial_count_grammar_version'] = 1
+            task['input_hash'] = input_fingerprint(task)
+            return task
+
+        fixture = quote_fixture.VerbatimEvidenceSegmentTests()
+        self.addCleanup(fixture.doCleanups)
+        with patch.object(ResearchAgent, 'create', create_legacy):
+            fixture.setUp()
+        old = fixture.task
+        ref = fixture.evidence['id']
+        plain = dict(text='两份摘录中载明：')
+        segments = [plain, dict(quote_ref=ref)]
+        def proposal(parts):
+            return dict(answers={'q1':dict(refs=[ref], numeric_segments={'answer':parts})}, theses=[])
+
+        before = fingerprint(old)
+        self.assertTrue(analysis_numeric_review(old, proposal(segments[1:]))['accepted'])
+        self.assertEqual(analysis_numeric_review(old, proposal(segments))['question_failures'][0]['code'],
+                         'unbound_numeric_prose')
+        task = dict(old, nonfinancial_count_grammar_version=2)
+        task['input_hash'] = input_fingerprint(task)
+        self.assertTrue(analysis_numeric_review(task, proposal([plain]))['accepted'])
+        result = analysis_numeric_review(task, proposal(segments))
         self.assertFalse(result['accepted'])
-        self.assertEqual(result['question_failures'][0]['code'],'numeric_or_reference_binding_rejected')
+        self.assertEqual(result['question_failures'][0]['code'], 'numeric_or_reference_binding_rejected')
         self.assertFalse(result['approval'])
-        self.assertEqual(old['status'],'部分完成')
-        self.assertNotEqual(task['input_hash'],old['input_hash'])
-        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),before)
+        self.assertNotEqual(task['input_hash'], old['input_hash'])
+        self.assertEqual(fingerprint(old), before)

@@ -7,7 +7,8 @@ import copy
 import json
 
 from .contracts import ContractError, canonical, fingerprint, market_date, now, unique_json_object
-from .drafts import editorial_report_proposal, has_report_prose, normalize_report, observations, report_proposal, source_binding
+from .drafts import (editorial_report_proposal, has_report_prose, normalize_report, observations,
+                     report_originals_preference, report_proposal, source_binding)
 from .evidence import data_request_contract, filing_directory_result
 
 VERSION = 1
@@ -153,14 +154,15 @@ def has_retained_draft_data(task):
     """Check the same observations and original passages used for local delivery."""
     delivery = task.get('delivery') or {}
     if (task.get('draft_first_version') != 1 or task.get('fixture') or delivery.get('version') == task['version']
-            or task.get('status') not in ('失败', '已取消') or not task.get('batch')
-            or not (task.get('source_records') or task.get('materials'))):
+            or task.get('status') not in ('失败', '已取消') or not task.get('batch')):
         return False
     from .planning import input_fingerprint
     from .draft_sources import local_sources_only, retained_public_excerpts
-    return task['input_hash'] == input_fingerprint(task) and (
+    if task['input_hash'] != input_fingerprint(task):
+        return False
+    return bool(_restorable_filing_directories(task)) or bool((task.get('source_records') or task.get('materials')) and (
         _has_local_research_data(task, observations(task))
-        or bool(retained_public_excerpts(task, include_uploads=local_sources_only(task))))
+        or retained_public_excerpts(task, include_uploads=local_sources_only(task))))
 
 
 def _has_draft_values(facts):
@@ -190,21 +192,28 @@ def _compound_directory_results(task):
 
 
 def _record_directory_answer(task, directory):
-    from .evidence import current_query_reference
     from .provenance import QUERY_ANSWER, bind_query_references, query_reference, query_requirements
 
     question, = task['questions']
     needs = query_requirements(question)
     question['status'] = '未回答'
+    for key in ('answer', 'provenance_refs', 'provenance_records', 'provenance_integrity'):
+        question.pop(key, None)
     if directory['status'] not in ('returned', 'empty') or not needs:
         return
     official = directory.get('official') or {}
-    sources = set(official.get('source_refs', ()))
+    official_sources = set(official.get('source_refs', ()))
+    sources = set(official_sources)
     if 'source_ref' in directory:
         sources.add(directory['source_ref'])
-    references = [dict(query_reference(task, row), evidence_need_ids=[item['id'] for item in needs])
-                  for row in task['source_records'] if row['id'] in sources and current_query_reference(task, row)]
-    if not references:
+    references = []
+    for row in task['source_records']:
+        if row['id'] in sources:
+            try:
+                references.append(dict(query_reference(task, row), evidence_need_ids=[item['id'] for item in needs]))
+            except ContractError:
+                continue
+    if not references or not official_sources.issubset(ref['artifact_id'] for ref in references):
         return
     linked = bind_query_references(task, question, references[:50])
     question.update(status='已回答', answer=QUERY_ANSWER, refs=[], calculation_refs=[],
@@ -236,7 +245,7 @@ def _verified_draft_excerpts(engine, task, timer, *, recovering_submission):
 
 def _apply_report(engine,task,submitted,facts,origin, *, timer, recovering_submission=False):
     """Normalize completed prose identically during the first run and local recovery."""
-    from .official_sources import research_fomc_rate_request
+    from .official_sources import direct_fomc_rate_request, research_fomc_rate_request
     from .parallel_study import POLICY as PARALLEL_POLICY
 
     repairs = []
@@ -254,12 +263,14 @@ def _apply_report(engine,task,submitted,facts,origin, *, timer, recovering_submi
     # period, unit and original. A direct peer report uses those locations
     # and does not need a second full-text extraction of the same filings.
     readout = (direct_readout(task, policy_without_model=True)
-               if not has_prose and (facts or task.get(PARALLEL_POLICY) == 1) else None)
+               if not has_prose and (facts or task.get(PARALLEL_POLICY) == 1 or direct_fomc_rate_request(task)) else None)
     peer_cells = (readout is not None and readout[0] in ('peer_financial', 'industry_financial')
                   and any(row.get('locator', {}).get('kind') == 'peer_filing_cell' for row in facts)
                   and not any(term in task['question'] for term in ('摘录', '原文', '逐字')))
-    verified_cells = readout is not None and readout[0] in ('etf_comparison', 'industry_chain', 'macro_demand', 'stock_quality', 'lpr')
-    read_originals = bool(policy_research) or not (has_prose or peer_cells or verified_cells)
+    verified_cells = readout is not None and readout[0] in (
+        'etf_comparison', 'industry_chain', 'industry_chain_inputs', 'macro_demand', 'stock_quality', 'lpr', 'lpr_inputs')
+    read_originals = (bool(policy_research) or report_originals_preference(task) is True
+                      or not (has_prose or peer_cells or verified_cells))
     excerpt_task = task
     if readout and readout[0] == 'parallel_study':
         from .parallel_readout import policy_source_view
@@ -296,16 +307,12 @@ def _apply_report(engine,task,submitted,facts,origin, *, timer, recovering_submi
         calculation_notes=[] if directory_only else copy.deepcopy(task['draft_analysis']['notes']),
         source_reader_version=task.get('draft_source_reader_version'),
         origin=origin if has_prose else 'data_outline')
+    verified_answers = ('industry_answer', 'etf_answer', 'event_market_answer', 'industry_chain_answer',
+                        'macro_demand_answer', 'stock_quality_answer', 'parallel_answer', 'lpr_answer',
+                        'fomc_answer', 'financial_answer', 'market_close_answer', 'latest_nav_answer')
     for question in task['questions']:
-        prior_industry = question.pop('industry_answer', None)
-        prior_etf = question.pop('etf_answer', None)
-        prior_event = question.pop('event_market_answer', None)
-        prior_chain = question.pop('industry_chain_answer', None)
-        prior_macro = question.pop('macro_demand_answer', None)
-        prior_stock_quality = question.pop('stock_quality_answer', None)
-        prior_parallel = question.pop('parallel_answer', None)
-        prior_lpr = question.pop('lpr_answer', None)
-        if prior_industry or prior_etf or prior_event or prior_chain or prior_macro or prior_stock_quality or prior_parallel or prior_lpr:
+        previous_answers = [question.pop(key, None) for key in verified_answers]
+        if any(previous_answers):
             question['status'] = '待回答'
             question.pop('answer', None)
     if readout and readout[0] == 'parallel_study':
@@ -315,18 +322,64 @@ def _apply_report(engine,task,submitted,facts,origin, *, timer, recovering_submi
         for question in task['questions']:
             if answer := answers.get(question['id']):
                 question.update(status='已回答', answer=answer['answer'], parallel_answer=answer)
+    if (not has_prose and task.get('direct_financial_answer_version') == 1
+            and (not readout or readout[0] == 'financial')):
+        from .draft_readout import verified_financial_answer
+
+        pending = []
+        if answer := verified_financial_answer(task, draft, gaps=pending):
+            question, = task['questions']
+            question.update(status='已回答', answer=draft['conclusion'], financial_answer=answer)
+        if answer or pending:
+            qids = [task['questions'][0]['id']]
+            retained, resolved = [], []
+            for record in task.get('gap_records', []):
+                if (record.get('category') == 'financial_readout' and record.get('task_id') == task['id']
+                        and record.get('research_version') == task['version'] and record.get('question_ids') == qids
+                        and record['message'] not in pending):
+                    resolved.append(dict(record, resolution=dict(task_id=task['id'], research_version=task['version'],
+                        batch=task['batch'], input_hash=task['input_hash'], reason='已按同版原件重新核对财务读数及单位')))
+                else:
+                    retained.append(record)
+            if resolved:
+                engine._archive_gap_resolutions(task, retained, resolved)
+            for gap in pending:
+                if gap not in task.get('gaps', []):
+                    engine._gap(task, gap, qids, category='financial_readout')
+    if readout and readout[0] in ('latest', 'market_day'):
+        from .draft_readout import verified_latest_nav_answer, verified_market_close_answer
+
+        if answer := verified_market_close_answer(task, draft):
+            question, = task['questions']
+            question.update(status='已回答', answer=draft['conclusion'], market_close_answer=answer)
+        elif readout[0] == 'latest' and (answer := verified_latest_nav_answer(task, draft)):
+            question, = task['questions']
+            question.update(status='已回答', answer=draft['conclusion'], latest_nav_answer=answer)
     if readout and readout[0] == 'etf_comparison':
         from .draft_readout import verified_etf_answer
 
         if answer := verified_etf_answer(task, draft):
             question, = task['questions']
             question.update(status='已回答', answer=draft['conclusion'], etf_answer=answer)
+    if readout and readout[0] == 'fomc':
+        from .draft_readout import verified_fomc_answer
+
+        question = next(row for row in task['questions'] if row.get('required', True))
+        if answer := verified_fomc_answer(task, draft):
+            question.update(status='已回答', answer=draft['conclusion'], fomc_answer=answer)
+        else:
+            for gap in draft.get('readout_gaps', []):
+                engine._gap(task, gap, [question['id']], category='data')
     if readout and readout[0] == 'policy_context':
         from .draft_readout import verified_event_market_answer
 
-        if answer := verified_event_market_answer(task, draft):
+        pending = []
+        if answer := verified_event_market_answer(task, draft, gaps=pending):
             question, = task['questions']
             question.update(status='已回答', answer=draft['conclusion'], event_market_answer=answer)
+        for gap in pending:
+            if gap not in task.get('gaps', []):
+                engine._gap(task, gap, [task['questions'][0]['id']], category='question_coverage')
     if readout and readout[0] == 'stock_quality':
         from .stock_quality_readout import verified_stock_quality_answer
 
@@ -345,6 +398,13 @@ def _apply_report(engine,task,submitted,facts,origin, *, timer, recovering_submi
         if answer := verified_lpr_answer(task, draft):
             question, = task['questions']
             question.update(status='已回答', answer=draft['conclusion'], lpr_answer=answer)
+    if readout and readout[0] in ('lpr_inputs', 'policy_inputs'):
+        question = next(row for row in task['questions'] if row.get('required', True))
+        engine._gap(task, '利率直读只覆盖本题的一部分，其余要求仍需补充取证与分析。',
+                    [question['id']], category='question_coverage')
+    if readout and readout[0] == 'industry_chain_inputs':
+        for clause in readout[1]['uncovered']:
+            engine._gap(task, clause+'仍需独立取证和分析。', [readout[1]['question_id']], category='question_coverage')
     if readout and readout[0] == 'industry_chain':
         from .chain_readout import verified_chain_answer
 
@@ -369,9 +429,7 @@ def _apply_report(engine,task,submitted,facts,origin, *, timer, recovering_submi
                     retained.append(record)
             if resolved:
                 engine._archive_gap_resolutions(task, retained, resolved)
-    verified_answers = ('industry_answer', 'etf_answer', 'event_market_answer', 'industry_chain_answer',
-                        'macro_demand_answer', 'stock_quality_answer', 'parallel_answer', 'lpr_answer')
-    if readout and any(question.get(key) for question in task['questions'] for key in verified_answers):
+    if readout and readout[0] != 'financial' and any(question.get(key) for question in task['questions'] for key in verified_answers):
         # Apply the same question lifecycle as formal research before freezing
         # a verified direct report. Old failures remain in the resolved log.
         engine._resolve_current_gaps(task)
@@ -485,7 +543,7 @@ def _bind_request_identity(task, proposed, encoded):
     return dict(encoded,id=ident)
 
 
-def _acquire(engine, task, requests):
+def _acquire(engine, task, requests, *, retained_responses_only=False):
     from .draft_sources import HistoricalOriginalUnavailable, _source_issue
     from .financial_sources import direct_financial_quota_reason, direct_financial_scope
     from .market_series import draft_series_windows
@@ -536,7 +594,8 @@ def _acquire(engine, task, requests):
                 if encoded != request:
                     task.setdefault('draft_request_serialization', []).append(dict(
                         original=copy.deepcopy(request), dispatched=copy.deepcopy(encoded)))
-                engine._acquire_sources(task, [encoded], first_report=True)
+                options = {'retained_responses_only': True} if retained_responses_only else {}
+                engine._acquire_sources(task, [encoded], first_report=True, **options)
                 trace['status'] = '已提交'
             except ContractError as error:
                 engine._check_run_control(task)
@@ -603,10 +662,25 @@ def _include_update(task, payload, *, include_prior_findings=True):
         has_tracking = type(task.get('draft_tracking_version')) is int and task['draft_tracking_version'] == 1
         if not include_prior_findings:
             if has_tracking:
-                tracking = [dict(logic_index=row['logic_index'], **{
-                    field: row['tracking'][field] for field in ('indicator', 'source', 'window', 'benchmark')
-                    if field in row['tracking']
-                }) for row in prior.get('draft_conditions', []) if row.get('tracking')]
+                from .drafts import is_payoff_tracking_alias
+
+                tracking = []
+                for row in prior.get('draft_conditions', []):
+                    rule = row.get('tracking')
+                    payoffs = row.get('payoff_tests', [])
+                    observed = set()
+                    # An older edition may store a generated copy of all the
+                    # payoff text as a single tracking condition. Use the
+                    # individual metrics in that case, without rewriting it.
+                    if rule and not is_payoff_tracking_alias(rule, payoffs):
+                        tracking.append(dict(logic_index=row['logic_index'], **{
+                            field: rule[field] for field in ('indicator', 'source', 'window', 'benchmark') if field in rule}))
+                        observed.add((rule['indicator'], rule['window']))
+                    for payoff in payoffs:
+                        key = (payoff['indicator'], payoff['window'])
+                        if key not in observed:
+                            tracking.append(dict(logic_index=row['logic_index'], indicator=key[0], window=key[1]))
+                            observed.add(key)
                 if tracking:
                     payload['active_update']['tracking_inputs'] = tracking
                     payload['active_update']['tracking_rule'] = '按本轮研究范围取得仍适用的观测指标；核对来源与观察窗口，不据此判断条件是否兑现。'
@@ -727,6 +801,14 @@ def _decode_plan(result):
 
 
 def _plan(engine, task, attempt):
+    from .acquisition import initial_planning_sources, planning_request_allowed, planning_tool_scopes, scope_planning_tools
+
+    credentials = getattr(engine, 'source_credentials', {})
+    permitted = initial_planning_sources(task, credentials.get('ifind'), credentials.get('tinyshare'))
+    tools = scope_planning_tools(data_request_contract(task, first_report=True), permitted)
+    if not tools['tools']:
+        return None
+    tool_scopes = planning_tool_scopes(tools)
     checkpoint_scope = _planning_scope(task)
     sources = _source_stamps(task['source_records'])
     binding = _planning_call_binding(task, attempt, checkpoint_scope, sources)
@@ -740,11 +822,10 @@ def _plan(engine, task, attempt):
         except DraftPlanFormatError:
             return
         if isinstance(requests, list):
+            requests = [request for request in requests if planning_request_allowed(request, tool_scopes)]
             _save_draft_plan(engine, task, attempt, requests, checkpoint_scope, sources)
 
     checkpoint = _completion_checkpoint(engine.model, task, binding, retain)
-    tools = data_request_contract(task, first_report=True)
-    tools['tools'] = [item for item in tools.get('tools', []) if item.get('source') in ('ifind', 'official')]
     structured = (callable(getattr(engine.model, 'reason_structured_acquisition', None))
         and callable(getattr(engine.model, 'supports_structured_analysis', None))
         and engine.model.supports_structured_analysis())
@@ -754,7 +835,7 @@ def _plan(engine, task, attempt):
     else:
         prompt_tools = tools
     payload = dict(question=task['question'], objects=task['objects'], cutoff=task['cutoff'],
-        question_ids=[q['id'] for q in task['questions']], data_request_contract=prompt_tools,
+        question_ids=tools['question_ids'], data_request_contract=prompt_tools,
         already_received=_source_context(task, 10_000), attempt=attempt)
     from .planning import draft_research_scope, draft_research_context
     payload['research_context'] = draft_research_context(task)
@@ -774,12 +855,17 @@ def _plan(engine, task, attempt):
         delivery_model_calls_reserved=ledger['reserve']['model_calls'])
     _include_update(task, payload, include_prior_findings=False)
     conversation_rule = _include_conversation(task, payload, include_prior_findings=False)
-    source_rule = tools.get('historical_structured_rule') or (
-        '优先iFinD固定API，批量复用已登记字段。基础财务使用codes、report_period、statement_type、indicators。')
+    if 'tinyshare' in permitted:
+        source_rule = 'Tinyshare仅用于用户明确指定的取数范围。其他资料按用户的来源要求选择已登记接口。'
+    elif any(tool.get('source') == 'ifind' for tool in tools['tools']):
+        source_rule = tools.get('historical_structured_rule') or (
+            '优先iFinD固定API，批量复用已登记字段。基础财务使用codes、report_period、statement_type、indicators。')
+    else:
+        source_rule = '仅选择下方已登记的独立官方来源。'
     messages = [dict(role='system', content=(
         '你是ResearchHelper的取数规划器。本轮先生成研究初稿，不以完整核验为前置条件。'
         '只返回JSON对象，data_requests为取数列表。每项包含id、source、operation、parameters、question_ids、selection_reason。'
-        'question_ids只用本次提供的值，参数严格按实际工具形状。不要写正文、计算规格或新增问题。'
+        'question_ids只用对应工具提供的值，参数严格按实际工具形状。不要写正文、计算规格或新增问题。'
         'selection_reason说明这项数据用于核对什么差异、检验哪条机制或判断条件，不把待证用途写成事实。'
         'research_context给出入口、意图及已有取数用途；按原问题取舍，不为凑多条逻辑扩展对象和请求。'
         'knowledge_context是本任务锁定的通用知识；按其中实际机制、验证指标和竞争解释选择所需依据，不把知识当本次标的事实，也不要求穷尽所有条件。'
@@ -852,7 +938,11 @@ def _plan(engine, task, attempt):
             raise DraftPlanFormatError(str(error)) from error
     else:
         result = engine.model.reason(task, messages, phase='draft_plan', **checkpoint)
-    return _decode_plan(result)
+    requests = _decode_plan(result)
+    allowed = [request for request in requests if planning_request_allowed(request, tool_scopes)]
+    if len(allowed) != len(requests):
+        _notice(task, '取数规划', '跳过本轮未经授权的问题或来源请求。')
+    return allowed
 
 
 def _planning_scope(task):
@@ -925,23 +1015,120 @@ def _retained_plan(task):
 
 
 def _acquire_stated_windows(engine, task, *, financial_coverage=None, include_financial=True):
-    from .draft_sources import stated_financial_supplements, stated_window_requests
-    from .market_calendar import close_return_calendar_requests
+    from itertools import islice
+
+    from .draft_sources import stated_financial_supplements, stated_window_requests, validate_stated_source
+    from .event_market import ifind_parameters
+    from .hkex_quotes import OPERATION as HKEX_CLOSE, close_windows as hk_windows, window_downloads
+    from .mainland_quotes import close_windows as mainland_windows, ifind_window_matches, window_requests
+    from .market_calendar import (FUNCTION, _retains_calendar_window, calendar_market, close_return_calendar_requests,
+                                  stated_close_window_readout)
+    from .reasoning import supplement_request_blocked
 
     ledger = task['ledger']
     if (ledger['used']['data_requests'] >= ledger['limits']['data_requests']
             or ledger['used']['seconds'] >= ledger['limits']['seconds'] - ledger['reserve']['seconds']):
         return
+    listed = hk_windows(task) if financial_coverage is None else []
+    mainland = mainland_windows(task) if financial_coverage is None else []
+    has_ifind = any(engine.source_credentials.get('ifind', {}).get(key) for key in ('access_token', 'refresh_token'))
     if financial_coverage is None:
         remaining = ledger['limits']['data_requests'] - ledger['used']['data_requests']
-        calendars = close_return_calendar_requests(task)[:max(0, remaining - 1)]
+        calendars = close_return_calendar_requests(task)
+        if (listed or mainland) and has_ifind:
+            readout = stated_close_window_readout(task)
+            windows = [(scope['question_id'], scope['start'], scope['end'], scope['codes']) for scope in listed]
+            windows.extend((scope['question_id'], scope['start'], scope['end'], [scope['code']]) for scope in mainland)
+            if readout:
+                windows = [(readout['question_id'], readout['start'].isoformat(), readout['end'].isoformat(), readout['codes'])]
+            for ident, first, last, codes in windows:
+                for market in sorted({calendar_market(code) for code in codes if calendar_market(code)}):
+                    parameters = dict(marketcode=market, startdate=first, enddate=last, functionpara=dict(FUNCTION))
+                    if not _retains_calendar_window(task, parameters) and not any(
+                            request['parameters'] == parameters for request in calendars):
+                        calendars.append(dict(id='close_window_calendar_'+fingerprint(parameters)[:20], source='ifind',
+                            operation='get_trade_dates', parameters=parameters, question_ids=[ident],
+                            selection_reason='分别核对各市场的区间交易日。'))
+        calendars = calendars[:max(0, remaining - 1)]
         if calendars:
             _acquire(engine, task, calendars)
     requests = (stated_window_requests(task, include_financial=include_financial) if financial_coverage is None else
                 stated_financial_supplements(task, financial_coverage))
+    if (listed or mainland) and not has_ifind:
+        hk_requests = [ifind_parameters(scope) for scope in listed]
+        requests = [row for row in requests if row['operation'] != 'cmd_history_quotation'
+                    or row['parameters'] not in hk_requests and not ifind_window_matches(row, mainland)]
     if requests:
         _notice(task, '取数规划', '按问题明示的标的、指标和期间查询未取区间。')
         _acquire(engine, task, requests)
+    if mainland:
+        supplements = []
+        for request in window_requests(task, mainland):
+            allowed = [ident for ident in request['question_ids'] if not supplement_request_blocked(task, 'official', [ident])]
+            if allowed:
+                supplements.append(dict(request, question_ids=allowed))
+        remaining = max(0, ledger['limits']['data_requests'] - ledger['used']['data_requests'])
+        if supplements and remaining:
+            _acquire(engine, task, supplements[:remaining])
+    if listed:
+        try:
+            validate_stated_source(task, 'official')
+        except ContractError:
+            return
+        remaining = max(0, ledger['limits']['data_requests'] - ledger['used']['data_requests'])
+        requests = (dict(id='hk_close_window_'+fingerprint((ident, parameters))[:20], source='official',
+                         operation=HKEX_CLOSE, parameters=parameters, question_ids=[ident],
+                         selection_reason='用香港交易所主板日报补齐已核对日期的港元收盘。')
+                    for ident, parameters in window_downloads(task)
+                    if not supplement_request_blocked(task, 'official', [ident]))
+        available = list(islice(requests, remaining))
+        if available:
+            _acquire(engine, task, available)
+
+
+def _acquire_hk_dated_close(engine, task, scope):
+    from datetime import date
+    from .draft_sources import validate_stated_source
+    from .event_market import ifind_parameters
+    from .hkex_quotes import OPERATION, available_requests
+    from .hkex_schedule import session_close
+    from .market_calendar import FUNCTION, hk_close_available_at_cutoff, retained_calendars, verified_session_window
+    from .reasoning import supplement_request_blocked
+
+    day = scope['start']
+    question_ids = [q['id'] for q in task['questions']]
+    if session_close(task, day) is None:
+        engine._gap(task, f'{day}港交所按交易安排休市，当日没有收盘价。', question_ids, category='data')
+        return
+    if not hk_close_available_at_cutoff(task, day):
+        engine._gap(task, f'{day}港股收盘结果在研究截止时点尚不可得。', question_ids, category='data')
+        return
+
+    def permitted(source):
+        try:
+            validate_stated_source(task, source)
+        except ContractError:
+            return False
+        return not supplement_request_blocked(task, source, question_ids)
+
+    def acquire(source, operation, parameters, reason):
+        _acquire(engine, task, [dict(id='hk_close_'+operation, source=source, operation=operation,
+            parameters=parameters, question_ids=question_ids, selection_reason=reason)])
+
+    if permitted('ifind') and any(engine.source_credentials.get('ifind', {}).get(field)
+                                  for field in ('access_token', 'refresh_token')):
+        acquire('ifind', 'get_trade_dates', dict(marketcode='212200', functionpara=dict(FUNCTION), startdate=day,
+                enddate=day), '核对指定日期是否为香港交易日。')
+        session = date.fromisoformat(day)
+        sessions = verified_session_window(scope['codes'][0], session, session, retained_calendars(task))
+        if sessions == ():
+            return
+        if sessions == (session,):
+            acquire('ifind', 'cmd_history_quotation', ifind_parameters(scope), '核对指定港股的当日未复权收盘及币种。')
+    present = {r['code'] for r in observations(task) if r['field'] == 'close' and r['period'] == day}
+    if set(scope['codes']) != present and permitted('official'):
+        for params in available_requests(task):
+            acquire('official', OPERATION, params, '核对香港交易所当日日报的证券代码、成交和收盘币种。')
 
 
 def _acquire_latest_observations(engine, task, coverage):
@@ -969,7 +1156,8 @@ def direct_readout(task, *, policy_without_model=False):
     from .financial_sources import direct_financial_scope, direct_peer_financial_scope
     from .index_sources import broker_reading_enabled, direct_weight_scope, industry_operating_scope, operating_report_question
     from .intraday_quotes import question_request as intraday_question_request
-    from .market_calendar import direct_liquidity_scope, stated_direct_market_day, stated_latest_session_calculation
+    from .market_calendar import (direct_liquidity_scope, stated_close_window_readout, stated_direct_market_day,
+                                  stated_latest_session_calculation)
     from .market_series import stated_direct_latest_scopes, valuation_close_request, valuation_history_scope
     from .official_sources import direct_fomc_rate_request, research_fomc_rate_request
     from .parallel_study import POLICY as PARALLEL_POLICY
@@ -989,10 +1177,10 @@ def direct_readout(task, *, policy_without_model=False):
     if (scope := comparison_scope(task, direct=True)) is not None:
         return 'etf_comparison', scope
     from .industry_chain import study_scope
-    from .lpr_rates import direct_scope as lpr_scope
+    from .lpr_rates import direct_scope as lpr_scope, question_covered as lpr_question_covered
     from .monthly_statistics import RETAIL_STUDY, pmi_quote_readout_scope, study_scope as macro_scope
     from .stock_quality import study_scope as stock_scope
-    from .treasury_rates import bounded_readout as bounded_treasury_readout
+    from .treasury_rates import bounded_readout as bounded_treasury_readout, question_covered as treasury_question_covered
 
     if (scope := stock_scope(task)) and (policy_without_model or
             scope.get('whole_question', scope['explicit_public_source'])):
@@ -1002,14 +1190,28 @@ def direct_readout(task, *, policy_without_model=False):
         return 'macro_demand', scope
     if (scope := pmi_quote_readout_scope(task)) is not None:
         return 'dated_pmi_market', scope
+    if policy_without_model and (scope := pmi_quote_readout_scope(task, whole_question=False)) is not None:
+        return 'dated_pmi_inputs', scope
     if (scope := study_scope(task)) is not None:
-        return 'industry_chain', scope
+        if not scope['uncovered']:
+            return 'industry_chain', scope
+        if policy_without_model:
+            return 'industry_chain_inputs', scope
     if (scope := lpr_scope(task)) is not None:
-        return 'lpr', scope
+        if lpr_question_covered(task):
+            return 'lpr', scope
+        if policy_without_model:
+            return 'lpr_inputs', scope
     if (request := direct_fomc_rate_request(task)) is not None:
         return 'fomc', request
-    if (policy_without_model or bounded_treasury_readout(task)) and (request := research_fomc_rate_request(task)) is not None:
-        return 'policy_context', request
+    if (request := research_fomc_rate_request(task)) is not None:
+        from .event_market import cash_session_question_covered
+
+        bounded = bounded_treasury_readout(task)
+        if (bounded and treasury_question_covered(task)) or cash_session_question_covered(task):
+            return 'policy_context', request
+        if policy_without_model:
+            return ('policy_inputs' if bounded else 'policy_context'), request
     if (scope := direct_peer_financial_scope(task)) is not None:
         return 'peer_financial', scope
     if (scope := industry_operating_scope(task, direct=True)) is not None:
@@ -1026,7 +1228,7 @@ def direct_readout(task, *, policy_without_model=False):
         return 'daily_liquidity', None
     if (scope := stated_latest_session_calculation(task)) is not None:
         return 'latest_session_calculation', scope
-    if stated_direct_market_day(task):
+    if stated_direct_market_day(task) or stated_close_window_readout(task):
         return 'market_day', None
     if (scope := direct_economic_scope(task)) is not None:
         return 'economic', scope
@@ -1071,23 +1273,33 @@ def _policy_ifind_id(market):
 
 def _resolve_policy_market_gaps(engine, task, facts):
     """Close a failed preferred route only after the exact window is covered."""
-    from .event_market import ifind_parameters, market_scopes, matched_sessions
+    from .event_market import ifind_parameters, market_scopes, matched_sessions, price_trend_rows, price_trend_scopes
+    from .market_calendar import retained_calendars
 
     if not task.get('gap_records'):
         return
     binding = dict(task_id=task['id'], research_version=task['version'], input_hash=task['input_hash'])
     resolved_needs = {}
+    covered = {}
     for market, scope in market_scopes(task).items():
         pairs = matched_sessions(scope, facts, task=task)
         if set(pairs) != set(scope['codes']) or len({(a, b) for a, b, _ in pairs.values()}) != 1:
             continue
         source_refs = list(dict.fromkeys(days[day]['artifact_id'] for a, b, days in pairs.values() for day in (a, b)))
-        for attempt in task.get('draft_source_attempts', ()):
-            encoded = attempt.get('encoded') or {}
-            if (attempt.get('binding') == binding and (attempt.get('proposed') or {}).get('id') == _policy_ifind_id(market)
-                    and (encoded.get('source'), encoded.get('operation')) == ('ifind', 'cmd_history_quotation')
-                    and encoded.get('parameters') == ifind_parameters(scope)):
-                resolved_needs[encoded['id']] = (set(encoded['question_ids']), source_refs)
+        covered[_policy_ifind_id(market)] = (ifind_parameters(scope), source_refs)
+    if trends := price_trend_scopes(task):
+        calendars = retained_calendars(task)
+        for scope in trends:
+            entries = price_trend_rows(scope, facts, calendars)
+            if set(entries) == set(scope['codes']) and all(item['complete'] for item in entries.values()):
+                refs = list(dict.fromkeys(item['rows'][0]['artifact_id'] for item in entries.values()))
+                covered['policy_trend_'+scope['key']] = (ifind_parameters(scope), refs)
+    for attempt in task.get('draft_source_attempts', ()):
+        encoded = attempt.get('encoded') or {}
+        proof = covered.get((attempt.get('proposed') or {}).get('id'))
+        if (proof and attempt.get('binding') == binding and encoded.get('parameters') == proof[0]
+                and (encoded.get('source'), encoded.get('operation')) == ('ifind', 'cmd_history_quotation')):
+            resolved_needs[encoded['id']] = (set(encoded['question_ids']), proof[1])
     retained, resolved = [], []
     for gap in task['gap_records']:
         message = gap['message']
@@ -1096,7 +1308,7 @@ def _resolve_policy_market_gaps(engine, task, facts):
         if (route and set(gap['question_ids']) == route[0] and '授权权限失败' not in reason
                 and '不继续派发或换源规避' not in reason):
             resolved.append(dict(gap, resolution=dict(binding, batch=task['batch'],
-                reason='同一事件窗口的全部收盘读数和日期已核对', source_refs=route[1])))
+                reason='同一标的与时间窗所需的收盘读数和交易日已核对', source_refs=route[1])))
         else:
             retained.append(gap)
     if resolved:
@@ -1104,8 +1316,14 @@ def _resolve_policy_market_gaps(engine, task, facts):
 
 
 def _acquire_policy_market(engine, task):
-    from .event_market import (MAINLAND_OPERATION, OPERATION, ifind_parameters, mainland_parameters,
-                               market_scopes, matched_sessions, request_parameters)
+    from .draft_sources import validate_stated_source
+    from .etf_trading import DAILY as ETF_DAILY_QUOTES
+    from .event_market import (HK_LISTED_MARKET, MAINLAND_INDEXES, MAINLAND_OPERATION, OPERATION, event_etf_codes,
+                               holiday_windows_enabled, ifind_parameters, mainland_parameters, market_scopes,
+                               matched_sessions, request_parameters)
+    from .hkex_quotes import OPERATION as HKEX_CLOSE, available_requests as hkex_requests
+    from .mainland_quotes import STOCK_DAILY
+    from .reasoning import supplement_request_blocked
     from .treasury_rates import OPERATION as H15_YIELDS, study_scope as treasury_scope
 
     question_ids = [row['id'] for row in task['questions']]
@@ -1115,24 +1333,124 @@ def _acquire_policy_market(engine, task):
     credentials = engine.source_credentials.get('ifind', {})
     has_credentials = any(credentials.get(field) for field in ('access_token', 'refresh_token'))
     for market, scope in market_scopes(task).items():
-        if has_credentials:
+        if has_credentials and not supplement_request_blocked(task, 'ifind', question_ids):
             _acquire(engine, task, [dict(id=_policy_ifind_id(market), source='ifind',
                 operation='cmd_history_quotation', parameters=ifind_parameters(scope), question_ids=question_ids,
-                selection_reason='按声明时点和当地交易日核对价格指数收盘表现。')])
+                selection_reason='按声明时点和当地交易日核对所问标的的收盘表现。')])
         pairs = matched_sessions(scope, observations(task), task=task)
         same_dates = len({(a, b) for a, b, _ in pairs.values()}) <= 1
         if len(pairs) == len(scope['codes']) and same_dates:
+            continue
+        if (has_credentials and holiday_windows_enabled(task)
+                and not supplement_request_blocked(task, 'ifind', question_ids)):
+            # A missing preferred quote can still be recovered from the exchange
+            # if the independent calendar identifies the two sessions across a closure.
+            from .market_calendar import FUNCTION, _retains_calendar_window, calendar_market
+
+            for venue in sorted({calendar_market(code) for code in scope['codes']}):
+                params = dict(marketcode=venue, functionpara=dict(FUNCTION),
+                              startdate=scope['start'], enddate=scope['end'])
+                if not _retains_calendar_window(task, params):
+                    _acquire(engine, task, [dict(id='policy_calendar_'+venue, source='ifind', operation='get_trade_dates',
+                        parameters=params, question_ids=question_ids, selection_reason='核对事件前后相邻的当地交易日。')])
+        if supplement_request_blocked(task, 'official', question_ids):
+            continue
+        try:
+            validate_stated_source(task, 'official')
+        except ContractError:
             continue
         if market == 'hong_kong':
             requests = [dict(id='policy_official_hk_closes', source='official', operation=OPERATION,
                 parameters=request_parameters(scope), question_ids=question_ids,
                 selection_reason='核对恒生指数公司公布的政策前后收盘历史。')]
+        elif market == HK_LISTED_MARKET:
+            requests = [dict(id='policy_hkex_close_'+params['day'].replace('-', ''), source='official',
+                operation=HKEX_CLOSE, parameters=params, question_ids=question_ids,
+                selection_reason='逐只核对香港交易所主板日报所列的同币种收盘与实际成交。')
+                for params in hkex_requests(task)]
         else:
             requests = [dict(id='policy_official_close_'+code.replace('.', '_'), source='official',
                 operation=MAINLAND_OPERATION, parameters=mainland_parameters(scope, code), question_ids=question_ids,
                 selection_reason='核对沪深交易所公布的政策前后收盘历史。')
-                for code in scope['codes'] if code not in pairs or not same_dates]
+                for code in scope['codes'] if code in MAINLAND_INDEXES and (code not in pairs or not same_dates)]
+            requests.extend(dict(id='policy_official_etf_'+code.replace('.', '_'), source='official',
+                operation=ETF_DAILY_QUOTES, parameters={'ts_code': code}, question_ids=question_ids,
+                selection_reason='从上市交易所核对基金自身在决议后的未复权收盘价。')
+                for code in event_etf_codes(scope) if code not in pairs or not same_dates)
+            requests.extend(dict(id='policy_official_stock_'+code.replace('.', '_'), source='official',
+                operation=STOCK_DAILY, parameters={'ts_code': code}, question_ids=question_ids,
+                selection_reason='从上市交易所核对所问个股在议息前及首个当地交易日的未复权收盘价。')
+                for code in scope.get('stock_codes', ()) if code not in pairs or not same_dates)
         _acquire(engine, task, requests)
+    _acquire_policy_price_trends(engine, task, question_ids, has_credentials)
+
+
+def _acquire_policy_price_trends(engine, task, question_ids, has_credentials):
+    from .draft_sources import validate_stated_source
+    from .etf_trading import DAILY as ETF_DAILY_QUOTES
+    from .event_market import (MAINLAND_INDEXES, MAINLAND_OPERATION, OPERATION, event_etf_codes, ifind_parameters,
+                               mainland_parameters, price_trend_rows, price_trend_scopes, request_parameters)
+    from .market_calendar import FUNCTION, _retains_calendar_window, calendar_market, retained_calendars
+    from .mainland_quotes import STOCK_DAILY
+    from .reasoning import supplement_request_blocked
+
+    scopes = price_trend_scopes(task)
+    if not scopes:
+        return
+
+    def permitted(source):
+        try:
+            validate_stated_source(task, source)
+        except ContractError:
+            return False
+        return not supplement_request_blocked(task, source, question_ids)
+
+    def request(scope, source, operation, params, suffix, reason):
+        return dict(id='policy_trend_'+scope['key']+suffix, source=source, operation=operation,
+                    parameters=params, question_ids=question_ids, selection_reason=reason)
+
+    def observations_in(scope):
+        return price_trend_rows(scope, observations(task), retained_calendars(task))
+
+    def acquire_calendar(scope):
+        markets = sorted({calendar_market(code) for code in scope['codes']})
+        calendars = [dict(marketcode=market, functionpara=dict(FUNCTION), startdate=scope['start'], enddate=scope['end'])
+                     for market in markets]
+        _acquire(engine, task, [request(scope, 'ifind', 'get_trade_dates', parameters,
+                                       '_calendar_'+parameters['marketcode'], '独立核对区间内的当地交易日。')
+                               for parameters in calendars if not _retains_calendar_window(task, parameters)])
+
+    for scope in scopes:
+        selection = observations_in(scope)
+        if has_credentials and permitted('ifind'):
+            if set(selection) == set(scope['codes']) and all(len(entry['rows']) >= 2 for entry in selection.values()):
+                acquire_calendar(scope)
+                selection = observations_in(scope)
+            if set(selection) != set(scope['codes']) or any(not entry['complete'] for entry in selection.values()):
+                _acquire(engine, task, [request(scope, 'ifind', 'cmd_history_quotation', ifind_parameters(scope), '',
+                                               '按独立子问题的标的和区间获取未复权收盘序列。')])
+                selection = observations_in(scope)
+        missing = {code for code in scope['codes'] if code not in selection or
+                   (not selection[code]['complete'] and (selection[code]['calendar_verified']
+                                                       or len(selection[code]['rows']) < 2))}
+        if missing and permitted('official'):
+            requests = []
+            reason = '从原发布方核对这一独立区间的实际收盘读数。'
+            if scope['market'] == 'hong_kong':
+                requests.append(request(scope, 'official', OPERATION, request_parameters(scope), '_indices', reason))
+            else:
+                for code in scope['codes']:
+                    suffix = '_' + code.replace('.', '_')
+                    if code in missing and code in MAINLAND_INDEXES:
+                        requests.append(request(scope, 'official', MAINLAND_OPERATION,
+                                                mainland_parameters(scope, code), suffix, reason))
+                    if code in missing and code in event_etf_codes(scope):
+                        requests.append(request(scope, 'official', ETF_DAILY_QUOTES, {'ts_code': code}, suffix, reason))
+                    if code in missing and code in scope.get('stock_codes', ()):
+                        requests.append(request(scope, 'official', STOCK_DAILY, {'ts_code': code}, suffix, reason))
+            _acquire(engine, task, requests)
+        if has_credentials and permitted('ifind'):
+            acquire_calendar(scope)
 
 
 def _acquire_direct_financial(engine, task, scope):
@@ -1257,30 +1575,85 @@ def _acquire_etf_comparison(engine, task, scope):
     _acquire(engine, task, trading_requests(task, scope))
 
 
-def _acquire_filing_directory(engine, task, parameters):
-    from .announcement_sources import directory_coverage, directory_query, retained_response
+def _resolve_filing_directory_gap(engine, task, parameters, coverage):
+    if not (coverage['complete'] and task.get('gap_records')):
+        return
+    binding = dict(task_id=task['id'], research_version=task['version'], input_hash=task['input_hash'])
+    primary_id = 'stated_filing_directory_' + fingerprint(parameters)[:14]
+    resolved_prefixes = set()
+    for attempt in task.get('draft_source_attempts', ()):
+        encoded = attempt.get('encoded') or {}
+        if (attempt.get('binding') == binding and (attempt.get('proposed') or {}).get('id') == primary_id
+                and (encoded.get('source'), encoded.get('operation'), encoded.get('parameters')) ==
+                    ('ifind', 'report_query', parameters)):
+            resolved_prefixes.add('数据需求' + encoded['id'])
+    question_ids = [task['questions'][0]['id']]
+    retained, resolved = [], []
+    for gap in task['gap_records']:
+        if gap['question_ids'] == question_ids and gap['message'].partition('：')[0] in resolved_prefixes:
+            resolved.append(dict(gap, resolution=dict(binding, batch=task['batch'],
+                reason='同一证券和区间的公告目录已由公开来源核对', source_refs=coverage['source_refs'])))
+        else:
+            retained.append(gap)
+    if resolved:
+        engine._archive_gap_resolutions(task, retained, resolved)
 
-    if filing_directory_result(task, parameters, include_official=False)['status'] == 'unavailable':
+
+def _restorable_filing_directories(task):
+    """Select only literal queries with a complete response to their next page."""
+    from .announcement_sources import catalogue_recovery, directory_query, exhaustive_directory
+    from .draft_sources import direct_compound_scope
+    from .evidence import filing_directory_scope
+
+    if not task.get('official_response_checkpoints') or not any(word in task['question'] for word in ('公告', '披露')):
+        return []
+    parameters = filing_directory_scope(task)
+    scopes = [parameters] if parameters is not None else (direct_compound_scope(task) or {}).get('directories', ())
+    restorable = []
+    for parameters in scopes:
+        result = filing_directory_result(task, parameters)
+        page = (result.get('official') or {}).get('next_page')
+        if page is None or page > 1 and not exhaustive_directory(task, parameters['codes']):
+            continue
+        query = directory_query(task, parameters, primary_status=result['ifind_status'])
+        if query and catalogue_recovery(task, dict(query, page=str(page)), main_dispatched=True) == 'catalogue':
+            restorable.append(parameters)
+    return restorable
+
+
+def _acquire_filing_directory(engine, task, parameters, *, retained_responses_only=False):
+    from .announcement_sources import directory_coverage, directory_query, exhaustive_directory, retained_response
+
+    primary = filing_directory_result(task, parameters, include_official=False)
+    query = directory_query(task, parameters, primary_status=primary['status'])
+    retained = query is not None and retained_response(task, query, 'catalogue') is not None
+    if primary['status'] == 'unavailable' and not (retained or retained_responses_only):
         _acquire(engine, task, [dict(id='stated_filing_directory_' + fingerprint(parameters)[:14],
             source='ifind', operation='report_query', parameters=parameters, question_ids=[task['questions'][0]['id']],
             selection_reason='按指定证券和日期查询公告目录。')])
-    query = directory_query(task, parameters)
+        primary = filing_directory_result(task, parameters, include_official=False)
+        query = directory_query(task, parameters, primary_status=primary['status'])
     if query is None:
         return
+    exhaustive = exhaustive_directory(task, parameters['codes'])
     ledger = task['ledger']
     coverage = directory_coverage(task, query)
     while (page := coverage['next_page']) is not None:
+        if page > 1 and not exhaustive:
+            break
         request = dict(query, page=str(page))
-        if (ledger['used']['data_requests'] >= ledger['limits']['data_requests']
+        if (retained_responses_only or ledger['used']['data_requests'] >= ledger['limits']['data_requests']
                 or ledger['used']['seconds'] >= ledger['limits']['seconds'] - ledger['reserve']['seconds']):
             if retained_response(task, request, 'catalogue') is None:
                 break
         _acquire(engine, task, [dict(id='official_filing_page_' + fingerprint(request)[:14],
             source='official', operation='release_catalog', parameters=request, question_ids=[task['questions'][0]['id']],
-            selection_reason='按问题要求查齐公告，用同一发行人和日期区间补查官方目录。')])
+            selection_reason='用同一发行人和日期区间核对官方公告目录。')],
+            retained_responses_only=retained_responses_only)
         coverage = directory_coverage(task, query)
         if coverage['next_page'] == page:
             break
+    _resolve_filing_directory_gap(engine, task, parameters, coverage)
 
 
 def _acquire_index_weights(engine, task, scope):
@@ -1423,23 +1796,28 @@ def _acquire_stock_quality(engine, task, scope):
 
 
 def _acquire_nbs_monthly(engine, task, scope):
-    from .monthly_statistics import (CHANNEL, MAX_CATALOGUE_PAGE, PMI_RELEASE, RETAIL_STUDY,
+    from .monthly_statistics import (CHANNEL, MAX_CATALOGUE_PAGE, PMI_RELEASE, PRICE_READOUT, RETAIL_STUDY,
                                      catalogue_request, release_identity, study_scope)
     from .official_sources import catalogue_pagination, release_choices, verified_catalogue
 
-    retail = scope.get('study') == RETAIL_STUDY
-    pmi = scope.get('study') == PMI_RELEASE
+    study = scope.get('study')
+    retail = study == RETAIL_STUDY
+    pmi = study == PMI_RELEASE
+    price = study == PRICE_READOUT
+    kinds = {PMI_RELEASE: (PMI_RELEASE,), RETAIL_STUDY: ('retail',), PRICE_READOUT: ('price',)}.get(
+        study, ('price', 'retail'))
+    cutoff = market_date(task['cutoff'])
 
     def requirements():
         periods = (study_scope(task) or {}).get('periods', ()) if retail else scope['periods']
-        kinds = (PMI_RELEASE,) if pmi else ('retail',) if retail else ('price', 'retail')
         return [(kind, month) for month in periods for kind in kinds]
 
     def candidates(required):
         selected = {}
         for row in release_choices(task, with_details=True, html_only=True):
             if (row['channel'] == CHANNEL and (key := release_identity(row['title'])) in required
-                    and (not pmi or row.get('path_date_hint') == scope['release_day'])):
+                    and (not pmi or row.get('path_date_hint') == scope['release_day'])
+                    and (not price or row.get('path_date_hint', '9999-12-31') <= cutoff)):
                 selected.setdefault(key, {}).setdefault(row['release_id'], row)
         return selected
 
@@ -1495,6 +1873,13 @@ def _acquire_natural_draft(engine, task):
         _acquire(engine, task, stated_interval_calendar_requests(task, dated_pmi['question_id']))
         if readout is not None and readout[0] == 'dated_pmi_market':
             return False
+        if readout is not None and readout[0] == 'dated_pmi_inputs':
+            _acquire_stated_windows(engine, task)
+            _acquire_valuation_inputs(engine, task)
+            _acquire_mixed_latest(engine, task)
+            if economic_scopes := research_economic_scopes(task):
+                _acquire(engine, task, research_economic_searches(task, economic_scopes))
+            return False
         if task.get('run_mode') == 'model' and engine.model is not None and pmi_market_inputs_ready(task, dated_pmi):
             return True  # Start analysis with the verified event and aligned quotes already in hand.
     if scope := lpr_scope(task):
@@ -1532,13 +1917,19 @@ def _acquire_natural_draft(engine, task):
     if readout is not None and readout[0] == 'macro_demand':
         _acquire_nbs_monthly(engine, task, readout[1])
         return False
-    if readout is not None and readout[0] == 'industry_chain':
+    if readout is not None and readout[0] in ('industry_chain', 'industry_chain_inputs'):
         _acquire_industry_chain(engine, task, readout[1])
         return False
-    if readout is not None and readout[0] == 'policy_context':
+    if readout is not None and readout[0] in ('policy_context', 'policy_inputs'):
         _acquire_fomc_statements(engine, task, readout[1])
         _acquire_policy_market(engine, task)
         _acquire_stated_windows(engine, task, include_financial=False)
+        if readout[0] == 'policy_context':
+            return False
+    if readout is not None and readout[0] in ('lpr_inputs', 'policy_inputs'):
+        _acquire_stated_research_inputs(engine, task)
+        if economic_scopes := research_economic_scopes(task):
+            _acquire(engine, task, research_economic_searches(task, economic_scopes))
         return False
     if readout is not None and readout[0] == 'peer_financial':
         _acquire_peer_financial(engine, task, readout[1])
@@ -1590,6 +1981,10 @@ def _acquire_natural_draft(engine, task):
         _acquire(engine, task, [readout[1]])
         return False
     if readout is not None and readout[0] in ('market_day', 'daily_liquidity'):
+        from .market_calendar import hk_dated_close_scope
+        if scope := hk_dated_close_scope(task):
+            _acquire_hk_dated_close(engine, task, scope)
+            return False
         _acquire_stated_windows(engine, task, include_financial=readout[0] == 'market_day')
         return False
     scope = stated_latest_request(task)
@@ -1635,8 +2030,12 @@ def _acquire_natural_draft(engine, task):
 
 def _acquire_planned(engine,task):
     """Resume the selected bounded plan; source admission still runs per request."""
+    from .acquisition import can_replan_after_rejection, initial_planning_sources
+
     saved=_retained_plan(task)
     first=saved['attempt'] if saved is not None else 1
+    credentials = getattr(engine, 'source_credentials', {})
+    ifind, tinyshare = credentials.get('ifind'), credentials.get('tinyshare')
     for attempt in range(first,4):
         if saved is not None and attempt==saved['attempt']:
             requests=saved['requests']
@@ -1656,7 +2055,7 @@ def _acquire_planned(engine,task):
                 _notice(task,'取数规划','未取得模型规划，继续核对可取资料。')
                 _acquire_stated_windows(engine, task)
                 _acquire_mixed_latest(engine, task)
-                return _has_draft_values(observations(task))
+                return False  # Preserve the acquired evidence without a second model dispatch after failure.
             if requests is None:
                 break
             source_count=len(task['source_records'])
@@ -1664,6 +2063,8 @@ def _acquire_planned(engine,task):
             if isinstance(requests,list):
                 requests = _save_draft_plan(engine, task, attempt, requests, _planning_scope(task),
                                             _source_stamps(task['source_records']))
+        prior_sources = initial_planning_sources(task, ifind, tinyshare)
+        dispatch_offset = len(task['ledger']['dispatches'])
         _acquire(engine,task,requests)
         from .draft_sources import acquisition_coverage
         coverage = acquisition_coverage(task)
@@ -1689,6 +2090,8 @@ def _acquire_planned(engine,task):
         period_lookup_pending |= any(row['unqueried_windows'] for row in coverage.get('stated_close_windows', []))
         if ((not requests or (len(task['source_records'])==source_count and not period_lookup_pending))
                 or (not coverage['needs_followup'] and not discovery_pending)):
+            if requests and can_replan_after_rejection(task, prior_sources, dispatch_offset, ifind, tinyshare):
+                continue
             break
     _acquire_stated_windows(engine, task)
     _acquire_mixed_latest(engine, task)
@@ -1743,12 +2146,21 @@ def _acquire_valuation_inputs(engine, task):
 
 
 def _acquire_stated_research_inputs(engine, task):
-    """Collect the clear financial and market inputs before wider reasoning."""
+    """Collect explicitly scoped inputs before wider reasoning in the App or Skill."""
     from .draft_sources import acquisition_coverage
+    from .hkex_quotes import close_windows as hk_windows
+    from .mainland_quotes import close_windows as mainland_windows
+    from .industry_chain import study_scope as chain_scope
     from .market_series import research_market_inputs_enabled, stated_mixed_latest_scopes
 
-    if engine.offline or not research_market_inputs_enabled(task):
+    if engine.offline:
         return
+    if chain := chain_scope(task):
+        _acquire_industry_chain(engine, task, chain)
+    if not research_market_inputs_enabled(task):
+        return
+    if hk_windows(task) or mainland_windows(task):
+        _acquire_stated_windows(engine, task, include_financial=False)
     _acquire_valuation_inputs(engine, task)
     if not stated_mixed_latest_scopes(task):
         return
@@ -1825,6 +2237,10 @@ def _writing_messages(task, facts, *, prefer_current_pdf=True):
         messages[0]['content'] += (
             'data.verified_fomc_statement列示当前任务已核对的目标区间。沿用原文与本版日期，'
             '忽略旧版中关于这些原文的缺项。会前预期缺失与会后观测分开处理。')
+    from .treasury_rates import CURVE_WRITING_GUIDANCE, CURVE_WRITING_POLICY
+    if task.get(CURVE_WRITING_POLICY) == 1 and any(row.get('comparison_kind') == 'treasury_curve_shift'
+                                                  for row in data['calculations']):
+        messages[0]['content'] += CURVE_WRITING_GUIDANCE
     if 'dated_statistical_release' in data:
         messages[0]['content'] += (
             '日期和时间使用官方原页标注，引用对应source_ref。每条使用argument组织完整段落，避免在analysis中重复。'
@@ -1943,12 +2359,15 @@ def run(engine, ident, batch, host_result=None, *, timer):
     elif run_mode in ('model', 'direct') and not local_sources_only(task):
         # Direct routes never fall through to the paid planner on a source gap.
         model_available = _acquire_natural_draft(engine, task)
-    elif run_mode == 'offline':
-        reused = archived_financial_snapshots(task, engine.archive, engine._check_run_control)
-        if reused:
-            task['source_records'].extend(reused)
-            task['revisions'].append(dict(action='本地归档取数', batch=batch, time=now(),
-                artifacts=[row['id'] for row in reused], matched_cells=sum(len(row['archive_reuse']['cells']) for row in reused)))
+    elif run_mode in ('offline', 'local_draft'):
+        for parameters in _restorable_filing_directories(task):
+            _acquire_filing_directory(engine, task, parameters, retained_responses_only=True)
+        if run_mode == 'offline':
+            reused = archived_financial_snapshots(task, engine.archive, engine._check_run_control)
+            if reused:
+                task['source_records'].extend(reused)
+                task['revisions'].append(dict(action='本地归档取数', batch=batch, time=now(),
+                    artifacts=[row['id'] for row in reused], matched_cells=sum(len(row['archive_reuse']['cells']) for row in reused)))
     if run_mode == 'model' or host_result is not None and task.get('defer_delivery'):
         _acquire_valuation_inputs(engine, task)
     if run_mode in ('model', 'direct') or host_result is not None:

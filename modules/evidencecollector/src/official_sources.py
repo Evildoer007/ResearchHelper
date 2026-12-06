@@ -39,12 +39,13 @@ FED_HEADER_DATE = re.compile(r'('+'|'.join(ENGLISH_MONTHS)+r') ([0-9]{1,2}), ([0
 FED_RATE_NUMBER = r'(?:\d{1,3}[- ](?:1/4|1/2|3/4)|(?:1/4|1/2|3/4)|\d{1,3}(?:\.\d{1,4})?)'
 FED_MIXED_NUMBER_HYPHENS = str.maketrans({'‐': '-', '‑': '-'})
 FED_RATE_DECISION = re.compile(
-    r'\A(?:In support of its goals(?: and in light of the shift in the balance of risks)?,\s+)?'
+    r'(?:\A\s*|(?<=[.!?])\s+)(?P<decision>(?:In (?:support of|light of) [a-z][a-z -]{0,119},\s+)?'
     r'The Committee decided to (?:maintain|raise|lower) the target range for the federal funds rate '
     r'(?:at |to |by (?:' + FED_RATE_NUMBER + r') percentage points? to )'
-    r'(' + FED_RATE_NUMBER + r') (?:to|[–—]) (' + FED_RATE_NUMBER + r') percent(?=[,.; ]|$)', re.I)
+    r'(?P<lower>' + FED_RATE_NUMBER + r') (?:to|[–—]) (?P<upper>' + FED_RATE_NUMBER + r') percent)(?=[,.; ]|$)', re.I)
+FED_SENTENCE_END = re.compile(r'[.!?](?=\s|$)')
 STATISTICAL_MONTH = re.compile(r'(?<!\d)(\d{4})年(0?[1-9]|1[0-2])月(?:份)?(?!\s*\d{1,2}日)')
-_FED_NAME = r'(?:美联储(?:官网)?(?:的)?(?:FOMC)?|FOMC)'
+_FED_NAME = r'(?:美联储(?:官网)?(?:的)?(?:\s*FOMC)?|FOMC)'
 _FED_DECISION = r'(?:会议|(?:利率)?决议|(?:政策)?声明)'
 _FED_DAY = r'\d{4}[年/-]\d{1,2}[月/-]\d{1,2}日?'
 _FED_WHEN = rf'(?:{_FED_DAY}|最新(?:一次)?|最近(?:两次|2次|一次)?|近(?:两|2)次|本次)'
@@ -65,24 +66,38 @@ _FED_ANALYSIS_BOUNDARY = re.compile(
 _FED_RATE_EXCLUSION = re.compile(
     r'(?:不要|无需|不用|禁止|不)\s*(?:查(?:询)?|核对|比较|对比|使?用|读取|下载|引用)\s*'
     r'(?:美联储|fomc|联邦基金|目标利率|前一?次|上一次|上次)', re.I)
-_FED_RESEARCH_EVENT = r'(?:议息(?:会议)?|利率(?:决议|决定|声明|会议)|货币政策(?:决议|决定|声明)|(?:宣布)?(?:加息|降息|维持利率))'
+_FED_RESEARCH_EVENT = r'(?:议息(?:会议)?|利率(?:决议|决定|声明|会议)|货币政策(?:决议|决定|声明)|(?:宣布)?(?:加息|降息|维持利率)|会议)'
 _FED_RESEARCH_DATE = rf'(?:{_FED_DAY}|最新(?:一次)?|最近(?:一次)?|本次|这次)'
+_FED_OTHER_MEETING_RELEASE = re.compile(r'\s*(?:的\s*)?(?:纪要|记录|日程|议程|安排|新闻发布会|记者会|发布会)')
 _FED_DATED_EVENT = (
-    re.compile(rf'(?P<when>{_FED_RESEARCH_DATE})\s*(?:的)?\s*{_FED_NAME}\s*(?:的)?\s*{_FED_RESEARCH_EVENT}', re.I),
-    re.compile(rf'{_FED_NAME}\s*(?:于|在)?\s*(?P<when>{_FED_RESEARCH_DATE})\s*(?:的)?\s*{_FED_RESEARCH_EVENT}', re.I),
+    re.compile(rf'(?P<when>{_FED_RESEARCH_DATE})\s*(?:的)?\s*(?P<authority>{_FED_NAME})'
+               rf'\s*(?:的)?\s*(?P<event>{_FED_RESEARCH_EVENT})', re.I),
+    re.compile(rf'(?P<authority>{_FED_NAME})\s*(?:于|在)?\s*(?P<when>{_FED_RESEARCH_DATE})'
+               rf'\s*(?:的)?\s*(?P<event>{_FED_RESEARCH_EVENT})', re.I),
 )
 
 
-def _natural_fomc_scope(text):
-    if (re.match(r'^\s*(?:请)?\s*(?:假设|假如|如果|若)', text)
-            or not re.search(r'影响|传导|估值|反应|市场表现|收盘(?:表现|变化|涨跌)|怎么走|走势', text)):
+def fomc_meeting_references(text):
+    """Locate literal references to the meeting, excluding other release types."""
+    for pattern in _FED_DATED_EVENT:
+        for match in pattern.finditer(text):
+            if match['event'] == '会议' and 'fomc' not in match['authority'].casefold():
+                continue
+            if not _FED_OTHER_MEETING_RELEASE.match(text, match.end()):
+                yield match
+
+
+def _natural_fomc_scope(text, *, cash_close=False):
+    result_requested = (cash_close and '收盘' in text) or re.search(
+        r'影响|传导|估值|反应|市场表现|收盘(?:表现|变化|涨跌)|怎么走|走势|'
+        r'(?:收益率|期限利差|曲线)(?:的|如何|怎么)?(?:变化|变动|表现)', text)
+    if re.match(r'^\s*(?:请)?\s*(?:假设|假如|如果|若)', text) or not result_requested:
         return None
     windows = set()
     for clause in re.split(r'[，,。；;！？!？\n]', text):
         if re.search(r'假设|假如|如果|下次|下一次', clause):
             continue
-        for pattern in _FED_DATED_EVENT:
-            windows.update(match['when'] for match in pattern.finditer(clause))
+        windows.update(match['when'] for match in fomc_meeting_references(clause))
     if len(windows) != 1:
         return None
     when, = windows
@@ -217,7 +232,8 @@ def _fomc_rate_selection(question):
 
 def direct_fomc_rate_request(task):
     """Recognize only questions fully answered by the registered decision readout."""
-    from .draft_sources import local_sources_only
+    from .draft_sources import (fed_website_only, local_sources_only, validate_stated_source,
+                                without_fed_website_directive)
 
     if (task.get('draft_first_version') != 1 or task.get('official_channels_version') != 1
             or task.get('official_policy_channels_version') != 1 or task.get('plan_version', 1) != 1
@@ -233,7 +249,13 @@ def direct_fomc_rate_request(task):
             or question.get('evidence_needs') or question.get('method_needs')
             or (question.get('kind') not in ('fact', 'comparison') and task.get('question_origin') != 'default')):
         return None
-    text = re.sub(r'\s+', '', task['question']).strip('，,。；;！？!?')
+    if fed_website_only(task):
+        try:
+            validate_stated_source(task, 'official')
+        except ContractError:
+            return None
+    text = without_fed_website_directive(task, task['question'])
+    text = re.sub(r'\s+', '', text).strip('，,。；;！？!?')
     text = re.sub(r'[，,。；;](?:请)?(?:不|不要|无需)(?:下载|使用|用)?PDF$', '', text, flags=re.I)
     if not _FED_DIRECT_QUESTION.fullmatch(text):
         return None
@@ -246,7 +268,8 @@ def direct_fomc_rate_request(task):
 def research_fomc_rate_request(task):
     """Select a stated meeting before discussing its market transmission."""
     from .draft_sources import (_NO_PDF, _unquoted_local_scope, stated_access_restricted,
-                                validate_stated_source)
+                                validate_stated_source, without_fed_website_directive)
+    from .event_market import CASH_SESSION_READOUT_VERSION, READING_POLICY, event_market_selection, event_reading_enabled
     from .parallel_study import POLICY_GROUP, branch_question
     from .subject_scope import scope_question
 
@@ -256,7 +279,9 @@ def research_fomc_rate_request(task):
         return None
     branch = branch_question(task, POLICY_GROUP)
     text = _NO_PDF.sub('', _unquoted_local_scope(scope_question(task, branch['question'] if branch else None))).strip()
-    if _FED_RATE_EXCLUSION.search(text) or stated_access_restricted(task, text):
+    text = without_fed_website_directive(task, text)
+    access_text, _ = event_market_selection(task, text)
+    if _FED_RATE_EXCLUSION.search(text) or stated_access_restricted(task, access_text):
         return None
     try:
         validate_stated_source(task, 'official')
@@ -273,7 +298,8 @@ def research_fomc_rate_request(task):
             request = _fomc_rate_selection(primary.lower())
             if request and implied_previous and len(request['dates']) < 2:
                 request.update(previous=True, compare=True)
-    request = request or _natural_fomc_scope(text)
+    cash_close = event_reading_enabled(task) and task[READING_POLICY] >= CASH_SESSION_READOUT_VERSION
+    request = request or _natural_fomc_scope(text, cash_close=cash_close)
     if not request or any(day > market_date(task['cutoff']) for day in request['dates']):
         return None
     return request
@@ -320,8 +346,18 @@ def fomc_statement_requests(task, request):
 
 
 def _fomc_choices(task):
-    return [row for row in release_choices(task, with_details=True, html_only=True)
-            if row.get('channel') == 'fed_fomc']
+    choices = [row for row in release_choices(task, with_details=True, html_only=True)
+               if row.get('channel') == 'fed_fomc']
+    catalogues = {row['catalog_id'] for row in choices}
+    selected = {}
+    for record in task.get('source_records', []):
+        if record['id'] not in catalogues:
+            continue
+        payload = base64.b64decode(record['snapshot']['original_base64'], validate=True)
+        links, _ = _cached_release_links(payload, 'fed_fomc', True)
+        urls = {url for url, _ in links}
+        selected[record['id']] = {row['id'] for row in record['snapshot']['entries'] if row['url'] in urls}
+    return [row for row in choices if row['release_id'] in selected.get(row['catalog_id'], ())]
 
 
 def fomc_rate_dates(task, request):
@@ -349,6 +385,47 @@ def _fomc_dates_from_choices(task, request, choices):
     return dates
 
 
+_FED_RUNOFF_END = re.compile(
+    r'(?:^|(?<=\.\s))(?P<sentence>The Committee (?:decided to|will) (?:conclude|end|cease|stop) '
+    r'(?:the reduction of (?:its |the )?aggregate securities holdings|(?:its |the )?balance sheet run[- ]?off) '
+    r'(?:on|effective) (?P<month>[A-Z][a-z]+) (?P<day>\d{1,2})(?:, (?P<year>\d{4}))?\.)', re.I)
+
+
+def fomc_runoff_requested(task):
+    from .draft_sources import FED_WEBSITE_SCOPE_POLICY
+
+    return task.get(FED_WEBSITE_SCOPE_POLICY) == 1 and bool(re.search(
+        r'缩表|资产负债表缩减|balance[- ]sheet run[- ]?off|reduction of.{0,35}securities holdings',
+        task['question'], re.I))
+
+
+def fomc_runoff_statement(record, parts):
+    """Read the Committee's decision and its stated effective date."""
+    observed = record['snapshot']['official_origin'].get('path_date_hint')
+    if not any(fomc_statement_date_match(record, part.get('text'), part.get('text'), observed)
+               for part in parts if isinstance(part, dict)):
+        return None
+    decisions = []
+    for index, part in enumerate(parts):
+        text = part.get('text') if isinstance(part, dict) else None
+        if not isinstance(text, str):
+            continue
+        for match in _FED_RUNOFF_END.finditer(text):
+            try:
+                month = ENGLISH_MONTHS.index(match['month'].title()) + 1
+                day = int(match['day'])
+                year = int(match['year']) if match['year'] else None
+                effective = date(year or date.fromisoformat(observed).year, month, day)
+                if year is not None and effective.isoformat() < observed:
+                    continue
+            except (ValueError, TypeError):
+                continue
+            label = (f'{year}年' if year else '') + f'{month}月{day}日'
+            start, end = match.span('sentence')
+            decisions.append(dict(date=observed, effective=label, part_index=index, start=start, end=end))
+    return decisions[0] if len(decisions) == 1 else None
+
+
 def fomc_rate_statement(record, parts):
     """Read a unique action sentence and literal statement date from bound parts."""
     day = record['snapshot']['official_origin'].get('path_date_hint')
@@ -358,19 +435,21 @@ def fomc_rate_statement(record, parts):
     decisions = []
     for index, part in enumerate(parts):
         text = part.get('text') if isinstance(part, dict) else None
-        match = FED_RATE_DECISION.match(text.translate(FED_MIXED_NUMBER_HYPHENS)) if isinstance(text, str) else None
-        if not match:
+        if not isinstance(text, str):
             continue
-        rates = []
-        for value in match.groups():
-            whole, *fraction = re.split(r'[- ]', value)
-            rates.append(Fraction(whole) + (Fraction(fraction[0]) if fraction else 0))
-        if rates[0] > rates[1]:
-            return None
-        # Isolate the policy decision itself from sentences about other tools.
-        period = re.search(r'\.(?=\s|$)', text[match.end():])
-        end = match.end() + period.end() if period else len(text)
-        decisions.append(dict(date=day, rates=tuple(rates), part_index=index, start=0, end=end))
+        for match in FED_RATE_DECISION.finditer(text.translate(FED_MIXED_NUMBER_HYPHENS)):
+            rates = []
+            for value in (match['lower'], match['upper']):
+                whole, *fraction = re.split(r'[- ]', value)
+                rates.append(Fraction(whole) + (Fraction(fraction[0]) if fraction else 0))
+            if rates[0] > rates[1] or decisions:
+                return None
+            # Match a declared Committee action at a sentence boundary. Keep
+            # the offsets in the original text, including its original dashes.
+            terminal = FED_SENTENCE_END.search(text, match.end())
+            end = terminal.end() if terminal else len(text)
+            decisions.append(dict(date=day, rates=tuple(rates), part_index=index,
+                                  start=match.start('decision'), end=end))
     return decisions[0] if len(decisions) == 1 else None
 
 
@@ -622,9 +701,10 @@ def _is_catalogue_address(value):
 
 
 class ReleaseLinks(HTMLParser):
-    def __init__(self, channel='nbs_release'):
+    def __init__(self, channel='nbs_release', meeting_statements_only=False):
         super().__init__(convert_charrefs=True)
         self.channel=channel
+        self.meeting_statements_only=meeting_statements_only
         self.root = catalogue_url('0', channel=channel)
         self.href=None;self.text=[];self.links=[];self.skipped=0
     def handle_starttag(self,tag,attrs):
@@ -644,25 +724,28 @@ class ReleaseLinks(HTMLParser):
             url=article_url(value, channel=self.channel)
             if self.channel == 'fed_fomc':
                 raw=FED_STATEMENT.fullmatch(urlsplit(url).path)[1]
-                title='FOMC声明 '+raw[:4]+'-'+raw[4:6]+'-'+raw[6:]
+                if not self.meeting_statements_only or title.casefold() in {'html', 'statement', 'fomc statement'}:
+                    title='FOMC声明 '+raw[:4]+'-'+raw[4:6]+'-'+raw[6:]
+                else:
+                    title=''  # Calendar also links strategy publications and notation votes.
             if title and len(title)<=300:self.links.append((url,title))
         except ContractError:self.skipped+=1
         self.href=None;self.text=[]
 
 
-def _release_links(payload, channel):
+def _release_links(payload, channel, meeting_statements_only=False):
     if channel in miit_releases.CHANNELS:
         return miit_releases.dated_links(payload, channel), 0
-    reader = ReleaseLinks(channel)
+    reader = ReleaseLinks(channel, meeting_statements_only)
     reader.feed(payload.decode('utf-8-sig'))
     reader.close()
     return tuple(reader.links), reader.skipped
 
 
 @lru_cache(maxsize=4)
-def _cached_release_links(payload, channel):
+def _cached_release_links(payload, channel, meeting_statements_only=False):
     """Cache immutable syntax only, never task scope or source approval."""
-    return _release_links(payload, channel)
+    return _release_links(payload, channel, meeting_statements_only)
 
 
 def parse_catalogue(payload, cutoff, *, channel='nbs_release', parameters=None, issuer_payload=None):
@@ -797,8 +880,13 @@ def canonical_request_parameters(task, operation, parameters):
 
 
 def validate_request(task,operation,parameters):
+    from .draft_sources import fed_website_only
+
     if task.get('official_channels_version')!=1:raise ContractError('本任务未登记官方发布渠道')
+    fed_only = fed_website_only(task)
     if operation=='release_catalog':
+        if fed_only and (not isinstance(parameters, dict) or parameters.get('channel') != 'fed_fomc'):
+            raise ContractError('本次仅使用美联储官网的FOMC会议日历。')
         from .announcement_sources import CHANNELS as ANNOUNCEMENT_CHANNELS, validate_parameters
         if isinstance(parameters, dict) and parameters.get('channel') in ANNOUNCEMENT_CHANNELS:
             if task.get('official_source_expansion_version') != 1:
@@ -834,13 +922,21 @@ def validate_request(task,operation,parameters):
     matches=[item for item in release_choices(task) if all(item[key]==parameters[key] for key in parameters)]
     if len(matches)!=1:raise ContractError('官方原文选择不属于本任务当前版本目录')
     record=next(record for record in task['source_records'] if record['id']==parameters['catalog_id'])
-    return next(row for row in record['snapshot']['entries'] if row['id']==parameters['release_id'])
+    selected = next(row for row in record['snapshot']['entries'] if row['id']==parameters['release_id'])
+    if fed_only:
+        article_url(selected['url'], channel='fed_fomc')
+    return selected
 
 
 def request_shapes(task, *, html_only=False):
+    from .draft_sources import fed_website_only
+
     if task.get('official_channels_version')!=1:return []
+    fed_only = fed_website_only(task)
+    html_only = html_only or fed_only
     common=dict(source='official',credential_required=False,
-        selection_rule='iFinD仍为优先来源；选择官方原文须说明问题需要，不因权限失败静默换源。')
+        selection_rule=('按用户指定使用美联储会议日历和声明。' if fed_only
+                        else 'iFinD仍为优先来源；选择官方原文须说明问题需要，不因权限失败静默换源。'))
     result = [dict(common,qualified_id_for_lookup_only='official.release_catalog',
         operation='release_catalog',parameter_keys=['channel','page'],
         parameter_options=dict(channel=['nbs_release'],page=['0','1','2','3']),raw_only=True,
@@ -879,7 +975,13 @@ def request_shapes(task, *, html_only=False):
             selection_details=details, selection_reference_version=1,
             selection_rule='先按selection_details核对渠道、发行人和日期，再复制一个selection_ref。内核将其解析为同一实际目录的条目，不拼接catalog_id、release_id或URL。'
                            '尚无条目时先取所需目录，不猜引用；引用不批准最新性、数值或首发时间。')
-    if task.get('official_source_expansion_version') == 1:
+    if fed_only:
+        catalogue = result[0]
+        for key in ('page_number_profiles', 'pagination_proof', 'model_page_encoding', 'parameter_options'):
+            catalogue.pop(key, None)
+        catalogue['available_parameter_sets'] = [dict(channel='fed_fomc', page='0')]
+        catalogue['channel_rule'] = '仅使用美联储固定会议日历，可据此选择同站发布的HTML声明。'
+    elif task.get('official_source_expansion_version') == 1:
         _expanded_request_shapes(task, result)
     if html_only:
         result[1]['limitation'] = '本次只提供官方HTML原文条目。保留已选原文的字节和摘录，首发时间单独核验。'

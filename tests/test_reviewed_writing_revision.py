@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from tests import ROOT
+from tests.reviewed_financial_context_fixture import reviewed_checkpoint
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import ContractError, charge
 from researchhelper.engine import ResearchAgent
@@ -14,12 +15,11 @@ from researchhelper.reports import compose
 from researchhelper import argument_support
 
 POLICY = 'reviewed_writing_revision_version'
-SOURCE = ROOT / 'result/acceptance/one-sentence-research-hkjs04kz/task.json'
 
 
 class ReviewedWritingRevisionTests(unittest.TestCase):
     def setUp(self):
-        self.original = SOURCE.read_bytes()
+        self.original = reviewed_checkpoint(for_revision=True)
         self.task = json.loads(self.original)
         self.task.update(status='运行中', **{POLICY: 1})
         self.proposal = copy.deepcopy(self.task['host_result'])
@@ -42,7 +42,7 @@ class ReviewedWritingRevisionTests(unittest.TestCase):
         self.agent._prepare_argument_review = Mock(side_effect=review)
 
     def tearDown(self):
-        self.assertEqual(SOURCE.read_bytes(), self.original)
+        self.assertEqual(reviewed_checkpoint(for_revision=True), self.original)
 
     def run_revision(self):
         return self.agent._revise_reviewed_writing(self.task, self.proposal, ['q1'])
@@ -110,7 +110,7 @@ class ReviewedWritingRevisionTests(unittest.TestCase):
 
     def test_changed_inputs_reject_late_rewrite_without_review(self):
         def changed(task, selected):
-            task['source_records'].pop()
+            task['source_records'].append({'id': 'late_unverified_source'})
             return self.candidate
         self.agent._reason_on_verified_material.side_effect = changed
         self.run_revision()
@@ -133,7 +133,7 @@ class ReviewedWritingRevisionTests(unittest.TestCase):
     def test_new_policy_is_hashed_and_frozen_not_added_to_old_cases(self):
         legacy = dict(self.task); legacy.pop(POLICY)
         self.assertNotEqual(input_fingerprint(legacy), input_fingerprint(self.task))
-        with tempfile.TemporaryDirectory(dir=ROOT / 'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory() as folder:
             agent = ResearchAgent(ResearchArchive(folder), ROOT, offline=True, require_argument_support=True)
             self.addCleanup(agent.close_runtime)
             task = agent.create('解释价格变化', questions=[dict(id='q1', kind='fact', question='解释价格变化',

@@ -4,10 +4,12 @@ import json
 import unittest
 from unittest.mock import patch
 
-from tests import ROOT
 from tests import test_review_basis_aliases as fixtures
+from tests.test_model_input_presentation import retained_index_task
 from researchhelper import argument_support as review
-from researchhelper.contracts import ContractError
+from researchhelper.contracts import ContractError, fingerprint
+from researchhelper.model_presentation import restore
+from researchhelper.planning import input_fingerprint
 
 
 class ReviewSingleNamespaceTests(unittest.TestCase):
@@ -125,16 +127,23 @@ class ReviewSingleNamespaceTests(unittest.TestCase):
             self.assertFalse(diagnostic['submitted_values_retained'])
             self.assertNotIn(str(ref), json.dumps(diagnostic))
 
-    def test_real_failed_macro_view_retains_complete_text_and_all_fact_fields(self):
-        path = ROOT / 'result/acceptance/one-sentence-research-sh2kufwn/task.json'
-        original = path.read_bytes()
-        task = json.loads(original)
-        task['review_basis_presentation_version'] = 1
-        request = review.review_request(task, task['host_result'])
-        view = json.loads(review.review_messages(request, use_reference_units=True)[1]['content'])
-        self.assertEqual(len(view['evidence']), 25)
-        for before, after in zip(request['evidence'], view['evidence']):
+    def test_large_retained_view_preserves_complete_text_and_every_fact_field(self):
+        task = retained_index_task()
+        task.update(argument_reference_format=2, review_basis_presentation_version=1,
+                    analysis_input_presentation_version=2)
+        task['input_hash'] = input_fingerprint(task)
+        original = fingerprint(task)
+        proposal = dict(answers={task['questions'][0]['id']: dict(
+            answer='按本次留存原件核对，完整明细见已引用证据。', refs=[item['id'] for item in task['evidence']])})
+        request = review.review_request(task, proposal)
+        view = restore(json.loads(review.review_messages(request, use_reference_units=True)[1]['content']))
+        self.assertEqual(len(view['evidence']), 300)
+        aliases = review.reference_basis_choices(request)
+        for before, after in zip(request['evidence'], view['evidence'], strict=True):
+            self.assertEqual(aliases[after['id']], 'evidence:' + before['id'])
             for key, value in before.items():
                 if key != 'id':
                     self.assertEqual(after[key], value)
-        self.assertEqual(path.read_bytes(), original)
+        for before, after in zip(request['targets'], view['targets'], strict=True):
+            self.assertEqual(before['text'], ''.join(unit['text'] for unit in after['units']))
+        self.assertEqual(fingerprint(task), original)

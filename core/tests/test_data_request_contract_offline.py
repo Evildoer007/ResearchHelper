@@ -42,10 +42,13 @@ class DataRequestContractTests(unittest.TestCase):
         self.assertEqual({tool["qualified_id_for_lookup_only"] for tool in contract["tools"]}, {
             'ifind.cmd_history_quotation', 'ifind.date_sequence', 'ifind.edb_service', 'ifind.filing_original',
             'ifind.get_thscode', 'ifind.report_query', 'ifind.smart_stock_picking',
-            'official.release_catalog', 'official.release_original',
+            'official.release_catalog', 'official.release_original', 'official.hsi_close_history',
             'tinyshare.cashflow', 'tinyshare.daily', 'tinyshare.daily_basic', 'tinyshare.fund_daily', 'tinyshare.income',
         })
         self.assertNotIn("basic_data_service", [tool["operation"] for tool in contract["tools"]])
+        hang_seng = next(tool for tool in contract['tools'] if tool['operation'] == 'hsi_close_history')
+        self.assertEqual(hang_seng['available_parameter_sets'], [])
+        self.assertIsNone(hang_seng['example'])
 
     def test_every_concrete_example_passes_actual_plan_validator(self):
         for tool in data_request_contract(self.task)["tools"]:

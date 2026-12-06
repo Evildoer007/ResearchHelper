@@ -61,17 +61,16 @@ class MissingAPIContextSelectionTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             schema_module.decode_original_spans(wire, self.schema, (self.task, self.views))
 
-    def test_closed_live_study_offers_only_actual_cell_missing_fields(self):
-        path = ROOT / 'result/acceptance/one-sentence-research-im8psgsm/task.json'
-        original = path.read_bytes()
-        task = json.loads(original); task[POLICY] = 1
-        views = task['reasoning_state']['reading']['bundle']['views']
+    def test_legacy_price_cell_offers_only_its_actual_missing_fields(self):
+        task, views = copy.deepcopy((self.task, self.views))
+        # The earlier PCF contract did not derive fund identity on quote cells.
+        # Inspect the detached schema without adopting either source.
+        task['official_etf_pcf_version'] = 1
         before = copy.deepcopy((task, views))
         schema = schema_module.original_span_output_schema(task, views)
         offered = set().union(*(fields(variant) for variant in self.api_variants(schema)))
         self.assertEqual(offered, {'fund_id', 'share_class', 'valuation_date'})
         self.assertEqual((task, views), before)
-        self.assertEqual(path.read_bytes(), original)
 
     def test_cells_with_different_context_keys_get_distinct_selection_groups(self):
         choice, original = schema_module._original_span_choices(self.task, self.views)

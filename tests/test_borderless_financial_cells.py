@@ -1,60 +1,77 @@
 """Actual retained bytes, new parser projection, no old study resumed/written.
 
-This exercises source/numeric gates offline; it is not an App/model/strategy
-acceptance. Selection values are explicit test fixtures, not autonomous runs.
+The fixture keeps the exact public filing and necessary archived bindings.
+Reading profiles and question assignments below are explicit offline tests.
 """
-import base64
 import copy
-import json
+from functools import lru_cache
 import socket
 import unittest
 from unittest.mock import patch
 
-from tests import ROOT
+from tests.test_borderless_pdf_coordinates import load_brokerage_original
 from researchhelper.analyzer import ResearchAnalyzer
 from researchhelper.contracts import ContractError, evidence_requirements, fingerprint
 from researchhelper.evidence import candidate_evidence, _record_current_original
 from researchhelper.financial_sources import (expand_financial_value_references,
-    financial_table_candidates, validate_financial_metric_number)
+    validate_financial_metric_number)
 from researchhelper.material_parser import MaterialParser, verified_material
 from researchhelper.output_schema import (decode_financial_references,
     financial_reference_output_schema, financial_reference_prompt)
+from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import evidence_contract, source_views, validate_model_specs
 from researchhelper.source_reader import binding, read, validate_read_specs
 
-RETAINED = ROOT / 'result/acceptance/autonomous-data-phase-yd63l1kn/task.json'
+@lru_cache(maxsize=2)
+def _parsed_brokerage_material(extract_version):
+    task, original = load_brokerage_original()
+    material = next(record['snapshot']['material'] for record in task['source_records']
+                    if record['operation'] == 'filing_original')
+    parsed = MaterialParser().parse(material['name'], original, extract_version=extract_version)
+    assert parsed['status'] == '已解析', parsed.get('parse_runtime')
+    parsed['original_base64'] = material['original_base64']
+    return parsed
+
+
+def brokerage_financial_task(extract_version):
+    """Replay an extraction against actual bytes inside the closed fixture copy."""
+    task, original = load_brokerage_original()
+    record = next(source for source in task['source_records'] if source['operation'] == 'filing_original')
+    # The saved retrieval started with a name. Declare its verified issuer for
+    # this fixture so the maintained directory validator can replay the request.
+    task['objects'] = [record['directory']['issuer']]
+    material = copy.deepcopy(_parsed_brokerage_material(extract_version))
+    record['snapshot']['material'] = material
+    record['hash'] = record['snapshot_hash'] = fingerprint(record['snapshot'])
+    # Update the copied receipt for this fixture-only parser comparison.
+    event = task['ledger']['dispatches'][record['acquisition']['dispatch_index']]
+    _record_current_original(task, record, event)
+    analysis = copy.deepcopy(task['questions'][0])
+    analysis.update(id='q2', question='核对合并营业收入、表内净利润和经营活动现金流量净额并比较利润率和现金覆盖。',
+        evidence_needs=['合并利润表的营业收入和净利润', '合并现金流量表的经营活动现金流量净额'],
+        method_needs=['net_profit_margin_v1', 'operating_cash_profit_ratio_v1'])
+    task['questions'].append(analysis)
+    task['input_hash'] = input_fingerprint(task)
+    return task, record, original
 
 
 class BorderlessFinancialCellsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original = RETAINED.read_bytes()
-        cls.task = json.loads(cls.original)
-        cls.record = next(s for s in cls.task['source_records'] if s['operation'] == 'filing_original')
-        cls.old_material = copy.deepcopy(cls.record['snapshot']['material'])
-        cls.payload = base64.b64decode(cls.old_material['original_base64'], validate=True)
-        cls.material = MaterialParser().parse(cls.old_material['name'], cls.payload)
-        assert cls.material['status'] == '已解析', cls.material.get('parse_runtime')
-        cls.material['original_base64'] = cls.old_material['original_base64']
-        cls.record['snapshot']['material'] = cls.material
-        digest = fingerprint(cls.record['snapshot'])
-        cls.record['hash'] = cls.record['snapshot_hash'] = digest
-        # A clearly synthetic acquisition fixture for the new parsed snapshot.
-        # Never save it, resume this study or count it as a new live download.
-        # Actual live acceptance must obtain a fresh source and receipt.
-        event = cls.task['ledger']['dispatches'][cls.record['acquisition']['dispatch_index']]
-        _record_current_original(cls.task, cls.record, event)
-        request = dict(artifact_id=cls.record['id'], snapshot_hash=digest,
+        cls.task, cls.record, cls.payload = brokerage_financial_task('pdf-tables-3')
+        for policy in ('financial_need_map_version', 'financial_observation_reference_version',
+                       'financial_question_owner_version'):
+            cls.task.pop(policy, None)
+        cls.task['input_hash'] = input_fingerprint(cls.task)
+        cls.material = cls.record['snapshot']['material']
+        cls.old_material = _parsed_brokerage_material('pdf-tables-2')
+        request = dict(artifact_id=cls.record['id'], snapshot_hash=cls.record['snapshot_hash'],
             queries=['营业收入','净利润','经营活动产生的现金流量净额','企业会计准则','合并范围'],
             parts=[], reason='新解析版本的独立离线位置检查', question_ids=[q['id'] for q in cls.task['questions']])
         cls.bundle = read(cls.task, [request], binding(cls.task), [cls.record['id']], reader_version=3)
         cls.views = cls.bundle['views']
         cls.contract = evidence_contract(cls.task, cls.views)
         cls.schema = financial_reference_output_schema(cls.task, cls.views)
-
-    @classmethod
-    def tearDownClass(cls):
-        assert RETAINED.read_bytes() == cls.original
 
     def setUp(self):
         guard = patch.object(socket.socket, 'connect', side_effect=AssertionError('No network'))

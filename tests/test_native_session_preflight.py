@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 import tempfile
-from unittest.mock import Mock,patch
+from unittest.mock import Mock, call, patch
 
 from tests.accept_native_app_report_flow import ActualNativeApp,NativeSessionUnavailable
 
@@ -55,6 +55,18 @@ class NativeSessionPreflightTests(unittest.TestCase):
             self.assertEqual(app.control('session'),{'interactive_console':False})
         self.assertEqual(command.call_args.args[0],['/unused/controller','session'])
 
+    def test_listener_timeout_still_tracks_owned_backend_processes(self):
+        app = ActualNativeApp(Path('/unused'), {}, {})
+        app.process = SimpleNamespace(pid=123)
+        module = 'tests.accept_native_app_report_flow'
+        with (patch(module+'.subprocess.check_output', return_value='123 1\n124 123\n125 124\n900 1\n'),
+              patch(module+'.subprocess.run', return_value=SimpleNamespace(stdout='')),
+              patch(module+'.time.monotonic', side_effect=[0, 1, 21]),
+              patch(module+'.time.sleep')):
+            with self.assertRaisesRegex(RuntimeError, 'packaged backend loopback listener'):
+                app.backend_url()
+        self.assertEqual(app.owned_backend_pids, {124, 125})
+
 
     def test_native_export_refuses_to_overwrite_existing_evidence(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -66,48 +78,69 @@ class NativeSessionPreflightTests(unittest.TestCase):
             app.control.assert_not_called()
             self.assertEqual(target.read_text(),'original frozen evidence')
 
-    def test_native_export_never_saves_to_unconfirmed_directory(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary)
-            app = ActualNativeApp(output, {}, {})
-            app.press = Mock(); app.wait_control = Mock(); app.observe = Mock()
-            state = {'items': [{'id': 'PathTextField', 'value': str(output.resolve())},
-                               {'id': 'where popup', 'value': 'different-directory'}]}
-            app.control = Mock(side_effect=lambda command, *args: state if command == 'snapshot' else {'ok': True})
-            ticks = iter(index * .25 for index in range(200))
-            with patch('tests.accept_native_app_report_flow.time.monotonic', side_effect=lambda: next(ticks)), \
-                 patch('tests.accept_native_app_report_flow.time.sleep'):
-                with self.assertRaisesRegex(RuntimeError, 'did not reach the private acceptance folder'):
-                    app.export_report('native', 'frozen report')
-            self.assertFalse(any(call.args[:2] == ('set', 'saveAsNameTextField') for call in app.control.call_args_list))
-            self.assertFalse(any(call.args == ('OKButton',) for call in app.press.call_args_list))
-            self.assertFalse((output / 'native-export.html').exists())
+    def isolated_export_app(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        output = Path(folder.name).resolve()
+        downloads = output / 'private-preferences' / 'Downloads'
+        downloads.mkdir(parents=True)
+        app = ActualNativeApp(output, {}, {})
+        app.press = Mock()
+        app.control = Mock()
+        app.observe = Mock()
+        return app, downloads
 
-    def test_native_export_rejects_path_input_that_did_not_change(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            app = ActualNativeApp(Path(temporary), {}, {})
-            app.press = Mock(); app.wait_control = Mock(); app.observe = Mock()
-            state = {'items': [{'id': 'PathTextField', 'value': '/unrelated-history'}]}
-            app.control = Mock(side_effect=lambda command, *args: state if command == 'snapshot' else {'ok': True})
-            with self.assertRaisesRegex(RuntimeError, 'did not retain the private directory'):
+    def assert_location_rejected(self, app, downloads, items):
+        panel = {'items': items}
+        app.wait_control = Mock(return_value=panel)
+        app.control.return_value = panel
+        with patch('tests.accept_native_app_report_flow.time.monotonic', side_effect=[0, 1, 6]), \
+             patch('tests.accept_native_app_report_flow.time.sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'did not show the private Downloads marker'):
                 app.export_report('native', 'frozen report')
-            self.assertFalse(any(call.args == ('native-folder-confirm',) for call in app.control.call_args_list))
-            self.assertFalse(any(call.args == ('OKButton',) for call in app.press.call_args_list))
+        app.wait_control.assert_called_once_with('saveAsNameTextField')
+        self.assertEqual(app.control.call_args_list, [call('activate'), call('snapshot')])
+        self.assertFalse((app.output / 'native-export.html').exists())
+        self.assertEqual(list(downloads.iterdir()), [])
+
+    def test_native_export_never_saves_to_unconfirmed_directory(self):
+        app, downloads = self.isolated_export_app()
+        self.assert_location_rejected(app, downloads, [
+            {'id': 'where popup', 'value': 'Documents'},
+            {'id': 'AXRow', 'title': app.downloads_marker},
+        ])
+
+    def test_downloads_name_alone_cannot_identify_private_directory(self):
+        app, downloads = self.isolated_export_app()
+        self.assert_location_rejected(app, downloads, [{'id': 'where popup', 'value': downloads.name}])
 
     def test_native_export_does_not_accept_an_open_path_sheet_as_a_location(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary)
-            app = ActualNativeApp(output, {}, {})
-            app.press = Mock(); app.wait_control = Mock(); app.observe = Mock()
-            state = {'items': [{'id': 'PathTextField', 'value': str(output.resolve())},
-                               {'id': 'where popup', 'value': output.name}, {'id': 'GoToWindow'}]}
-            app.control = Mock(side_effect=lambda command, *args: state if command == 'snapshot' else {'ok': True})
-            ticks = iter(index * .25 for index in range(200))
-            with patch('tests.accept_native_app_report_flow.time.monotonic', side_effect=lambda: next(ticks)), \
-                 patch('tests.accept_native_app_report_flow.time.sleep'):
-                with self.assertRaisesRegex(RuntimeError, 'did not reach the private acceptance folder'):
+        app, downloads = self.isolated_export_app()
+        self.assert_location_rejected(app, downloads, [
+            {'id': 'where popup', 'value': downloads.name},
+            {'id': 'AXRow', 'title': app.downloads_marker},
+            {'id': 'GoToWindow'},
+        ])
+
+    def test_native_export_rechecks_location_before_pressing_save(self):
+        for change in ('folder', 'marker', 'open sheet'):
+            with self.subTest(change=change):
+                app, downloads = self.isolated_export_app()
+                folder = {'id': 'where popup', 'value': downloads.name}
+                marker = {'id': 'AXRow', 'title': app.downloads_marker}
+                changed = {
+                    'folder': [{'id': 'where popup', 'value': 'Documents'}, marker],
+                    'marker': [folder],
+                    'open sheet': [folder, marker, {'id': 'GoToWindow'}],
+                }[change]
+                changed.append({'id': 'saveAsNameTextField', 'value': 'native-export.html'})
+                app.wait_control = Mock(side_effect=[{'items': [folder, marker]}, {'items': changed}])
+                with self.assertRaisesRegex(RuntimeError, 'changed away from the verified private Downloads'):
                     app.export_report('native', 'frozen report')
-            self.assertFalse(any(call.args == ('OKButton',) for call in app.press.call_args_list))
+                self.assertEqual(app.wait_control.call_args_list, [call('saveAsNameTextField'), call('OKButton')])
+                self.assertEqual(app.control.call_args_list, [call('activate')])
+                self.assertFalse((app.output / 'native-export.html').exists())
+                self.assertEqual(list(downloads.iterdir()), [])
 
 
 if __name__=='__main__':unittest.main()

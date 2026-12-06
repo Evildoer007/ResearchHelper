@@ -25,6 +25,7 @@ from .index_sources import (DRAFT_WEIGHT_POLICY, DRAFT_WEIGHT_REFRESH_VERSION, D
 from .market_series import (VALUATION_HISTORY_MONTHS, VALUATION_HISTORY_POLICY, VALUATION_HISTORY_VERSION,
                             valuation_attribution_enabled, valuation_attribution_points, valuation_history_sample,
                             valuation_history_scope)
+from .stock_quality import BASIS as STOCK_QUALITY_PERIOD_BASIS
 from .tinyshare_sources import analysis_field
 
 VERSION = 2
@@ -49,6 +50,8 @@ VALUATION_SCENARIO = 'pe_earnings_reference_scenario'
 RETAIL_CONTRIBUTION = 'nbs_retail_contribution_v1'
 YIELD_BASIS_POINTS = 'yield_basis_points_v1'
 YIELD_CURVE_SHIFT = 'yield_curve_shift_v1'
+EVENT_MARKET_SPREAD = 'event_market_spread'
+EVENT_SPREAD_INPUTS = ('标的基期收盘', '标的本期收盘', '基准基期收盘', '基准本期收盘')
 PE_ATTRIBUTION_METHODS = {PE_MULTIPLE_EFFECT: '估值倍数', PE_EARNINGS_EFFECT: '隐含滚动盈利'}
 _PE_ATTRIBUTION_FIELDS = ('start_price', 'end_price', 'start_pe', 'end_pe')
 _PE_ATTRIBUTION_BASIS = ('按同日收盘价除以PE(TTM)得到隐含滚动盈利。rE为隐含盈利变化率，rM为倍数变化率，'
@@ -139,17 +142,17 @@ def registered_methods(task=None):
             if optional.get(name, True)]
 
 
-def _display_result(result):
-    """Two decimals normally; retain a visible sign for small nonzero results."""
+def format_calculation_value(result, *, places=2):
+    """Round a finite Decimal for display while keeping any nonzero sign."""
     if not result:
-        return '0.00'
+        return format(0, f'.{places}f')
     with localcontext() as context:
         context.prec = max(40, len(result.as_tuple().digits) + max(0, result.adjusted()) + 8)
-        digits = 2
-        rounded = result.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        digits = places
+        rounded = result.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
         if not rounded:
             if result.copy_abs() >= Decimal('0.000001'):
-                digits = max(2, 2 - result.adjusted())
+                digits = 2 - result.adjusted()
                 rounded = result.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
             else:
                 rounded = result.quantize(Decimal(1).scaleb(result.adjusted()-2), rounding=ROUND_HALF_UP)
@@ -157,10 +160,10 @@ def _display_result(result):
                 mantissa = format(rounded.scaleb(-exponent), 'f').rstrip('0').rstrip('.')
                 return mantissa + 'e' + str(exponent)
         shown = format(rounded, 'f')
-        return shown.rstrip('0').rstrip('.') if digits > 2 else shown
+        return shown.rstrip('0').rstrip('.') if digits > places else shown
 
 
-def execute(method, values):
+def execute(method, values, *, replay_legacy_change=False):
     definition=METHODS.get(method)
     if definition is None or not isinstance(values,dict) or set(values)!=set(definition['fields']):
         raise ContractError('草稿算术方法或输入未登记')
@@ -168,7 +171,7 @@ def execute(method, values):
         params = dict(_DAILY_PREMIUM['parameters'], valuation_date=values['valuation_date'])
         result = calculate(method, {role: values[role] for role in ('price', 'nav')}, params)['value']
         exact = Decimal(str(result))
-        display = _display_result(exact)
+        display = format_calculation_value(exact)
         if Decimal('0.0001') <= abs(exact) < Decimal('0.1'):
             display = format(exact.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP), 'f')
         return dict(value=result, exact=str(exact), display=display)
@@ -236,7 +239,7 @@ def execute(method, values):
                 if any(not item.is_finite() or not 0 <= item <= Decimal('1e14') for item in amounts):
                     raise ValueError
                 result = sum(amounts, Decimal('0'))/len(amounts)
-                return dict(value=float(result), exact=str(result), display=_display_result(result))
+                return dict(value=float(result), exact=str(result), display=format_calculation_value(result))
         if method == WEIGHT_TOTAL_METHOD:
             weights = values['weights']
             if (not isinstance(weights, list) or not 1 <= len(weights) <= 1000
@@ -269,7 +272,7 @@ def execute(method, values):
             elif method=='raw_change_v1':
                 if a<=0:raise ValueError
                 # Subtract first so nearly equal inputs do not lose their change.
-                result=(b-a)/a*100
+                result = (b / a - 1) * 100 if replay_legacy_change else (b - a) / a * 100
             elif method in ('raw_difference_v1','raw_percentage_points_v1'):result=b-a
             elif method == YIELD_BASIS_POINTS:
                 result = (b - a)*100
@@ -291,7 +294,7 @@ def execute(method, values):
             numeric = float(result)
             if not result.is_finite() or not math.isfinite(numeric) or result and numeric == 0:
                 raise ValueError
-            return dict(value=numeric,exact=str(result),display=_display_result(result))
+            return dict(value=numeric,exact=str(result),display=format_calculation_value(result))
     except (ValueError,DecimalException,OverflowError):
         raise ContractError('该组原值不适用此项算术，保留原值及其他结果') from None
 
@@ -701,10 +704,13 @@ def interpretation_context(task, facts):
         'sovereign_yield_scope':'中债国债到期收益率是该期限的利率基准，不是债券价格或持有回报。'
             '用实际观测日和同期限读数描述变化。宏观序列标注统计所属期，若要判断市场对发布的反应，须另核对发布时间和当时预期。',
     }
+    financial_period_bases = ('请求D报告期', '报告期未明确', '公告原文报告期间', '来源end_date报告期',
+                              STOCK_QUALITY_PERIOD_BASIS)
     selected=defaultdict(list)
     for code,rows in grouped.items():
         fields={analysis_field(row) for row in rows}
-        if any(row.get('period_basis') for row in rows):selected['financial_period_scope'].append(code)
+        if any(row.get('period_basis') in financial_period_bases for row in rows):
+            selected['financial_period_scope'].append(code)
         if 'ths_revenue_stock' in fields and fields & {'ths_np_stock','ths_np_atoopc_stock'}:
             selected['profit_attribution'].append(code)
         if {'ths_revenue_stock','ths_operating_cost_stock'}<=fields:
@@ -728,7 +734,7 @@ def interpretation_context(task, facts):
                for key in definitions if selected[key]],financial_approval=False,delivery_blocking=False)
 
 
-def formula_mathml(method, *, labels=None):
+def formula_mathml(method, *, labels=None, residual=False, comparison_kind=None):
     bodies={
         'raw_change_v1':'<mrow><mo>(</mo><mfrac><mi>b</mi><mi>a</mi></mfrac><mo>−</mo><mn>1</mn><mo>)</mo><mo>×</mo><mn>100</mn></mrow>',
         'raw_difference_v1':'<mrow><mi>b</mi><mo>−</mo><mi>a</mi></mrow>',
@@ -762,6 +768,13 @@ def formula_mathml(method, *, labels=None):
                           f'<mn>1</mn><mo>+</mo><mfrac><msub><mi>r</mi><mi>{other}</mi></msub><mn>2</mn></mfrac>'
                           '<mo>)</mo></mrow>')
     body = bodies.get(method)
+    if method == 'raw_percentage_points_v1' and comparison_kind == EVENT_MARKET_SPREAD:
+        # The registered difference operates on two returns derived from four closes.
+        body = ('<mrow><mo>(</mo><mfrac><mi>b</mi><mi>a</mi></mfrac><mo>−</mo>'
+                '<mfrac><mi>d</mi><mi>c</mi></mfrac><mo>)</mo><mo>×</mo><mn>100</mn></mrow>')
+        labels = dict(zip('abcd', EVENT_SPREAD_INPUTS, strict=True))
+    if method == RETAIL_CONTRIBUTION and residual:
+        body = '<mrow><mtext>社零总同比</mtext><mo>−</mo><mtext>非汽车同比贡献</mtext></mrow>'
     if not body:
         return ''
     if labels is None and method in GROSS_BRIDGE_METHODS:
@@ -776,14 +789,38 @@ def formula_mathml(method, *, labels=None):
 def _closing_request_windows(task, records):
     """Use only the registered, non-filled daily quote requests."""
     from .evidence import validate_market_request
+    from .event_market import policy_price_queries, record_matches_price_scope
+    from .hkex_quotes import OPERATION as HKEX_CLOSE, close_windows as hk_windows
+    from .mainland_quotes import DAILY_OPERATIONS, close_windows as mainland_windows, official_window_matches
+    from .market_calendar import hk_dated_close_scope
 
+    dated = hk_dated_close_scope(task)
+    listed = hk_windows(task)
+    domestic = mainland_windows(task)
     windows = {}
+    event_queries = policy_price_queries(task)
     for record in records:
         source, operation = record.get('source'), record.get('operation')
+        if dated and record_matches_price_scope(record, dated):
+            windows[record['id']] = (_day(dated['start']), _day(dated['end']), set(dated['codes']))
+            continue
+        if (source, operation) == ('official', HKEX_CLOSE):
+            if any(scope['question_id'] in record.get('question_ids', ()) and record_matches_price_scope(record, scope)
+                   for scope in listed):
+                day = _day(record['parameters']['day'])
+                windows[record['id']] = (day, day, set(record['parameters']['codes']))
+            continue
+        if source == 'official' and operation in DAILY_OPERATIONS:
+            if scopes := official_window_matches(record, domestic):
+                windows[record['id']] = (_day(min(scope['start'] for scope in scopes)),
+                                          _day(max(scope['end'] for scope in scopes)), {scopes[0]['code']})
+            continue
         if (source, operation) not in (('ifind', 'cmd_history_quotation'),
                                        ('tinyshare', 'daily'), ('tinyshare', 'fund_daily')):
             continue
         params = record.get('parameters')
+        if source == 'ifind' and params in event_queries:
+            continue  # These windows have their own narrower event/session coverage contract.
         try:
             start, end = validate_market_request(task, source, operation, params, require_identity=False)
         except (ContractError, KeyError, TypeError, ValueError):
@@ -837,7 +874,8 @@ def _interval_close_rows(dated, code, start, end, questions, records, windows, *
         if len({_value_key(row) for row in candidates}) > 1:
             conflicts.add(day)
         else:
-            selected[day] = candidates[0]
+            selected[day] = next((row for row in candidates if row.get('mainland_close_window')
+                                  and row['source'] == 'ifind'), candidates[0])
     return selected, conflicts
 
 
@@ -948,7 +986,11 @@ def analyze(task, facts, *, calendars=None, stock_pairs=None, valuation_scope=No
     from .draft_sources import (financial_refresh_enabled, latest_market_refresh_enabled, local_sources_only,
                                 validate_stated_source)
     from .economic_sources import _economic_query_links, _period_number, economic_comparison_windows
-    from .market_calendar import (QUOTE_ENDPOINT_POLICY, close_return_previous_session, quote_interval_enabled,
+    from .event_market import FOLLOW_THROUGH_RETURN, TREND_RETURN, event_arguments_enabled, price_trend_rows, price_trend_scopes
+    from .hkex_quotes import close_windows as hk_windows, window_sessions as hk_window_sessions
+    from .mainland_quotes import (close_windows as mainland_windows, window_close_unit,
+                                  window_sessions as mainland_window_sessions)
+    from .market_calendar import (HK_DATED_CLOSE_VERSION, QUOTE_ENDPOINT_POLICY, close_return_previous_session, quote_interval_enabled,
                                   retained_calendars, stated_close_intervals, stated_close_pairs,
                                   stated_close_returns, stated_daily_nav_premiums, verified_session_window)
     from .market_series import nav_request_window, nav_source_scope_enabled, stated_nav_intervals
@@ -958,9 +1000,13 @@ def analyze(task, facts, *, calendars=None, stock_pairs=None, valuation_scope=No
     refresh_financial = financial_refresh_enabled(task)
     reuse_retained = task.get('run_mode') == 'local_draft' or local_sources_only(task)
     stated = stated_close_intervals(task)
+    listed_windows = {(code, _day(scope['start']), _day(scope['end'])) for scope in hk_windows(task)
+                      for code in scope['codes']}
+    domestic_windows = {(scope['code'], _day(scope['start']), _day(scope['end'])) for scope in mainland_windows(task)}
     nav_intervals = stated_nav_intervals(task)
+    trend_scopes = price_trend_scopes(task)
     if calendars is None:
-        calendars = retained_calendars(task) if quote_windows or stated else []
+        calendars = retained_calendars(task) if quote_windows or stated or trend_scopes else []
     return_scopes = stated_close_returns(task)
     return_pairs = {(code, day): close_return_previous_session(code, day, calendars)
                     for code, day, _ in return_scopes}
@@ -1155,9 +1201,16 @@ def analyze(task, facts, *, calendars=None, stock_pairs=None, valuation_scope=No
                                          condition='同一交易日两只ETF的人民币成交额之比。')
 
     from .event_market import INDEX_NAMES as EVENT_INDEX_NAMES, PERIOD_BASIS as EVENT_PERIOD_BASIS
-    from .event_market import event_reading_enabled, market_scopes, matched_sessions, verified_event_sessions_enabled
+    from .event_market import (event_reading_enabled, market_scopes, matched_sessions, named_event_benchmarks,
+                               verified_event_sessions_enabled)
 
     event_scopes = market_scopes(task)
+    requested_benchmarks = named_event_benchmarks(task) if event_scopes else []
+    explicitly_paired = {frozenset(pair) for pair in requested_benchmarks}
+    event_venues = {code: 'mainland' if market == 'mainland' else 'hong_kong'
+                    for market, scope in event_scopes.items() for code in scope['codes']}
+    verified_event_returns = {}
+    first_event_closes = {}
     for market, scope in event_scopes.items():
         event_pairs = matched_sessions(scope, facts, task=task)
         approximate = (matched_sessions(scope, facts) if verified_event_sessions_enabled(task) else {})
@@ -1169,7 +1222,8 @@ def analyze(task, facts, *, calendars=None, stock_pairs=None, valuation_scope=No
                          dict(a=a['raw_value'], b=b['raw_value']), before+'至'+after)
             if change:
                 change.update(comparison_kind='event_observed_return', window_start=before, window_end=after,
-                              condition='按两端实际收盘点位计算区间变化。')
+                              condition=('按两端实际收盘点位计算区间变化。' if a['unit'] == '点'
+                                         else '按两端未复权收盘价计算区间涨跌幅，不含分红。'))
         event_changes = {}
         for code, (before, after, days) in event_pairs.items():
             a, b = days[before], days[after]
@@ -1177,8 +1231,12 @@ def analyze(task, facts, *, calendars=None, stock_pairs=None, valuation_scope=No
                          dict(a=a['raw_value'], b=b['raw_value']), before+'至'+after)
             if change:
                 change.update(comparison_kind='event_close_return', window_start=before, window_end=after,
-                              condition='用当地相邻交易日的价格指数收盘值计算，窗口内的信息共同作用。')
+                              condition=('用当地相邻交易日的价格指数收盘值计算，窗口内的信息共同作用。'
+                                         if a['unit'] == '点' else
+                                         '以当地相邻交易日的未复权收盘价计算价格涨跌幅，不含分红。'))
                 event_changes[code] = change
+                first_event_closes[code] = b
+        verified_event_returns.update(event_changes)
         if market == 'mainland':
             sector_code, sector_label, benchmarks, venue = '399975.SZ', '券商指数', ('000300.SH', '000001.SH'), '境内'
         elif event_reading_enabled(task):
@@ -1189,7 +1247,8 @@ def analyze(task, facts, *, calendars=None, stock_pairs=None, valuation_scope=No
             continue
         for benchmark_code in benchmarks:
             benchmark = event_changes.get(benchmark_code)
-            if not benchmark or sector['period'] != benchmark['period']:
+            if (not benchmark or sector['period'] != benchmark['period']
+                    or frozenset((sector_code, benchmark_code)) in explicitly_paired):
                 continue
             refs = [*sector['data_refs'], *benchmark['data_refs']]
             cells = {row['id']: row for row in facts if row['id'] in refs}
@@ -1197,8 +1256,58 @@ def analyze(task, facts, *, calendars=None, stock_pairs=None, valuation_scope=No
             spread = add('raw_percentage_points_v1', title, [cells[ref] for ref in refs],
                          dict(a=benchmark['exact'], b=sector['exact']), sector['period'])
             if spread:
-                spread.update(comparison_kind='event_market_spread', benchmark_code=benchmark_code,
+                spread.update(comparison_kind=EVENT_MARKET_SPREAD, benchmark_code=benchmark_code,
                               condition=f'同一交易日期区间内两只{venue}价格指数的收盘涨跌幅之差。')
+
+    if requested_benchmarks:
+        retained_cells = {row['id']: row for row in facts}
+        for code, benchmark_code in requested_benchmarks:
+            target, benchmark = (verified_event_returns.get(item) for item in (code, benchmark_code))
+            if (not target or not benchmark or target['period'] != benchmark['period']
+                    or event_venues[code] != event_venues[benchmark_code]):
+                continue
+            cells = [retained_cells[key] for key in (*target['data_refs'], *benchmark['data_refs'])]
+            venue_currency = 'CNY' if event_venues[code] == 'mainland' else 'HKD'
+            currencies = {'CNY' if row.get('currency') == 'RMB' else row.get('currency') or venue_currency
+                          for row in cells}
+            if len(currencies) != 1:
+                continue
+            title = EVENT_INDEX_NAMES.get(code, code) + '相对' + EVENT_INDEX_NAMES.get(benchmark_code, benchmark_code) + '的同窗表现'
+            if spread := add('raw_percentage_points_v1', title, cells,
+                             dict(a=benchmark['exact'], b=target['exact']), target['period']):
+                spread.update(comparison_kind=EVENT_MARKET_SPREAD, benchmark_code=benchmark_code, requested_benchmark=True,
+                              condition='同一市场、同一交易日期区间和计价币种下，标的收盘涨跌幅减去指定基准收盘涨跌幅。')
+
+    for scope in trend_scopes:
+        for entry in price_trend_rows(scope, facts, calendars).values():
+            rows = entry['rows']
+            if len(rows) < 2:
+                continue
+            first, last = rows[0], rows[-1]
+            start, end = first['period'], last['period']
+            change = add('raw_change_v1', first['object_label']+'区间收盘涨跌幅', [first, last],
+                         dict(a=first['raw_value'], b=last['raw_value']), start+'至'+end)
+            if change:
+                change.update(comparison_kind=TREND_RETURN, window_start=start, window_end=end,
+                              trend_key=scope['key'], complete_window=entry['complete'],
+                              series_refs=[row['id'] for row in rows],
+                              condition=('按同一来源的价格指数两端收盘点位计算。' if first['unit'] == '点' else
+                                         '按同一来源的未复权收盘价计算价格涨跌幅，不含分红。'))
+            if not event_arguments_enabled(task) or not change or not entry['complete']:
+                continue
+            event_close = first_event_closes.get(first['code'])
+            if not event_close or not start < event_close['period'] < end:
+                continue
+            anchor = next((row for row in rows if row['period'] == event_close['period']), None)
+            if (not anchor or not anchor.get('series_basis') or anchor['series_basis'] != event_close.get('series_basis')
+                    or anchor['unit'] != event_close['unit'] or anchor.get('currency') != event_close.get('currency')
+                    or Decimal(anchor['raw_value']) != Decimal(event_close['raw_value'])):
+                continue
+            follow_through = add('raw_change_v1', first['object_label']+'首日收盘后涨跌幅', [anchor, last],
+                dict(a=anchor['raw_value'], b=last['raw_value']), anchor['period']+'至'+end)
+            if follow_through:
+                follow_through.update(comparison_kind=FOLLOW_THROUGH_RETURN, trend_key=scope['key'],
+                    window_start=anchor['period'], window_end=end, condition='以议息后首日收盘为基期，对比同口径区间末收盘。')
 
     from .treasury_rates import FIELD as H15_FIELD, selected_pairs as h15_pairs
 
@@ -1259,9 +1368,18 @@ def analyze(task, facts, *, calendars=None, stock_pairs=None, valuation_scope=No
                 period(ordered[0],ordered[-1]), unit=='原始单位待核对'))
 
     def calendar_window(code, start, end):
-        key = (code.rsplit('.',1)[-1],start,end)
+        if code.endswith('.HK') and task.get(QUOTE_ENDPOINT_POLICY) == HK_DATED_CLOSE_VERSION:
+            code = code.zfill(8)
+        domestic_scope = (code, start, end) in domestic_windows
+        listed_scope = (code, start, end) in listed_windows
+        key = (code.rsplit('.',1)[-1],start,end,domestic_scope,listed_scope)
         if key not in interval_sessions:
-            interval_sessions[key] = verified_session_window(code, start, end, calendars)
+            if listed_scope:
+                interval_sessions[key] = hk_window_sessions(task, code, start, end, calendars)
+            elif domestic_scope:
+                interval_sessions[key] = mainland_window_sessions(task, code, start, end, calendars)
+            else:
+                interval_sessions[key] = verified_session_window(code, start, end, calendars)
         return interval_sessions[key]
 
     def record_gap(code, start, end, missing, **details):
@@ -1404,8 +1522,9 @@ def analyze(task, facts, *, calendars=None, stock_pairs=None, valuation_scope=No
         field = analysis_field(row)
         if field == H15_FIELD:
             continue  # H.15 percent levels have their own release-aligned basis-point arithmetic.
-        if field == 'close' and row.get('period_basis') in EVENT_PERIOD_BASIS.values():
-            continue  # Use only the release-aligned price pairs for event arithmetic.
+        if (field == 'close' and not row.get('hk_close_window')
+                and (row.get('period_basis') in EVENT_PERIOD_BASIS.values() or row.get('event_trend_keys'))):
+            continue  # Event-study returns use the independently registered windows above.
         if field in FINANCIAL and row.get('period_basis') == '报告期未明确':
             key = (row['code'], field)
             if key not in unresolved:
@@ -1417,7 +1536,8 @@ def analyze(task, facts, *, calendars=None, stock_pairs=None, valuation_scope=No
         if (field in FINANCIAL or field in {'close', PEER_ADJUSTED_PROFIT, *PEER_CASH_COMPONENTS.values(), *NAV_FIELDS}
                 or field=='value' and row.get('artifact_id') in economic
                 and row.get('unit')=='%' and row.get('axis_role','time')=='time'):
-            series[(row['code'],field,row['unit'],row.get('series_basis',''))].append(row)
+            close_unit = window_close_unit(row)
+            series[(row['code'],field,close_unit or row['unit'],None if close_unit else row.get('series_basis',''))].append(row)
         if field in FINANCIAL:
             periods[(row['code'],row['period'],row['unit'],row.get('series_basis',''))].append(row)
     paired_notes = defaultdict(list)

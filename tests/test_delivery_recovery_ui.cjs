@@ -13,6 +13,11 @@ const source = fs.readFileSync(frontend+'workspace.js','utf8');
 const start = source.indexOf('const taskActionLabels='), end = source.indexOf('function caseButtons()',start);
 assert.ok(start>=0&&end>start);
 vm.runInNewContext(source.slice(start,end),sandbox);
+const ifindStart=source.indexOf('function ifindDispatchRejection('),ifindEnd=source.indexOf('function ledgerView(',ifindStart);
+assert.ok(ifindStart>=0&&ifindEnd>ifindStart);
+const authorizationUI={apiMode:true,boot:{authentication:true,role:'admin'},esc:String,
+  fetch(){throw Error('Offline authorization presentation may not make requests')}};
+vm.runInNewContext(source.slice(ifindStart,ifindEnd),authorizationUI);
 const data = sandbox.window.RHResearchData;
 const report = sandbox.window.RHDeskViews.report;
 const task = changes=>({id:'fixture',version:2,...changes});
@@ -26,16 +31,16 @@ test('Chat recovery and the task menu use the currently selected task',()=>{
   const interrupted = task({status:'失败',can_finish_from_data:true});
   const menu=record=>{
     sandbox.selected=record;sandbox.tasks=[record];
-    return Array.from(sandbox.chatTaskMenuItems(record.id),([name])=>name);
+    return Array.from(sandbox.taskMenuItems(record.id),([name])=>name);
   };
   assert.deepEqual(controls(action(running)),[]);
   assert.deepEqual(menu(running),['backup']);
   assert.deepEqual(controls(action(interrupted)),['finish-draft']);
   assert.deepEqual(menu(interrupted),['finish-draft','resume','backup']);
-  assert.deepEqual(Array.from(sandbox.chatTaskMenuItems('other')),[]);
+  assert.deepEqual(Array.from(sandbox.taskMenuItems('other')),[]);
   sandbox.artifactsOpen=true;
   try {
-    assert.deepEqual(menu(interrupted),[]);
+    assert.deepEqual(menu(interrupted),['backup']);
     assert.deepEqual(controls(sandbox.contextTaskActions(running)),['cancel','backup']);
   }
   finally { sandbox.artifactsOpen=false;sandbox.selected=null;sandbox.tasks=[]; }
@@ -110,4 +115,40 @@ test('standalone HTML has no service-only recovery control',()=>{
     assert.equal(action(record),'');
     assert.deepEqual(controls(report(record,{...ctx,apiMode:false})),['chat']);
   } finally { sandbox.apiMode=true; }
+});
+
+const ifind401={kind:'data_requests',source:'ifind',batch:2,operation:'report_query',
+  status:'HTTP请求未通过',http_status:401,supplier_rejection_category:'authentication_failed'};
+const ifindResult=(dispatches,status='部分完成')=>task({batch:2,status,ledger:{dispatches}});
+
+test('iFinD HTTP 401 has a specific trace and role-appropriate recovery in Chat',()=>{
+  const record=ifindResult([ifind401]),before=JSON.stringify(record);
+  assert.match(authorizationUI.callHistory(record),/iFinD认证未通过/);
+  assert.match(authorizationUI.ifindAuthGuidance(record),/设置的「数据接口」更新令牌/);
+  authorizationUI.boot.role='sales';
+  try {
+    const copy=authorizationUI.ifindAuthGuidance(record);
+    assert.match(copy,/联系管理员更新iFinD令牌/);
+    assert.doesNotMatch(copy,/设置|<button|Access Token/);
+  } finally { authorizationUI.boot.role='admin'; }
+  assert.equal(JSON.stringify(record),before);
+});
+
+test('permissions, other providers, and unconfirmed failures are not stale iFinD token notices',()=>{
+  const permission={...ifind401,http_status:403,supplier_rejection_category:'permission_denied'};
+  const laterSuccess={...ifind401,http_status:200,status:'成功',supplier_rejection_category:undefined};
+  const denied=ifindResult([permission]);
+  assert.match(authorizationUI.callHistory(denied),/iFinD调用权限未通过/);
+  assert.doesNotMatch(authorizationUI.callHistory(denied),/iFinD认证未通过/);
+  for(const outcome of [denied,ifindResult([laterSuccess]),ifindResult([{...ifind401,source:'official'}]),
+    ifindResult([{...ifind401,kind:'model_calls'}]),ifindResult([{...ifind401,http_status:403}]),
+    ifindResult([{...ifind401,operation:'get_access_token',supplier_rejection_category:undefined}])]){
+    assert.equal(authorizationUI.ifindAuthGuidance(outcome),'');
+    assert.doesNotMatch(authorizationUI.callHistory(outcome),/iFinD认证未通过/);
+  }
+  assert.equal(authorizationUI.ifindAuthGuidance(ifindResult([ifind401,laterSuccess])),'');
+  assert.equal(authorizationUI.ifindAuthGuidance(ifindResult([{...ifind401,batch:1}])),'');
+  assert.equal(authorizationUI.ifindAuthGuidance(ifindResult([ifind401],'运行中')),'');
+  assert.equal(authorizationUI.ifindAuthGuidance({...ifindResult([ifind401],'失败'),batch_settling:true}),'');
+  assert.equal(authorizationUI.ifindAuthGuidance(ifindResult([ifind401],'已完成')),'');
 });

@@ -79,17 +79,31 @@ def test_two_panels_preserve_all_values_and_exact_change_links(profile):
     document = result['document']
     charts = list(document['visual_sources'].values())
     assert len(charts)==2 and {item['kind'] for item in charts}=={'peer_financial_changes'}
-    table, = tables_in(paper)
-    assert len(table.xpath('./tbody/tr'))==8 and len(table.xpath('./thead/tr/th'))==5
     facts = {row['id']:row for row in content['draft']['facts']}
-    cells = table.xpath('.//td[@data-observation-id]')
-    assert len(cells)==len(facts)==len(document['dataset']['rows'])==32
-    assert {cell.get('data-observation-id') for cell in cells}==set(facts)
-    for cell in cells:
-        ref = cell.get('data-observation-id')
-        assert cell.xpath('./a/@data-inspection-observation')==[ref]
-        assert str(facts[ref]['raw_value'])==cell.text_content().replace(',','').removesuffix('*')
-    assert not paper.xpath('//main/section[@id="data"]')
+    assert len(facts)==len(document['dataset']['rows'])==32
+    basis_link = paper.get_element_by_id('logic-1').xpath('.//a[@href="#draft-basis-1"]')[0]
+    basis = paper.get_element_by_id(basis_link.get('href')[1:])
+    original = {row.get('data-observation-id'):row.xpath('./td/text()')
+                for row in basis.xpath('.//tbody/tr[@data-observation-id]')}
+    assert set(original)==set(facts)
+    for ref, fact in facts.items():
+        cells = original[ref]
+        assert cells[0]==fact['code'] and cells[2].replace('-','')==fact['period'].replace('-','')
+        assert cells[3]==str(fact['raw_value']) and cells[4]=='原始单位待核对'
+
+    if profile=='detailed':
+        matrix, = tables_in(paper)
+        assert len(matrix.xpath('./tbody/tr'))==8 and len(matrix.xpath('./thead/tr/th'))==5
+        cells = matrix.xpath('.//td[@data-observation-id]')
+        assert {cell.get('data-observation-id') for cell in cells}==set(facts)
+        for cell in cells:
+            ref = cell.get('data-observation-id')
+            assert cell.xpath('./a/@data-inspection-observation')==[ref]
+            assert str(facts[ref]['raw_value'])==cell.text_content().replace(',','').removesuffix('*')
+        assert document['figure_coverage']['logic-1']['tables']==1
+    else:
+        assert not tables_in(paper)
+        assert not paper.xpath('//main/section[@id="data"]')
     changes = {tuple(calc['data_refs']):calc for calc in _validated(content) if calc['method']=='raw_change_v1'}
     for chart in charts:
         assert chart['context'].count('原值单位一致')==1
@@ -99,18 +113,25 @@ def test_two_panels_preserve_all_values_and_exact_change_links(profile):
                 calc = changes[tuple(point)]
                 assert calc['value']==value and calc['code']==series['name']
                 assert FIELDS[analysis_field(calc['rows'][0])]==label
-    assert document['figure_coverage']['logic-1']['tables']==1 and content==before
+    assert content==before
 
 
 def test_missing_cell_remains_blank_in_change_series_and_present_in_values():
     content = peer_content(missing=True)
-    result = design(content,ROOT)
-    paper = html.document_fromstring(result['html'])
-    assert len(tables_in(paper))==1 and '未返回' in tables_in(paper)[0].text_content()
-    operations, = [spec for spec in result['document']['visual_sources'].values() if spec['name'].startswith('经营指标')]
-    series, = [row for row in operations['auto_visual']['data']['series'] if row['name']=='002594.SZ']
-    assert series['values'][0] is None and '空档表示缺少可比读数' in operations['context']
-    assert all('002594.SZ'!=row[0] or row[3] is None or row[3]!=0 for row in result['document']['dataset']['rows'])
+    missing, = [row for row in content['draft']['facts'] if row['value'] is None]
+    for profile in ('standard','detailed'):
+        result = design(content,ROOT,profile=profile)
+        paper = html.document_fromstring(result['html'])
+        data = paper.get_element_by_id('draft-basis-1')
+        assert data.xpath('.//tr[@data-observation-id=$ref]/td[4]/text()',ref=missing['id'])==['未返回']
+        charts = {row['comparison_family']:row for row in result['document']['visual_sources'].values()}
+        operations, balance = charts['operating'], charts['balance']
+        series, = [row for row in operations['auto_visual']['data']['series'] if row['name']=='002594.SZ']
+        assert series['values'][0] is None and '空档表示缺少可比读数' in operations['context']
+        assert '空档' not in balance['context']
+        rows = result['document']['dataset']['rows']
+        assert sum(row[3] is None for row in rows)==1
+        assert not any(row[0]=='002594.SZ' and row[3]==0 for row in rows)
 
 
 def test_distinct_statements_are_separate_and_frozen_version_one_reopens():
@@ -133,12 +154,27 @@ def test_two_cited_ratio_values_remain_readable_and_small_unknown_cohorts_use_a_
     selected = design(content,ROOT)
     paper = html.document_fromstring(selected['html'])
     refs = set(content['draft']['logics'][0]['calculation_refs'])
-    assert len(refs)==2 and refs <= set(paper.xpath('//main//@data-calculation-ref'))
+    assert len(refs)==2
+    calculations = {row['id']:row for row in _validated(content) if row['id'] in refs}
+    logic = paper.get_element_by_id('logic-1')
+    assert logic.text_content().count('002594.SZ 净利润占营业收入比重')==2
+    for ref, calc in calculations.items():
+        measurement, = logic.xpath('.//*[@data-calculation-ref=$ref]',ref=ref)
+        assert measurement.text_content()==calc['display']+'%'
+        assert measurement.get('data-calculation-inputs').split()==calc['data_refs']
+        target, = measurement.xpath('./a/@href')
+        basis = paper.get_element_by_id(target[1:])
+        assert set(calc['data_refs']) <= set(basis.xpath('.//tr/@data-observation-id'))
     assert not any(spec.get('kind')=='paired' for spec in selected['document']['visual_sources'].values())
-    small = design(peer_content(fields=('ths_revenue_stock',)),ROOT)
+    sparse = peer_content(fields=('ths_revenue_stock',))
+    small = design(sparse,ROOT)
     paper = html.document_fromstring(small['html'])
     assert not any(spec.get('axis_role')=='cross_section' for spec in small['document']['visual_sources'].values())
-    assert len(paper.xpath('//*[@id="complete-report-data"]//tbody/tr'))==4
+    assert not tables_in(paper)
+    original = paper.get_element_by_id('draft-basis-1')
+    readings = {row.get('data-observation-id'):row.xpath('./td[4]/text()')[0]
+                for row in original.xpath('.//tr[@data-observation-id]')}
+    assert readings=={row['id']:str(row['raw_value']) for row in sparse['draft']['facts']}
 
 
 def test_detailed_financial_change_methods_print_once_with_each_original_pair():

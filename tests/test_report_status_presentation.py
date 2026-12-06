@@ -57,10 +57,16 @@ class ReportStatusPresentationTests(unittest.TestCase):
         self.assertIn('查看核验底稿', self.visible)
 
     def test_registered_percentage_uses_sufficient_display_precision(self):
+        from lxml import html as dom
+
         calculation = self.content['calculations'][0]
         self.assertEqual(calculation['method'], 'etf_daily_nav_premium_v1')
         self.assertIn('-0.0143%', self.markup)
-        self.assertIn(str(calculation['output']['value']), self.markup)
+        exact = str(calculation['output']['value'])
+        result, = dom.document_fromstring(self.markup).xpath('//main//strong[@data-calculation-value]')
+        self.assertEqual(result.get('data-calculation-value'), exact)
+        self.assertNotIn('data-raw-value', result.attrib)
+        self.assertNotIn(exact, self.visible)
 
     def test_original_input_values_are_not_rounded_or_recomputed(self):
         self.assertIn('4.1856', self.markup)

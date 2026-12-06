@@ -143,7 +143,7 @@ func researchHelperStartupHTML(resources: URL, theme: String) throws -> String {
 }
 
 // One independent App runtime; no source checkout or user Python is required.
-final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
     var window: NSWindow!
     var webView: WKWebView!
     var backend: Process?
@@ -175,7 +175,11 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var workspacePrintWindow: NSWindow?
     var activeSavePanel: NSSavePanel?
     private var activeArtifactSave: (operationID: String?, name: String, generation: Int)?
-    private let artifactWriter = DispatchQueue(label: "io.researchhelper.artifact-writer", qos: .userInitiated)
+    private var activeArtifactWrites: [String: Int] = [:]
+    private var recentArtifactReceipts: [(operationID: String, result: [String: Any])] = []
+    private let artifactWriter: DispatchQueue
+    private var pendingArtifactWrites = 0
+    private var quitAfterArtifactWrites = false
     var activeOpenPanel: NSOpenPanel?
     var failed = false
     var nativeControls: [NSButton] = []
@@ -193,6 +197,11 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var navigationRecoveryWorkspace: NSButton?
     private var backendRecoveryPort: Int?
     private var workspaceReadyAfterNavigation = false
+
+    init(artifactWriter: DispatchQueue = DispatchQueue(label: "io.researchhelper.artifact-writer", qos: .userInitiated)) {
+        self.artifactWriter = artifactWriter
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let preference = UserDefaults.standard.string(forKey: "researchhelper.nativeThemePreference") ?? "light"
@@ -328,6 +337,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         let themePreference = ["light", "dark", "auto"].contains(savedPreference) ? savedPreference : "light"
         configuration.userContentController.add(self, name: "researchhelper")
         configuration.userContentController.add(self, name: "researchhelperTheme")
+        configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "researchhelperArtifactReceipt")
         let bootstrap = """
         document.documentElement.dataset.nativeShell = 'macos';
         document.documentElement.dataset.nativeMaterial = 'system';
@@ -437,8 +447,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
                     }
                     var launchURL = URLComponents(url: url, resolvingAgainstBaseURL: false)
                     launchURL?.queryItems = [URLQueryItem(name: "app_startup", value: UUID().uuidString)]
-                    self.window.makeKeyAndOrderFront(nil)
-                    NSApp.activate(ignoringOtherApps: true)
+                    self.presentStartupWindow()
                     self.webView.load(URLRequest(url: launchURL?.url ?? url))
                 }
             }
@@ -489,6 +498,15 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
+    private func presentStartupWindow() {
+        if NSApp.isActive {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            // The user may switch apps while the local service starts.
+            window.orderBack(nil)
+        }
+    }
+
     func fail(_ message: String) {
         guard !failed, !quitting else { return }
         failed = true
@@ -499,10 +517,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         alert.messageText = "ResearchHelper无法运行"
         alert.informativeText = message
         alert.addButton(withTitle: "关闭")
-        // Startup can fail before the hidden main window has been presented.
-        // Always give the error sheet a visible parent and foreground the App.
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        presentStartupWindow()
         alert.beginSheetModal(for: window) { _ in NSApp.terminate(nil) }
     }
 
@@ -561,6 +576,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func beginNavigationWatchdog() {
         cancelNavigationWatchdog()
         let token = navigationState.begin()
+        recentArtifactReceipts.removeAll()
         let watchdog = DispatchWorkItem { [weak self] in
             self?.showNavigationFailure("页面载入未完成。后台研究不受影响，可重新打开页面。", generation: token)
         }
@@ -1133,9 +1149,37 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
             receiveArtifactSave(body, sourceView: message.webView, sourceURL: source, mainFrame: message.frameInfo.isMainFrame)
         }
     }
+    private func artifactOperationID(_ raw: Any?) -> String? {
+        guard let value = raw as? String, !value.isEmpty, value.utf8.count <= 128,
+              !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return value
+    }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        guard message.name == "researchhelperArtifactReceipt", message.webView === webView,
+              message.frameInfo.isMainFrame, let source = message.frameInfo.request.url, allowed(source),
+              source.path == "/", let operationID = artifactOperationID(message.body) else {
+            replyHandler(nil, "无法查询保存结果")
+            return
+        }
+        let generation = navigationState.generation
+        if let receipt = recentArtifactReceipts.first(where: { $0.operationID == operationID }) {
+            replyHandler(receipt.result, nil)
+        } else {
+            let panel = activeArtifactSave
+            let active = activeArtifactWrites[operationID] == generation
+                || (panel?.operationID == operationID && panel?.generation == generation)
+            replyHandler(["operation_id": operationID, "status": active ? "pending" : "unknown"], nil)
+        }
+    }
     func artifactSaveFeedback(_ result: [String: Any], generation: Int) {
-        guard !quitting, generation == navigationState.generation,
-              let url = webView?.url, allowed(url), url.path == "/",
+        guard generation == navigationState.generation else { return }
+        if let operationID = artifactOperationID(result["operation_id"]) {
+            recentArtifactReceipts.removeAll { $0.operationID == operationID }
+            recentArtifactReceipts.append((operationID, result))
+            if recentArtifactReceipts.count > 24 { recentArtifactReceipts.removeFirst() }
+        }
+        guard !quitting, let url = webView?.url, allowed(url), url.path == "/",
               let raw = try? JSONSerialization.data(withJSONObject: result),
               let json = String(data: raw, encoding: .utf8) else { return }
         webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('researchhelper:artifact-saved',{detail:" + json + "}))", completionHandler: nil)
@@ -1175,27 +1219,39 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
     func writeSelectedArtifact(operationID: String?, name: String, data: Data, destination: URL?, generation: Int) {
         // File providers may delay the write or readback. The window and its
         // controls must stay responsive until the save result returns.
+        pendingArtifactWrites += 1
+        if let operationID { activeArtifactWrites[operationID] = generation }
         artifactWriter.async { [weak self] in
             guard let self else { return }
             let result = self.artifactSaveResult(operationID: operationID, name: name, response: .OK, data: data, destination: destination)
-            DispatchQueue.main.async { [weak self] in self?.artifactSaveFeedback(result, generation: generation) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingArtifactWrites -= 1
+                if let operationID, self.activeArtifactWrites[operationID] == generation {
+                    self.activeArtifactWrites.removeValue(forKey: operationID)
+                }
+                if result["status"] as? String != "saved" { self.quitAfterArtifactWrites = false }
+                self.artifactSaveFeedback(result, generation: generation)
+                if self.pendingArtifactWrites == 0, self.quitAfterArtifactWrites {
+                    self.quitAfterArtifactWrites = false
+                    NSApp.terminate(nil)
+                }
+            }
         }
     }
     func receiveArtifactSave(_ body: [String: Any], sourceView: WKWebView?, sourceURL: URL, mainFrame: Bool) {
         guard sourceView === webView, mainFrame, allowed(sourceURL), sourceURL.path == "/",
               workspaceControlsReady, !quitting else { return }
         let token = navigationState.generation
-        let operationID = (body["operation_id"] as? String).flatMap { value in
-            value.isEmpty || value.utf8.count > 128 || value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) ? nil : value
-        }
+        let operationID = artifactOperationID(body["operation_id"])
         let failureName = String((body["name"] as? String ?? "报告").prefix(255))
         func reject(_ reason: String) {
             var result: [String: Any] = ["name": failureName, "status": "rejected", "error": reason]
             if let operationID { result["operation_id"] = operationID }
             artifactSaveFeedback(result, generation: token)
         }
-        guard activeSavePanel == nil, activeOpenPanel == nil else {
-            reject("请先完成或取消当前文件窗口")
+        guard activeSavePanel == nil, activeOpenPanel == nil, pendingArtifactWrites == 0, !quitAfterArtifactWrites else {
+            reject("请先完成当前文件操作")
             return
         }
         guard let (name, data) = artifactContent(body, sourceView: sourceView, sourceURL: sourceURL, mainFrame: mainFrame) else {
@@ -1376,7 +1432,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
     func makeOpenPanel(sourceView: WKWebView?, sourceURL: URL, mainFrame: Bool, allowsMultiple: Bool, allowsDirectories: Bool) -> NSOpenPanel? {
         guard sourceView === webView, mainFrame, allowed(sourceURL), sourceURL.path == "/", workspaceControlsReady,
-              !quitting, activeOpenPanel == nil, activeSavePanel == nil else { return nil }
+              !quitting, !quitAfterArtifactWrites, activeOpenPanel == nil, activeSavePanel == nil else { return nil }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = allowsDirectories
@@ -1410,6 +1466,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         view.stopLoading()
         view.configuration.userContentController.removeScriptMessageHandler(forName: "researchhelper")
         view.configuration.userContentController.removeScriptMessageHandler(forName: "researchhelperTheme")
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "researchhelperArtifactReceipt", contentWorld: .page)
         view.navigationDelegate = nil
         view.uiDelegate = nil
     }
@@ -1430,6 +1487,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         if webView === self.webView {
             let token = navigationState.begin() // Invalidate pending DOM and snapshot callbacks.
+            recentArtifactReceipts.removeAll()
             showNavigationFailure("页面进程已结束。后台研究不受影响，可重新打开页面。", generation: token)
         } else if reportTargets[webView] != nil {
             failReportLoad(webView, message: "报告页面已关闭，请重新打开。")
@@ -1486,6 +1544,12 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if quitting { return backendQuitDeadline == nil ? .terminateNow : .terminateLater }
+        if pendingArtifactWrites > 0 {
+            // Keep the workspace responsive so a failed save can report its result.
+            quitAfterArtifactWrites = true
+            cancelFilePanels()
+            return .terminateCancel
+        }
         quitting = true
         cancelFilePanels()
         cancelWorkspacePrint()
@@ -1520,6 +1584,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         navigationState.invalidate()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "researchhelper")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "researchhelperTheme")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "researchhelperArtifactReceipt", contentWorld: .page)
         stopBackend()
     }
 }

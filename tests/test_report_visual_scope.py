@@ -266,7 +266,9 @@ class ReportVisualScopeTests(unittest.TestCase):
             self.assertTrue(popup.xpath('.//*[local-name()="math"]'))
             self.assertIn('iFinD交易日历', popup.text_content())
             logic=tree.get_element_by_id('logic-1')
-            self.assertEqual(len(logic.xpath('.//a[@class="quantity-link"]')), 2)
+            logic_links = logic.xpath('.//a[@class="quantity-link"]')
+            self.assertEqual(len(logic_links), 1 if profile == 'standard' else 2)
+            self.assertEqual({link.get('href') for link in logic_links}, {links[0].get('href')})
 
     def test_report_rate_links_skip_edited_or_unbound_prose(self):
         original = closing_path_content(with_calendar=True)
@@ -375,7 +377,7 @@ class ReportVisualScopeTests(unittest.TestCase):
                 self.assertEqual(len(output['document']['dataset']['rows']),len(facts))
                 for index in (1,2):
                     logic = page.get_element_by_id(f'logic-{index}')
-                    self.assertIn('缺少可核对的读数',logic.text_content())
+                    self.assertIn('无法判断该项变化',logic.text_content())
                     self.assertFalse(logic.xpath('.//figure|.//tr[@data-observation-id]|.//a[@class="quantity-link"]'))
                     for target in logic.xpath('./h2/a/@href'):
                         self.assertFalse(page.get_element_by_id(target[1:]).xpath('.//tr[@data-observation-id]|.//*[local-name()="math"]'))
@@ -389,8 +391,14 @@ class ReportVisualScopeTests(unittest.TestCase):
                     presented.update(section.xpath('.//p//*[@data-observation-id]/@data-observation-id'))
                     for inputs in section.xpath('.//*[@data-calculation-ref]/@data-calculation-inputs'):
                         presented.update(inputs.split())
-                    self.assertEqual(presented, refs)
-                    self.assertEqual(set(output['document']['figure_coverage'][key]['data_refs']), refs)
+                    popup = page.get_element_by_id(section.xpath('./h2/a/@href')[0][1:])
+                    self.assertEqual(set(popup.xpath('.//tr/@data-observation-id')), refs)
+                    expected_visible = set() if profile=='standard' and key=='logic-4' else refs
+                    if not expected_visible:
+                        cells = [r for r in facts if r['id'] in refs]
+                        self.assertTrue(all(r['unit']=='原始单位待核对' for r in cells))
+                    self.assertEqual(presented, expected_visible)
+                    self.assertEqual(set(output['document']['figure_coverage'][key]['data_refs']), expected_visible)
                     for href in section.xpath('.//figcaption//a/@href'):
                         popup = page.get_element_by_id(href[1:])
                         self.assertTrue(set(popup.xpath('.//tr/@data-observation-id'))<=refs)

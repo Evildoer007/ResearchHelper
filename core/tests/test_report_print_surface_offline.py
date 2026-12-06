@@ -24,9 +24,18 @@ class ReportPrintSurfaceTests(unittest.TestCase):
     def paper(self, content=None):
         return render(self.content if content is None else content, ROOT)
 
+    def fee_comparison(self):
+        from tests.test_management_custody_fee_offline import ManagementCustodyFeeTests
+
+        fixture = ManagementCustodyFeeTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        task, host = fixture.prepare()
+        return compose(fixture.agent.start(task['id'], host))
+
     def test_chart_targets_and_sources_are_bound_for_resize_and_print(self):
         from tests.test_report_measurement_accessibility_offline import chart_data
-        paper = self.paper()
+        paper = self.paper(self.fee_comparison())
         tree = dom.document_fromstring(paper)
         specs = chart_data(paper)
         self.assertTrue(specs)
@@ -41,15 +50,41 @@ class ReportPrintSurfaceTests(unittest.TestCase):
 
     def test_standard_and_detailed_print_keep_frozen_measurement_data(self):
         from tests.test_report_measurement_accessibility_offline import chart_data
-        before = copy.deepcopy(self.content)
-        standard = chart_data(self.paper())
-        detailed = chart_data(render(self.content, ROOT, report_profile='detailed'))
+        content = self.fee_comparison()
+        before = copy.deepcopy(content)
+        standard = chart_data(self.paper(content))
+        detailed = chart_data(render(content, ROOT, report_profile='detailed'))
+        self.assertTrue(standard)
         self.assertEqual(len(standard), len(detailed))
         for one, other in zip(standard, detailed):
             self.assertEqual(one['rows'], other['rows'])
             self.assertEqual(one['display'], other['display'])
             self.assertEqual(one.get('unit_type'), other.get('unit_type'))
-        self.assertEqual(self.content, before)
+        self.assertEqual(content, before)
+
+    def test_short_mechanism_prints_at_its_minimum_without_resizing_the_screen(self):
+        from lxml import etree
+        from researchhelper.report_designer import _group_figures
+
+        spec = dict(type='graph', coverage_kind='mechanism', min_height=130,
+            auto_visual=dict(data=dict(qualitative=True,
+                nodes=[dict(id='a', name='政策超预期', level=0),
+                       dict(id='b', name='贴现率预期调整', level=1)],
+                links=[dict(source='a', target='b')])))
+        for profile in ('standard', 'detailed'):
+            for edge_label, expected_print in ((None, 130), ('方向取决于其他变量', 200)):
+                with self.subTest(profile=profile, edge_label=edge_label):
+                    tree = etree.Element('section')
+                    figure = etree.SubElement(tree, 'figure')
+                    etree.SubElement(figure, 'div', id='mechanism')
+                    chart = copy.deepcopy(spec)
+                    if edge_label:
+                        chart['auto_visual']['data']['links'][0]['label'] = edge_label
+                    _group_figures(tree, {'mechanism': chart}, 1, profile)
+                    group, = tree.xpath('.//*[@data-group-id]')
+                    style = group.get('style')
+                    self.assertIn('--paper-chart-height:200px', style)
+                    self.assertIn(f'--paper-print-height:{expected_print}px', style)
 
     def test_print_css_excludes_keyboard_focus_outline(self):
         css = (ROOT / 'products/app/frontend/report.css').read_text()

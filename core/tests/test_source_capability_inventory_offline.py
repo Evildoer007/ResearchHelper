@@ -11,6 +11,21 @@ from researchhelper import evidence as adapters
 from researchhelper.reasoning import source_views
 
 
+TASK_BOUND_FIELD_TOOLS = {'official.index_file', 'official.etf_pcf', 'official.mainland_index_close_history',
+                          'official.hkex_mainboard_day_close',
+                          'official.hsi_close_history', 'official.fed_h15_treasury_yields',
+                          'official.lpr_history', 'official.nfra_bank_statistics'}
+
+
+def registered_operations():
+    registries = ('FIELD_REGISTRY', 'IDENTITY_REQUEST_REGISTRY', 'FILING_REQUEST_REGISTRY',
+                  'FINANCIAL_REQUEST_REGISTRY', 'ECONOMIC_REQUEST_REGISTRY', 'SERIES_REQUEST_REGISTRY',
+                  'INDEX_REQUEST_REGISTRY', 'FINANCIAL_QUERY_REGISTRY', 'IFIND_METADATA_REGISTRY',
+                  'CALENDAR_REQUEST_REGISTRY', 'OFFICIAL_REQUEST_REGISTRY', 'INTRADAY_REQUEST_REGISTRY',
+                  'ETF_LISTING_REGISTRY', 'ETF_TRADING_REGISTRY', 'STOCK_DAILY_REGISTRY')
+    return set().union(*(getattr(adapters, registry) for registry in registries))
+
+
 class SourceCapabilityInventoryTests(unittest.TestCase):
     def setUp(self):
         self.task = {"id": "capability-fixture", "version": 1, "question": "核对600000.SH原文",
@@ -19,14 +34,9 @@ class SourceCapabilityInventoryTests(unittest.TestCase):
         self.task["input_hash"] = fingerprint({"question": self.task["question"], "objects": self.task["objects"]})
 
     def test_public_operations_exactly_match_implemented_registries(self):
-        expected = set().union(*(getattr(adapters, name) for name in (
-            'FIELD_REGISTRY', 'IDENTITY_REQUEST_REGISTRY', 'FILING_REQUEST_REGISTRY',
-            'FINANCIAL_REQUEST_REGISTRY', 'ECONOMIC_REQUEST_REGISTRY', 'SERIES_REQUEST_REGISTRY',
-            'INDEX_REQUEST_REGISTRY', 'FINANCIAL_QUERY_REGISTRY', 'IFIND_METADATA_REGISTRY',
-            'CALENDAR_REQUEST_REGISTRY', 'OFFICIAL_REQUEST_REGISTRY')))
         actual = [source + "." + operation["operation"] for source, capability in CAPABILITIES.items()
                   for operation in capability["registered_operations"]]
-        self.assertEqual(set(actual), expected)
+        self.assertEqual(set(actual), registered_operations())
         self.assertEqual(len(actual), len(set(actual)))
 
     def test_provider_endpoints_exclude_internal_and_documented_only_operations(self):
@@ -59,10 +69,10 @@ class SourceCapabilityInventoryTests(unittest.TestCase):
         public = {source + "." + item["operation"] for source, capability in CAPABILITIES.items()
                   for item in capability["registered_operations"]}
         required = (set(FIELD_REGISTRY) | set(IDENTITY_REQUEST_REGISTRY) | set(FILING_REQUEST_REGISTRY)
-                    | set(FINANCIAL_REQUEST_REGISTRY)) - {'official.index_file', 'official.etf_pcf'}
-        self.assertTrue(required.issubset(planned))
+                    | set(FINANCIAL_REQUEST_REGISTRY)) - TASK_BOUND_FIELD_TOOLS
+        self.assertFalse(required - planned, required - planned)
         self.assertTrue(planned.issubset(public))
-        self.assertTrue({'official.index_file', 'official.etf_pcf'}.isdisjoint(planned))
+        self.assertTrue(TASK_BOUND_FIELD_TOOLS.isdisjoint(planned))
         self.assertEqual(len(planned), len(tools))
         self.assertEqual(self.task, before)
 

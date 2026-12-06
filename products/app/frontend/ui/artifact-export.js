@@ -12,6 +12,9 @@ const reportMedia=new Map([
  ['xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
  ['csv','text/csv'],
 ]);
+const nativeReceiptStates=new Set(['saved','cancelled','failed','rejected','unknown']);
+const nativeReceiptInterval=1500;
+let sequence=0;
 function filename(stem,suffix){
  const safe=Array.from(stem.replace(/[\\/:*?"<>|\p{Cc}\p{Cf}]/gu,'_').trim()).slice(0,54).join('').replace(/[. ]+$/,'');
  const name=safe||'研究文件';
@@ -26,17 +29,28 @@ function originalFilename(name){
  return extension&&originalExtensions.has(extension[1].toLowerCase())?
   filename(name.slice(0,extension.index),extension[0].toLowerCase()):null;
 }
+function archivedCorrections(notes){
+ const corrections=[];
+ for(const note of entriesOf(notes)){
+  if(!Array.isArray(note)||note.length!==2)continue;
+  const [reason,created_at]=note;
+  if(typeof reason==='string'&&reason.trim()&&Array.from(reason).length<=4000
+    &&typeof created_at==='string'&&created_at.trim()&&Array.from(created_at).length<=64)
+   corrections.push({reason,created_at});
+ }
+ return corrections;
+}
 function recoveryEntries(backup){
  const reports=[],originals=[],seen=new Set();
  if(backup?.workspaceVersion!==4)return {reports,originals};
  const tasks=entriesOf(backup.tasks).filter(task=>typeof task?.id==='string'&&task.id&&isVersion(task.version));
- function appendReport(task,version,title,html,sha256,profile=''){
+ function appendReport(task,version,title,html,sha256,{profile='',notes}={}){
   if(typeof html!=='string'||!html.length||sha256!==undefined&&!isDigest(sha256))return;
   const label=typeof title==='string'&&title.trim()?title.trim():
    typeof task.question==='string'&&task.question.trim()?task.question.trim():'研究报告';
   const edition='版本'+version+(profile?'，'+profile:'');
   reports.push({kind:'report',label:label.slice(0,120),edition,
-    filename:reportFilename(label,version,profile),html,sha256});
+    filename:reportFilename(label,version,profile),html,sha256,corrections:archivedCorrections(notes)});
  }
  function appendOriginal(task,version,material,sha256,byteCount){
   if(typeof material?.name!=='string'||typeof material.original_base64!=='string'||!isDigest(sha256)
@@ -54,13 +68,13 @@ function recoveryEntries(backup){
     &&report.content?.task_id===task.id&&report.content.research_version===report.version);
   for(const report of bound){
    const digest=report.html_sha256??(task.delivery?.version===report.version?task.delivery.html_sha256:undefined);
-   appendReport(task,report.version,report.content.title,report.html,digest);
+   appendReport(task,report.version,report.content.title,report.html,digest,{notes:report.corrections});
   }
   if(!bound.some(report=>report.version===task.version)){
    const digest=task.delivery?.version===task.version?task.delivery.html_sha256:undefined;
-   appendReport(task,task.version,task.question,task.report_html,digest,'标准报告');
+   appendReport(task,task.version,task.question,task.report_html,digest,{profile:'标准报告'});
   }
-  appendReport(task,task.version,task.question,task.report_detailed_html,undefined,'详细报告');
+  appendReport(task,task.version,task.question,task.report_detailed_html,undefined,{profile:'详细报告'});
   for(const material of entriesOf(backup.originals)){
    if(material?.task_id===task.id&&isVersion(material.research_version)&&material.research_version<=task.version)
     appendOriginal(task,material.research_version,material,material.sha256,material.byte_count);
@@ -96,28 +110,84 @@ async function verifyBytes(file,bytes,label='档案文件'){
  return bytes;
 }
 global.RHArtifactExport={originalFilename,reportFilename,recoveryEntries,recoveryBytes,verifyBytes,create({notify}){
- let active=null,sequence=0;
- const pending=new Map();
+ let active=null,querySequence=0;
+ const pending=new Map(),windowsQueries=new Map();
+ const windowsBridge=global.chrome?.webview;
+ const windowsReceiptQuery=global.ResearchHelperWindowsArtifactReceipt===true&&typeof windowsBridge?.postMessage==='function';
  function complete(result){
-  const id=result.operation_id||(pending.size===1?pending.keys().next().value:null);
+  const id=result.operation_id;
+  if(typeof id!=='string'||!nativeReceiptStates.has(result.status))return;
   const operation=pending.get(id);if(!operation)return;
   pending.delete(id);
+  operation.stopReceiptCheck?.();
   const messages={saved:'已保存：',cancelled:'已取消保存：',failed:'保存失败：',rejected:'无法保存：'};
-  notify((messages[result.status]||'保存状态未知：')+(result.error||result.name||operation.name));
   operation.resolve(result);
+  notify(result.status==='unknown'?'无法确认是否已保存，请检查目标目录':
+   (messages[result.status]||'保存状态未知：')+(result.error||result.name||operation.name));
+ }
+ function watchNativeReceipt(query,id,operation,canRecoverFromSilence=()=>true){
+  let missed=0,checkTimer,stopResponseWait;
+  operation.stopReceiptCheck=()=>{clearTimeout(checkTimer);stopResponseWait?.()};
+  function check(){
+   checkTimer=setTimeout(async()=>{
+    if(pending.get(id)!==operation)return;
+    let result;
+    const request=new AbortController();
+    try{
+     const reply=query(id,request.signal);
+     const timeout=new Promise(resolve=>{
+      const responseTimer=setTimeout(resolve,nativeReceiptInterval);
+      stopResponseWait=()=>{clearTimeout(responseTimer);resolve()};
+     });
+     result=await Promise.race([reply,timeout]);
+    }catch{}finally{request.abort();stopResponseWait?.();stopResponseWait=null}
+    if(pending.get(id)!==operation)return;
+    const matching=result?.operation_id===id;
+    if(matching){
+     if(result.status==='pending'){missed=0;check();return}
+     if(result.status!=='unknown'&&nativeReceiptStates.has(result.status)){complete(result);return}
+    }
+    if(!(matching&&result.status==='unknown')&&!canRecoverFromSilence()){missed=0;check();return}
+    // A live native panel or write keeps returning pending, with no time limit.
+    if(++missed<3)check();
+    else complete({operation_id:id,status:'unknown'});
+   },nativeReceiptInterval);
+  }
+  check();
+ }
+ function queryWindowsReceipt(operationId,signal){
+  const queryId=operationId+'-q-'+(++querySequence);
+  return new Promise((resolve,reject)=>{
+   function finish(){windowsQueries.delete(queryId);signal.removeEventListener('abort',onAbort)}
+   function onAbort(){finish();resolve()}
+   windowsQueries.set(queryId,{operationId,receive(result){finish();resolve(result)}});
+   signal.addEventListener('abort',onAbort,{once:true});
+   try{windowsBridge.postMessage({type:'researchhelper_action',action:'artifact-save-status',operation_id:operationId,query_id:queryId})}
+   catch(error){finish();reject(error)}
+  });
  }
  global.addEventListener('researchhelper:artifact-saved',event=>complete(event.detail||{}));
- global.chrome?.webview?.addEventListener('message',event=>{
+ windowsBridge?.addEventListener('message',event=>{
   const result=event.data;
   if(result?.type==='researchhelper_artifact_saved'&&typeof result.operation_id==='string'&&result.operation_id)complete(result);
+  if(result?.type==='researchhelper_artifact_receipt'){
+   const query=windowsQueries.get(result.query_id);
+   if(query?.operationId===result.operation_id)query.receive(result);
+  }
  });
  function save(message,mime,body){
   const bridge=global.webkit?.messageHandlers?.researchhelper;
   if(bridge){
    const operation_id='artifact-'+Date.now()+'-'+(++sequence);
    return new Promise((resolve,reject)=>{
-    pending.set(operation_id,{resolve,name:message.name});
+    const operation={resolve,name:message.name};
+    pending.set(operation_id,operation);
     try{bridge.postMessage({...message,operation_id})}catch(error){pending.delete(operation_id);reject(error)}
+    if(!pending.has(operation_id))return;
+    const receiptBridge=global.webkit?.messageHandlers?.researchhelperArtifactReceipt;
+    if(receiptBridge)watchNativeReceipt(id=>receiptBridge.postMessage(id),operation_id,operation);
+    // WinForms owns focus while its save dialog is open. Silence there is not a result.
+    else if(windowsReceiptQuery)watchNativeReceipt(queryWindowsReceipt,operation_id,operation,()=>document.hasFocus());
    });
   }
   const url=URL.createObjectURL(new Blob([body],{type:mime})),link=document.createElement('a');
@@ -186,7 +256,9 @@ global.RHArtifactExport={originalFilename,reportFilename,recoveryEntries,recover
  function updated(){
   const operation=active;
   if(!operation)return;
-  if(!operation.handedOff&&!operation.current()){cancelPreparation();return}
+  if(!operation.handedOff&&!operation.current()){
+   cancelPreparation();operation.onInvalidated?.();return;
+  }
   for(const button of operation.buttons.keys())if(button.isConnected===false)operation.buttons.delete(button);
   for(const button of document.querySelectorAll('[data-action="export"], [data-action="export-history"], [data-action="download-chat-report"]')){
    if(operation.buttons.has(button))continue;
@@ -195,9 +267,9 @@ global.RHArtifactExport={originalFilename,reportFilename,recoveryEntries,recover
    button.setAttribute('aria-busy','true');
   }
  }
- async function run(work,current=()=>true){
+ async function run(work,current=()=>true,{onInvalidated}={}){
   if(active){notify('正在导出，请稍候');return}
-  const operation={controller:new AbortController(),current,handedOff:false,buttons:new Map()};
+  const operation={controller:new AbortController(),current,onInvalidated,handedOff:false,buttons:new Map()};
   const {signal}=operation.controller;
   active=operation;
   try{

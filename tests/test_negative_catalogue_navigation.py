@@ -1,13 +1,12 @@
 """A distinct classified empty search is coverage, not evidence or a refund."""
 import copy
-import json
 import unittest
 from unittest.mock import patch
 
-from tests import ROOT
 from tests import test_initial_acquisition_navigation as fixtures
+from tests import test_ifind_gateway_recovery
 from researchhelper.acquisition import negative_catalogue_searches, navigation_progress as real_progress
-from researchhelper.contracts import fingerprint
+from researchhelper.contracts import ContractError, fingerprint
 from researchhelper import acquisition
 
 
@@ -97,18 +96,30 @@ class NegativeCatalogueNavigationTests(unittest.TestCase):
         self.assertEqual(self.task['reasoning_state']['acquisition']['status'],'stopped')
 
 
-class RetainedNegativeSearchTests(unittest.TestCase):
-    def test_actual_closed_failure_remains_closed_while_query_scope_is_explainable(self):
-        source=ROOT/'result/acceptance/one-sentence-research-tgas_d2l/task.json'
-        original=source.read_bytes();task=json.loads(original)
-        task['catalogue_search_navigation_version']=1
+class ClosedNegativeSearchTests(unittest.TestCase):
+    def test_classified_empty_response_preserves_closed_query_scope(self):
+        gateway = test_ifind_gateway_recovery.IFindGatewayRecoveryTests()
+        gateway.setUp()
+        self.addCleanup(gateway.doCleanups)
+        task = gateway.task = gateway.agent.create('核对510050.SH的披露目录', objects=['510050.SH'],
+                                                   research_mode='current')
+        gateway.params['codes'] = '510050.SH'
+        task['data_need_specs'] = [dict(id='catalogue', source='ifind', operation='report_query',
+                                       parameters=copy.deepcopy(gateway.params),
+                                       question_ids=[task['questions'][0]['id']])]
+        with self.assertRaisesRegex(ContractError, '未返回数据'):
+            gateway.query([dict(errorcode=-4001)])
+        task.update(status='部分完成', synthetic=True)
+        original = copy.deepcopy(task)
         found=negative_catalogue_searches(task)
         self.assertEqual(len(found),1)
         self.assertEqual(found[0]['parameters']['codes'],'510050.SH')
         self.assertFalse(found[0]['financial_approval'])
         self.assertEqual(task['status'],'部分完成')
         self.assertFalse(task['calculations'])
-        self.assertEqual(source.read_bytes(),original)
+        self.assertFalse(found[0]['absence_of_event_proven'])
+        self.assertEqual(found[0]['parameters'], gateway.params)
+        self.assertEqual(task, original)
 
 
 if __name__=='__main__':

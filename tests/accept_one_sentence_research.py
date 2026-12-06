@@ -15,8 +15,9 @@ import subprocess
 import sys
 import tempfile
 
+from tests import MACOS_APP_STORE as PRODUCTION, require_live_ifind_credentials
+
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCTION = Path('/Users/haoranxu/Library/Application Support/ResearchHelper/research-v1')
 CANDIDATE = ROOT / 'result/build-candidates/20261015-205434-791827/candidate.json'
 NODE = Path('/Users/haoranxu/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node')
 CASE = 'one-sentence-financial-research-20261015-v1'
@@ -152,10 +153,9 @@ def run(*, case=CASE, model_overrides=None, candidate_path=CANDIDATE, runtime_cl
     if not overrides or set(overrides) - allowed:
         raise ValueError('Only explicit non-secret model phase controls are supported')
     acceptance = ROOT / 'result/acceptance'
-    # Atomic persistent guard: a failed or interrupted dispatch is never retried.
     guard = acceptance / (case + '.guard')
-    descriptor = os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    os.close(descriptor)
+    if guard.exists() or guard.is_symlink():
+        raise FileExistsError(guard)
     output = Path(tempfile.mkdtemp(prefix='one-sentence-research-', dir=acceptance))
     output.chmod(0o700)
     before = production_digest()
@@ -178,17 +178,10 @@ def run(*, case=CASE, model_overrides=None, candidate_path=CANDIDATE, runtime_cl
     policy = ExecutionPolicy(store, configurable=True)
     save_json(receipt, record)
     try:
+        ifind = require_live_ifind_credentials(store=PRODUCTION)
         model = ModelSettings(PRODUCTION).read(private=True)
         if not model.get('api_key') or not ModelSettings.supports_direct_extraction(model):
             raise RuntimeError('saved_model_does_not_support_direct_extraction')
-        # Resolve only iFinD refresh: never resolve Tinyshare or saved access tokens.
-        source_settings = DataSettings(PRODUCTION)
-        saved = source_settings._configuration()
-        reference = saved['ifind']['refresh_token']
-        refresh = (source_settings.secrets.resolve(reference, 'ifind-refresh_token')
-            if 'schema' in saved and reference else source_settings._credential(reference or ''))
-        if not refresh:
-            raise RuntimeError('missing_saved_ifind_refresh')
         public_before = ModelSettings(PRODUCTION).read()
         model_settings.save(dict(model, **overrides))
         public_after = model_settings.read()
@@ -199,9 +192,10 @@ def run(*, case=CASE, model_overrides=None, candidate_path=CANDIDATE, runtime_cl
             raise RuntimeError('temporary_model_settings_drift')
         record['unmodified_model_controls_preserved'] = True
         record['model_and_endpoint_preserved'] = all(public_before[key] == public_after[key] for key in ('model', 'endpoint'))
-        data_settings.save({'ifind': {'refresh_token': refresh}})
+        data_settings.save({'ifind': ifind})
+        record['ifind_authentication_route'] = next(iter(ifind))
         model.clear()
-        refresh = ''
+        ifind.clear()
         policy.save({'enabled': True, 'confirm': True})
         record['temporary_execution_policy_enabled'] = True
         client = runtime.start()
@@ -212,6 +206,10 @@ def run(*, case=CASE, model_overrides=None, candidate_path=CANDIDATE, runtime_cl
             RESEARCHHELPER_PACKAGE_URL=client.base, RESEARCHHELPER_ACCEPTANCE_DIR=str(output),
             RESEARCHHELPER_SUBMISSION_QUESTION=question,
             RESEARCHHELPER_PHASE_PROFILE=json.dumps(overrides))
+        # Keep the guard once the browser can submit the question. A credential
+        # or local startup preflight failure has not dispatched a research task.
+        descriptor = os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(descriptor)
         browser = subprocess.Popen([str(NODE), str(ROOT / 'tests/accept_one_sentence_research.mjs')],
             cwd=ROOT, env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         try:
