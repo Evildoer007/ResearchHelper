@@ -230,10 +230,9 @@ class CalendarReportLabelTests(unittest.TestCase):
     def test_offline_agent_replay_requests_and_reads_the_interim_days(self):
         import tempfile
         from tests.test_industry_sample_workflow import run_industry_sample
-        from tests.test_draft_discovery_navigation import retained_inputs
-        inputs=retained_inputs()
-        with tempfile.TemporaryDirectory(dir=ROOT/'result/acceptance') as folder:
-            replay=run_industry_sample(folder,ROOT,[inputs[3],inputs[0]],periods=('20240630','20250630'),
+        from tests.market_observation_fixtures import industry_sample_inputs
+        with tempfile.TemporaryDirectory(prefix='rh-interim-') as folder:
+            replay=run_industry_sample(folder,ROOT,industry_sample_inputs(),periods=('20240630','20250630'),
                 question='研究证券行业，比较选定样本2024年及2025年中报的收入、净利润和经营现金流。',include_profit=True)
             self.assertEqual(replay['phases'],['draft_plan']*3+['draft_report'])
             task=replay['task'];self.assertEqual({row['period'] for row in task['draft_report']['facts']},{'20240630','20250630'})

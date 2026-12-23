@@ -10,11 +10,31 @@ const source=fs.readFileSync(path.join(root,'products/app/frontend/workspace.js'
 const escape=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const context={window:{},esc:escape};vm.createContext(context);
 vm.runInContext(fs.readFileSync(path.join(root,'products/app/frontend/ui/research-data.js'),'utf8'),context);
-for(const [start,end] of [['collectionWorkingpaper','draftReportCards'],['draftReportCards','draftFactsTable'],['sourceRecordName','sourceRecordButtons'],['sourceRecordButtons','openSource']]){
+for(const [start,end] of [['matchesSubmittedQuestion','taskSnapshotIsOlder'],['collectionWorkingpaper','draftReportCards'],['draftReportCards','draftFactsTable'],['sourceRecordName','sourceRecordButtons'],['sourceRecordButtons','openSource']]){
  const first=source.indexOf('function '+start+'('),last=source.indexOf('function '+end+'(',first);
  assert.ok(first>=0&&last>first,'current production function exists: '+start);
  vm.runInContext(source.slice(first,last),context);
 }
+test('market selection receipts bind the literal reply and its prompt to the correct turn',()=>{
+ const matches=context.matchesSubmittedQuestion;
+ const parent={id:'parent',version:2,market_selection_prompt:'请回复完整代码。'};
+ const prompt={role:'assistant',task_id:parent.id,version:2,content:parent.market_selection_prompt};
+ const answer={role:'user',task_id:'child',version:1,content:'603855.SH'};
+ const question='分析603855.SH近三个月的走势。';
+ const task={id:'child',parent:parent.id,question,original_input:{question},messages:[prompt,answer],
+   conversation_context:{scope_relation:'replace'},conversation_parent:{task_id:parent.id,version:2}};
+ assert.equal(matches({question},question,null),true);
+ assert.equal(matches(task,answer.content,parent),true);
+ assert.equal(matches(task,'600519.SH',parent),false);
+ assert.equal(matches(task,answer.content,null),false);
+ assert.equal(matches(task,answer.content,{...parent,market_selection_prompt:null}),false);
+ for(const altered of [{messages:[]},{parent:'different'},{original_input:{question:'另一个问题'}},
+   {conversation_context:{scope_relation:'compare'}},
+   ...[{task_id:'other'},{version:1},{role:'user'},{content:'无关提示'}].map(p=>({messages:[{...prompt,...p},answer]})),
+   ...[{task_id:'other'},{version:2},{role:'assistant'},{content:'A股'}].map(a=>({messages:[prompt,{...answer,...a}]}))]){
+  assert.equal(matches({...task,...altered},answer.content,parent),false);
+ }
+});
 function rejectedTask(){
  const id='self-contained-workpaper';
  return {id,version:1,source_records:[{id:'original',kind:'api',source:'ifind',operation:'cmd_history_quotation',task_id:id,research_version:1}],
@@ -90,6 +110,26 @@ test('untrusted condition and risk text cannot create markup',()=>{
 test('a foreign report does not leak into the current Chat',()=>{
  for(const change of [{task_id:'foreign'},{research_version:2}]){
   const task=cards();Object.assign(task.draft_report,change);assert.equal(context.draftReportCards(task),'');
+ }
+});
+test('an empty quote window shows the plan in Chat and keeps the coverage detail in Desk',()=>{
+ const D=context.window.RHResearchData;
+ const plan={task_id:'plan',research_version:1,input_hash:'input',methods:['比较收盘区间','核对成交变化'],detail:'两个窗口不重叠。'};
+ const draft={origin:'data_outline',facts:[],logics:[],market_outline:plan,conclusion:'尚无可比的量价数据。',readout_gaps:['仅在底稿列出的缺项']};
+ const task={id:'plan',version:1,input_hash:'input',draft_report:draft,status:'部分完成',
+  delivery:{kind:'research_draft',version:1,digest:'a'.repeat(64),html_sha256:'b'.repeat(64)}};
+ const summary=context.draftReportCards(task,{summaryOnly:true});
+ assert.match(summary,/尚无可比的量价数据/);assert.doesNotMatch(summary,/缺项|核心结论/);
+ assert.equal(D.taskStatus(task).label,'提纲已保存');
+ for(const file of ['desk-overview','desk-workingpaper'])
+  vm.runInContext(fs.readFileSync(path.join(root,'products/app/frontend/ui/'+file+'.js'),'utf8'),context);
+ const views=context.window.RHDeskViews,ctx={esc:escape};
+ assert.match(views.overview(task,ctx),/提纲已保存/);
+ const html=views.workingpaper(task,ctx);
+ assert.match(html,/两个窗口不重叠/);assert.match(html,/仅在底稿列出的缺项/);assert.doesNotMatch(html,/底稿尚未形成/);
+ for(const change of [{id:'other'},{version:2},{input_hash:'new'},{draft_report:{...draft,facts:[{id:'p'}]}},
+   {draft_report:{...draft,logics:[{title:'分析'}]}},{draft_report:{...draft,origin:'host'}}]){
+  assert.equal(D.marketOutline({...task,...change}),null);
  }
 });
 test('a saved report summary keeps the material data gap once and leaves the argument in the report',()=>{

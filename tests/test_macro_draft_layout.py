@@ -1,23 +1,25 @@
-"""Compact macro presentation preserves all actual cells and source references."""
-import copy,hashlib,json,unittest
-from html.parser import HTMLParser
+"""Compact macro presentation preserves all cells and source references."""
+import copy, unittest
+from lxml import html
 from tests import ROOT
 from researchhelper.draft_visuals import temporal_table,display_observation
 from researchhelper.drafts import render
 
-SOURCE=ROOT/'result/acceptance/one-sentence-research-lfu94vrd/report.json'
+from researchhelper.contracts import fingerprint
+from tests.report_visual_fixture import macro_report
 
 
 class MacroDraftLayoutTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.digest=hashlib.sha256(SOURCE.read_bytes()).hexdigest();cls.content=json.loads(SOURCE.read_text())
+        cls.content = macro_report()
+        cls.digest = fingerprint(cls.content)
 
     @classmethod
     def tearDownClass(cls):
-        assert hashlib.sha256(SOURCE.read_bytes()).hexdigest()==cls.digest
+        assert fingerprint(cls.content) == cls.digest
 
-    def test_actual_twenty_seven_cells_are_a_nine_by_three_table(self):
+    def test_twenty_seven_cells_are_a_nine_by_three_table(self):
         matrix=temporal_table(self.content)
         self.assertEqual((len(matrix['rows']),len(matrix['columns']),matrix['observations']),(9,3,27))
         ids=[row['id'] for period in matrix['rows'] for row in period['observations']]
@@ -45,13 +47,22 @@ class MacroDraftLayoutTests(unittest.TestCase):
         self.assertEqual(display_observation(dict(value=1.0999999999999999,raw_value=row['raw_value'],unit='原始单位待核对')),row['raw_value'])
         self.assertEqual(display_observation(dict(value=None,raw_value=None,unit='%')),'未返回')
 
-    def test_actual_render_keeps_all_cells_and_removes_provider_ids_from_chart_titles(self):
-        html=render(self.content,ROOT)
-        self.assertEqual(html.count('data-raw-value='),27)
-        self.assertIn('temporal-comparison-table',html)
-        self.assertNotIn('<figcaption>M002',html)
-        self.assertIn('1.10</td>',html)
-        self.assertEqual(hashlib.sha256(SOURCE.read_bytes()).hexdigest(),self.digest)
+    def test_render_keeps_all_cells_and_removes_provider_ids_from_chart_titles(self):
+        facts=self.content['draft']['facts']
+        standard=html.fromstring(render(self.content,ROOT))
+        detailed=html.fromstring(render(self.content,ROOT,report_profile='detailed'))
+        # The standard edition keeps originals in the source reader. The
+        # detailed edition aligns them by period, without rounding input data.
+        rows=standard.xpath('//*[@id="complete-report-data"]//tbody/tr')
+        self.assertCountEqual([row.xpath('./td/text()') for row in rows],
+                              [[f[k] for k in ('code','label','period','raw_value','unit')] for f in facts])
+        cells=detailed.xpath('//table[contains(@class,"temporal-comparison-table")]//td[@data-raw-value]')
+        self.assertCountEqual([(cell.get('data-raw-value'),cell.text_content()) for cell in cells],
+                              [(f['id'],f['raw_value']) for f in facts])
+        for page in (standard,detailed):
+            self.assertTrue(page.xpath('//main//figure'))
+            self.assertFalse(page.xpath('//figcaption[contains(.,"M002")]'))
+        self.assertEqual(fingerprint(self.content),self.digest)
 
 
     def test_unknown_units_do_not_imply_common_macro_scale(self):

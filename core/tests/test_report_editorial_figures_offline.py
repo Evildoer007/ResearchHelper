@@ -28,7 +28,7 @@ class EditorialFigureTests(unittest.TestCase):
 
     def test_chart_form_follows_observation_type_without_new_values(self):
         figures = example_figures('semi', self.catalog['semi'])
-        self.assertEqual(figures[1]['presentation'], 'endpoints')
+        self.assertEqual(figures[1]['presentation'], 'readings')
         self.assertEqual(figures[1]['series'][0]['data'], [30, 9])
         self.assertEqual(figures[2]['orientation'], 'vertical')
         self.assertEqual(figures[2]['series'][0]['data'], [439, 28, 33, 19])
@@ -47,7 +47,7 @@ class EditorialFigureTests(unittest.TestCase):
         self.assertIn('87+', named[0].xpath('.//td/text()'))
         self.assertIn('全年实际/最新预期（%）', named[0].text_content())
         self.assertTrue(named[0].xpath('.//th[@scope="row"]'))
-        self.assertIn('图4 单位GDP的AI算力', tree.text_content())
+        self.assertIn('图3 单位GDP的AI算力', tree.text_content())
 
     def test_missing_values_do_not_become_zero_or_a_revenue_path(self):
         medicine = example_figures('medicine', self.catalog['medicine'])[0]

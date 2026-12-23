@@ -11,6 +11,8 @@ from urllib.parse import urlencode
 from urllib.request import Request
 from zoneinfo import ZoneInfo
 
+from lxml import etree
+
 from .contracts import ContractError, fingerprint, timepoint
 from .https_transport import open_verified_https
 
@@ -22,6 +24,12 @@ CURVE_WRITING_GUIDANCE = ('10年期减2年期是名义期限利差。两端变�
 OPERATION = 'fed_h15_treasury_yields'
 PUBLISHER = '美联储H.15（FRED）'
 URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv'
+TREASURY_FEED = 'us_treasury'
+TREASURY_PUBLISHER = '美国财政部'
+TREASURY_URL = 'https://www.treas.gov/resource-center/data-chart-center/interest-rates/pages/xml'
+_ATOM = '{http://www.w3.org/2005/Atom}'
+_DATA = '{http://schemas.microsoft.com/ado/2007/08/dataservices}'
+_METADATA = '{http://schemas.microsoft.com/ado/2007/08/dataservices/metadata}'
 METHOD_SOURCE = 'https://home.treasury.gov/policy-issues/financing-the-government/interest-rate-statistics/treasury-yield-curve-methodology'
 FIELD = 'treasury_yield'
 PERIOD_BASIS = '美东日期固定期限收益率'
@@ -31,6 +39,7 @@ MAX_BYTES = 750_000
 _TREASURY = r'(?:美债|美国国债|美国公债)'
 _TENOR = re.compile(r'(?<!\d)(\d{1,2}|[一二两三四五六七八九十]{1,3})(?:年期|年(?=及|和|与|、)|[Yy](?![A-Za-z]))')
 _SHORT_TENOR = re.compile(r'(?:\d+|[一二两三四五六七八九十]+)个月(?:期|美债|收益率)')
+_PREVIOUS_SESSION = re.compile(r'(?:前|上)[一1](?:个)?(?:美国|美东|当地)?交易日')
 _BASIS_OUTSIDE_SCOPE = re.compile(r'通胀保值|实际收益率|真实利率|TIPS|盘中|分时|分钟|即时|期货|'
                                   r'(?:第二|第三|第[2-9]|[2-9]个?)交易日|(?:一周|一月|一个月)后', re.I)
 _UNRESOLVED_QUESTION = re.compile(r'归因|因果|为何|为什么|是不是.{0,12}导致|有多大影响|'
@@ -38,6 +47,13 @@ _UNRESOLVED_QUESTION = re.compile(r'归因|因果|为何|为什么|是不是.{0,
                                   r'预测|未来|接下来|能否持续|买入|卖出|推荐|持仓|收益策略|估值|'
                                   r'美元指数|汇率|美股|标普|纳指|大宗|期权|原油|黄金|通胀预期|期限溢价|'
                                   r'前一?次.{0,12}(?:收益率|美债反应|走势)|近两次', re.I)
+_READOUT_CLAUSE_WORDS = re.compile(
+    rf'{_TREASURY}|FOMC|美联储|H\.15|'
+    r'前一公布日|上一公布日|议息日|会议当日|决议日|发布当日|美东日期|当天|当日|前一日|'
+    r'(?:2|两|二|10|十)年(?:期|(?=[与和及、]))|长短端利差|期限利差|收益率|名义|'
+    r'变动|变化|相差|上升|下降|走阔|收窄|百分点|基点|'
+    r'核对|比较|对照|查询|列明|列出|给出|查看|计算|分别|同一|同时|'
+    r'相较于|相比于|相较|较|比|(?:几个|多少|各|请|再|与|和|及|的|了|由|至|在)|[\s、，,。；;：:！？?!（）()]', re.I)
 
 
 def requested_series(task):
@@ -95,6 +111,29 @@ def question_covered(task):
                for clause in research_request_clauses(question))
 
 
+def is_treasury_readout_clause(clause, *, allow_previous_session=False):
+    """Recognize a standalone nominal-yield comparison within a combined market question."""
+    if allow_previous_session:
+        clause = _PREVIOUS_SESSION.sub('', clause)
+    return bool(re.search(rf'{_TREASURY}|期限利差|长短端利差', clause)
+                and re.search(r'收益率|利差', clause)
+                and not _READOUT_CLAUSE_WORDS.sub('', clause))
+
+
+def requested_previous_session_matches(task, before, after):
+    """An older publication cannot stand in for the requested previous trading date."""
+    from .subject_scope import research_request_clauses
+
+    if not any(_PREVIOUS_SESSION.search(clause) and is_treasury_readout_clause(clause, allow_previous_session=True)
+               for clause in research_request_clauses(task['question'])):
+        return True
+    current = date.fromisoformat(after)
+    if current.weekday() >= 5:
+        return False
+    previous = current - timedelta(days=3 if current.weekday() == 0 else 1)
+    return before == previous.isoformat()
+
+
 def _window(release, cutoff, series):
     event = release.astimezone(EASTERN)
     as_of = timepoint(cutoff).astimezone(EASTERN)
@@ -120,12 +159,36 @@ def request_shape(scope):
 
 
 def validate_request(task, parameters):
-    if not (scope := study_scope(task)) or parameters != scope:
+    if (not isinstance(parameters, dict) or not (scope := study_scope(task))
+            or parameters not in (scope, alternate_parameters(task, scope))):
         raise ContractError('美债收益率查询须使用本任务已核对的FOMC日期和要求的期限。')
-    return scope
+    return parameters
+
+
+def alternate_parameters(task, scope):
+    from .draft_sources import _unquoted_local_scope
+    from .subject_scope import scope_question
+
+    text = _unquoted_local_scope(scope_question(task))
+    if re.search(r'(?:只|仅)(?:限|允许|查询|取|看|用|使用|采用|从|访问)*(?:FRED|美联储)|(?:不用|不查|禁止使用)美国财政部', text, re.I):
+        return None
+    return dict(scope, feed=TREASURY_FEED)
+
+
+def publisher(parameters):
+    return TREASURY_PUBLISHER if parameters.get('feed') == TREASURY_FEED else PUBLISHER
+
+
+def matches_scope(parameters, scope):
+    return parameters in (scope, dict(scope, feed=TREASURY_FEED))
 
 
 def source_url(parameters):
+    if parameters.get('feed') == TREASURY_FEED:
+        year = date.fromisoformat(parameters['end']).year
+        return TREASURY_URL+'?'+urlencode(dict(data='daily_treasury_yield_curve', field_tdr_date_value=year))
+    if 'feed' in parameters:
+        raise ContractError('美债收益率数据源未登记。')
     return URL+'?'+urlencode(dict(id=','.join(parameters['series']), cosd=parameters['start'], coed=parameters['end']))
 
 
@@ -150,21 +213,67 @@ def _parse(source_text, series, start, end):
     return tuple(cells)
 
 
+@lru_cache(maxsize=4)
+def _parse_treasury(raw, series, start, end):
+    parser = etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True)
+    try:
+        root = etree.fromstring(raw, parser)
+    except etree.XMLSyntaxError as error:
+        raise ContractError('美国财政部收益率原件无法解析。') from error
+    if (root.getroottree().docinfo.doctype or root.tag != _ATOM+'feed'
+            or root.findtext(_ATOM+'title') != 'DailyTreasuryYieldCurveRateData'):
+        raise ContractError('原件不是美国财政部名义国债收益率序列。')
+    fields = {'DGS2': _DATA+'BC_2YEAR', 'DGS10': _DATA+'BC_10YEAR'}
+    by_day = {}
+    for offset, entry in enumerate(root.findall(_ATOM+'entry'), 1):
+        properties = entry.find(_ATOM+'content/'+_METADATA+'properties')
+        if properties is None or len(days := properties.findall(_DATA+'NEW_DATE')) != 1:
+            raise ContractError('美国财政部收益率观测日期缺失或重复。')
+        value = days[0].text or ''
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T00:00:00(?:Z)?', value):
+            raise ContractError('美国财政部收益率观测日期格式不符。')
+        try:
+            day = date.fromisoformat(value[:10]).isoformat()
+        except ValueError as error:
+            raise ContractError('美国财政部收益率观测日期无效。') from error
+        if day in by_day or day[:4] != end[:4]:
+            raise ContractError('美国财政部收益率原件年份不符或观测日期重复。')
+        by_day[day] = cells = []
+        if not start <= day <= end:
+            continue
+        for code in series:
+            values = properties.findall(fields[code])
+            if not values:
+                continue
+            if len(values) != 1:
+                raise ContractError('美国财政部收益率期限字段重复。')
+            item = values[0]
+            if item.get(_METADATA+'null') == 'true' and item.text is None:
+                continue
+            token = item.text or ''
+            if not re.fullmatch(r'-?\d{1,2}(?:\.\d{1,4})?', token):
+                raise ContractError('美国财政部收益率字段不是有效百分比。')
+            cells.append((code, day, token, offset))
+    return tuple(cell for day in sorted(by_day) for cell in by_day[day])
+
+
 def validated_snapshot(snapshot, parameters):
     text = snapshot['original_text']
     raw = text.encode('utf-8')
     if (not raw or len(raw) > MAX_BYTES or snapshot['url'] != source_url(parameters)
             or snapshot['original_sha256'] != sha256(raw).hexdigest()):
         raise ContractError('H.15原始响应地址或摘要不一致。')
-    return _parse(text, tuple(parameters['series']), parameters['start'], parameters['end'])
+    args = tuple(parameters['series']), parameters['start'], parameters['end']
+    return _parse_treasury(raw, *args) if parameters.get('feed') == TREASURY_FEED else _parse(text, *args)
 
 
 def download_snapshot(parameters, timeout):
     url = source_url(parameters)
-    request = Request(url, headers={'Accept': 'text/csv,application/csv', 'Accept-Encoding': 'identity'})
+    media = ('application/xml', 'text/xml') if parameters.get('feed') == TREASURY_FEED else ('text/csv', 'application/csv')
+    request = Request(url, headers={'Accept': ','.join(media), 'Accept-Encoding': 'identity'})
     with open_verified_https(request, timeout=timeout, follow_redirects=False) as response:
-        if response.headers.get_content_type() not in ('text/csv', 'application/csv'):
-            raise ContractError('H.15未返回登记的CSV。')
+        if response.headers.get_content_type() not in media:
+            raise ContractError(f'{publisher(parameters)}未返回登记的收益率格式。')
         raw = response.read(MAX_BYTES+1)
     if not raw or len(raw) > MAX_BYTES:
         raise ContractError('H.15响应为空或超出登记长度。')
@@ -178,9 +287,10 @@ def cell_locator(code, row):
 def retained_cells(task, record, scope):
     from .evidence import current_query_reference
 
-    if scope and record.get('parameters') == scope and current_query_reference(task, record):
+    parameters = record.get('parameters')
+    if scope and matches_scope(parameters, scope) and current_query_reference(task, record):
         try:
-            cells = validated_snapshot(record['snapshot'], scope)
+            cells = validated_snapshot(record['snapshot'], parameters)
             prior = {code: day for code, day, _, _ in cells if day < scope['end']}
             return [cell for cell in cells if cell[1] in (scope['end'], prior.get(cell[0]))]
         except (ContractError, KeyError, TypeError, ValueError):
@@ -188,7 +298,7 @@ def retained_cells(task, record, scope):
     return ()
 
 
-def _pairs(facts, scope):
+def _pairs(facts, scope, *, alternate_refs=()):
     groups = {}
     for row in facts:
         if (row.get('source') == 'official' and row.get('locator', {}).get('kind') == FIELD
@@ -201,13 +311,28 @@ def _pairs(facts, scope):
         prior = max((day for day in days if day < current), default=None)
         if prior and len(days[prior]) == len(days.get(current, ())) == 1:
             options.setdefault(code, []).append((days[prior][0], days[current][0]))
-    return {code: candidates[0] for code, candidates in options.items()
-            if len({tuple((row['period'], Decimal(row['raw_value'])) for row in pair) for pair in candidates}) == 1}
+    agreed = {code: candidates for code, candidates in options.items()
+              if len({tuple((row['period'], Decimal(row['raw_value'])) for row in pair) for pair in candidates}) == 1}
+    if not alternate_refs:
+        return {code: candidates[0] for code, candidates in agreed.items()}
+    cohorts = {}
+    for code, candidates in agreed.items():
+        for pair in candidates:
+            cohorts.setdefault(pair[0]['artifact_id'], {})[code] = pair
+    if not cohorts:
+        return {}
+    best = max(cohorts, key=lambda ref: (len(cohorts[ref]), ref not in alternate_refs))
+    return cohorts[best]
+
+
+def _alternate_refs(records):
+    return {record['id'] for record in records if record.get('operation') == OPERATION
+            and record.get('parameters', {}).get('feed') == TREASURY_FEED}
 
 
 def selected_pairs(task, facts):
     scope = study_scope(task)
-    return _pairs(facts, scope) if scope else {}
+    return _pairs(facts, scope, alternate_refs=_alternate_refs(task.get('source_records', ()))) if scope else {}
 
 
 def frozen_pairs(content, facts):
@@ -231,15 +356,17 @@ def frozen_pairs(content, facts):
         return {}
     admitted = set()
     for record in sources:
-        if (record.get('source'), record.get('operation'), record.get('parameters')) != ('official', OPERATION, scope):
+        parameters = record.get('parameters')
+        if (record.get('source'), record.get('operation')) != ('official', OPERATION) or not matches_scope(parameters, scope):
             continue
         snapshot = record['snapshot']
         if record.get('hash') != fingerprint(snapshot):
             continue
         try:
-            admitted.update((record['id'], code, day, token, row) for code, day, token, row in validated_snapshot(snapshot, scope))
+            admitted.update((record['id'], code, day, token, row) for code, day, token, row in validated_snapshot(snapshot, parameters))
         except (ContractError, KeyError, TypeError, ValueError):
             continue
     return _pairs([row for row in facts if row.get('field') == FIELD
                    and row['locator'] == cell_locator(row['code'], row['locator'].get('row'))
-                   and (row['artifact_id'], row['code'], row['period'], row['raw_value'], row['locator']['row']) in admitted], scope)
+                   and (row['artifact_id'], row['code'], row['period'], row['raw_value'], row['locator']['row']) in admitted],
+                  scope, alternate_refs=_alternate_refs(sources))

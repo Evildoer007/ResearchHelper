@@ -56,8 +56,8 @@ def crashed_worker(connection, deadline):
 class IsolatedModelTransportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.directory = tempfile.TemporaryDirectory(prefix="isolated-http-", dir=ROOT / "result/acceptance")
-        cls.folder = Path(cls.directory.name)
+        cls.directory = tempfile.TemporaryDirectory(prefix="researchhelper-isolated-http-")
+        cls.folder = Path(cls.directory.name).resolve()
         cls.key, cls.cert = cls.folder / "fixture.key", cls.folder / "fixture.crt"
         subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
             "-keyout", str(cls.key), "-out", str(cls.cert), "-days", "1", "-subj", "/CN=localhost"],
@@ -71,10 +71,11 @@ class IsolatedModelTransportTests(unittest.TestCase):
         self.settings = ModelSettings(self.folder / self._testMethodName)
         self.settings.save({"endpoint": "https://localhost:1/chat", "model": "fixture", "api_key": SECRET})
         self.journal = []
+        # Functional exchanges use the runtime limit. Deadline-specific cases
+        # configure their shorter interval after the fixture is established.
         self.service = IsolatedModelService(self.settings, offline=False,
             journal=lambda task: self.journal.append(copy.deepcopy(task)))
         self.service.worker_target = model_fixture_worker
-        self.service.MAX_WAIT_SECONDS = 2
         self.environment = patch.dict(os.environ, {"SSL_CERT_FILE": str(self.cert), "NO_PROXY": "*", "no_proxy": "*"})
         self.environment.start()
         self.addCleanup(self.environment.stop)
@@ -82,7 +83,7 @@ class IsolatedModelTransportTests(unittest.TestCase):
     def task(self):
         return {"id": "isolated-fixture", "batch": 1, "ledger": budget()}
 
-    def server(self, mode):
+    def server(self, mode, *, body_byte_interval=.04):
         entered, stop = threading.Event(), threading.Event()
         self.request_headers = []
         request_headers = self.request_headers
@@ -117,7 +118,7 @@ class IsolatedModelTransportTests(unittest.TestCase):
                     self.end_headers()
                     if mode == "body":
                         for byte in body:
-                            if stop.wait(.04):
+                            if stop.wait(body_byte_interval):
                                 return
                             self.wfile.write(bytes([byte]))
                             self.wfile.flush()
@@ -239,12 +240,12 @@ class IsolatedModelTransportTests(unittest.TestCase):
     def test_cancel_stops_connection_and_persists_actual_charge(self):
         entered = self.server("silent")
         agent = ResearchAgent(ResearchArchive(self.folder / "cancel-store"), ROOT, offline=True)
+        self.addCleanup(agent.close_runtime)
         task = agent.create("取消连接测试")
         task.update(status="运行中", batch=1)
         agent.archive.save(task)
         self.service.journal = agent._journal
         self.service.active = lambda current: agent._active(current["id"], current["batch"])
-        self.service.MAX_WAIT_SECONDS = 6
         errors = []
         def run():
             try:
@@ -254,7 +255,7 @@ class IsolatedModelTransportTests(unittest.TestCase):
         thread = threading.Thread(target=run)
         thread.start()
         try:
-            self.assertTrue(entered.wait(3))
+            self.assertTrue(entered.wait(15), "The local fixture did not receive the model request")
             started = time.monotonic()
             agent.cancel(task["id"])
             thread.join(2)

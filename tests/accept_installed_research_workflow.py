@@ -189,25 +189,6 @@ class InstalledApp(ActualNativeApp):
         self.backend_url()
         self.control('activate')
 
-    def login(self):
-        # Startup may restore a session after the first AX snapshot. Wait for
-        # either real destination instead of requiring a login that never appears.
-        deadline = time.monotonic() + 30
-        attempted = False
-        while time.monotonic() < deadline:
-            items = self.control('snapshot')['items']
-            buttons = {n.get(key) for n in items if 'AXPress' in n.get('actions', []) for key in ('title', 'description')}
-            if {'ResChat', 'ResDesk'}.issubset(buttons):
-                return
-            if not attempted and any('登录' in (n['title'], n['description']) for n in items):
-                self.control('set', '账号', 'admin')
-                self.control('set', '密码', '66666666')
-                self.control('press', '登录')
-                attempted = True
-            time.sleep(.25)
-        self.observe('startup-not-ready');self.capture('startup-not-ready')
-        raise RuntimeError('Native startup did not reach the login or research surface')
-
     def text(self):
         return '\n'.join(str(n.get(k, '')) for n in self.control('snapshot')['items']
                          for k in ('title', 'description', 'value'))

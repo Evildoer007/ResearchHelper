@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class AutonomousInterfaceTests(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(prefix="autonomous-interface-", dir=ROOT / "result/acceptance")
+        folder = tempfile.TemporaryDirectory(prefix="researchhelper-autonomous-interface-")
         self.addCleanup(folder.cleanup)
         # A trusted test launcher chooses this policy. Browser requests cannot.
         self.server = make_server(folder.name, ROOT, offline=False)

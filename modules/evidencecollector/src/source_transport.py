@@ -199,6 +199,10 @@ def _source_worker(connection, deadline):
             from .nfra_bank_statistics import download_snapshot
             send({'kind': 'stage', 'stage': '获取商业银行监管统计', 'network_request_started': True})
             payload = download_snapshot(spec['url'], remaining)
+        elif operation_kind == 'official_sse_financial_overview':
+            from .sse_financial_overview import download
+            send({'kind': 'stage', 'stage': '获取上交所经营业绩概览', 'network_request_started': True})
+            payload = download(spec['parameters'], remaining)
         elif operation_kind=='official_index':
             from .index_sources import download_csi_blob,csi_catalogue_contents,parse_csi_workbook
             import base64
@@ -272,7 +276,13 @@ def _source_worker(connection, deadline):
     except (TimeoutError, socket.timeout):
         send({"kind": "failure", "code": "transport_timeout", "record": record})
     except urllib.error.URLError as error:
-        code = "transport_timeout" if isinstance(error.reason, (TimeoutError, socket.timeout)) else "tls_failure" if isinstance(error.reason, ssl.SSLError) else "connection_failed"
+        reason = error.reason
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            code = 'transport_timeout'
+        elif isinstance(reason, (ssl.SSLEOFError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            code = 'connection_interrupted'
+        else:
+            code = 'tls_failure' if isinstance(reason, ssl.SSLError) else 'connection_failed'
         send({"kind": "failure", "code": code, "record": record})
     except http.client.IncompleteRead:
         send({"kind": "failure", "code": "response_incomplete", "record": record})
@@ -299,7 +309,8 @@ def _source_worker(connection, deadline):
 
 
 def official_html(task,url,started,timeout,event,*,active=None,on_stage=None):
-    return run_isolated(task,dict(kind='official_html',url=url),started,timeout,event,_source_worker,
+    spec = dict(kind='official_html', url=url, bounded_public_retry=event.get('public_retry_eligible', False))
+    return run_isolated(task,spec,started,timeout,event,_source_worker,
         active=active,label='官方资料',allowed_stages={'获取官方资料'},on_stage=on_stage)
 
 
@@ -349,6 +360,12 @@ def official_hkex_day_close(task, parameters, started, timeout, event, *, active
     return run_isolated(task, dict(kind='official_hkex_day_close', parameters=parameters), started, timeout,
         event, _source_worker, active=active, label='香港交易所主板日报',
         allowed_stages={'获取香港交易所主板日报'}, on_stage=on_stage)
+
+
+def official_sse_financial_overview(task, parameters, started, timeout, event, *, active=None, on_stage=None):
+    return run_isolated(task, dict(kind='official_sse_financial_overview', parameters=parameters), started, timeout,
+        event, _source_worker, active=active, label='上交所经营业绩概览',
+        allowed_stages={'获取上交所经营业绩概览'}, on_stage=on_stage)
 
 
 def official_h15_treasury_yields(task, parameters, started, timeout, event, *, active=None, on_stage=None):

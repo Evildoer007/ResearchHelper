@@ -1,7 +1,7 @@
 """A local PDF parse retains acquisition lineage without approving any fact."""
 import base64
 import copy
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import gzip
 import hashlib
 import json
@@ -26,6 +26,7 @@ class OriginalReparseLineageTests(unittest.TestCase):
         cls.fixture_hash = hashlib.sha256(FIXTURE.read_bytes()).hexdigest()
         fixture = json.loads(gzip.decompress(FIXTURE.read_bytes()))
         cls.before = fixture['task']
+        cls.delivery_snapshot = None
         cls.spec = fixture['financial_specs'][0]
         cls.prior = next(row for row in cls.before['source_records'] if row['kind'] == 'filing')
         cls.prior_reference = current_original_reference(cls.before, cls.prior)
@@ -151,26 +152,41 @@ class OriginalReparseLineageTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             candidate_evidence(self.task, self.current, spec)
 
+    def render_delivery(self):
+        """Render the real filing once, before branching into independent archive mutations."""
+        folder = tempfile.TemporaryDirectory(prefix='frozen-original-', dir=ROOT / 'result/acceptance')
+        self.addClassCleanup(folder.cleanup)
+        archive = ResearchArchive(Path(folder.name))
+        agent = ResearchAgent(archive, ROOT, offline=True)
+        try:
+            task = copy.deepcopy(self.after)
+            task['revision'] = 0
+            task['ledger']['limits']['seconds'] = 1200
+            archive.save(task)
+            material = self.prior['snapshot']['material']
+            payload = base64.b64decode(material['original_base64'], validate=True)
+            original_id = archive.retain_original(task, 'filing', material['name'], payload, self.prior['directory'])
+            host = json.loads(gzip.decompress(FIXTURE.read_bytes()))['host_proposal']
+            host['data_requests'] = []
+            delivered = agent.start(task['id'], host)
+            self.assertTrue(delivered.get('delivery'), delivered.get('error'))
+            return archive, delivered, original_id
+        finally:
+            agent.close_runtime()
+
     @contextmanager
     def frozen_copy(self):
-        with tempfile.TemporaryDirectory(prefix='frozen-original-', dir=ROOT / 'result/acceptance') as work:
-            agent = ResearchAgent(ResearchArchive(Path(work)), ROOT, offline=True)
+        if self.delivery_snapshot is None:
+            type(self).delivery_snapshot = self.render_delivery()
+        original, delivered, original_id = self.delivery_snapshot
+        with tempfile.TemporaryDirectory(prefix='original-branch-', dir=ROOT / 'result/acceptance') as work:
+            archive = ResearchArchive(Path(work))
+            with closing(original.connect()) as source, closing(archive.connect()) as target:
+                source.backup(target)
+            agent = ResearchAgent(archive, ROOT, offline=True)
             try:
-                task = copy.deepcopy(self.after)
-                task['revision'] = 0
-                # This copy tests archive identity after delivery. Keep the
-                # fixture's actual spending and allow time for a fresh render.
-                task['ledger']['limits']['seconds'] = 1200
-                agent.archive.save(task)
-                payload = base64.b64decode(self.prior['snapshot']['material']['original_base64'], validate=True)
-                original_id = agent.archive.retain_original(task, 'filing',
-                    self.prior['snapshot']['material']['name'], payload, self.prior['directory'])
-                fixture = json.loads(gzip.decompress(FIXTURE.read_bytes()))
-                host = copy.deepcopy(fixture['host_proposal'])
-                host['data_requests'] = []
-                delivered = agent.start(task['id'], host)
-                self.assertTrue(delivered.get('delivery'), delivered.get('error'))
-                yield agent, delivered, original_id
+                self.assertEqual(fingerprint(archive.get(delivered['id'])), fingerprint(delivered))
+                yield agent, copy.deepcopy(delivered), original_id
             finally:
                 agent.close_runtime()
 

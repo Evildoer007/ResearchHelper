@@ -3,9 +3,12 @@ import copy
 from html.parser import HTMLParser
 from pathlib import Path
 import unittest
+from lxml import html
 
 from tests.argument_review_fixture import ENTITY, financial_review_fixture
 from researchhelper.contracts import fingerprint
+from researchhelper.publication_content import calculation_number, share_price_reading_places
+from researchhelper.report_designer import _keep_quantity_punctuation
 from researchhelper.reports import READER_VERSION, report_heading
 from researchhelper.visual import (render, statement_display_text, statement_paragraphs,
     reading_diagnostics)
@@ -117,6 +120,49 @@ class ReportReadingPrecisionTests(unittest.TestCase):
     def test_price_per_unit_is_not_formatted_like_company_revenue(self):
         record,content=self.quantity(1234.5678,'元','evidence','close')
         self.assertEqual(statement_display_text(record,'answer',content),'1234.5678元')
+
+    def test_quote_labels_keep_exact_digits_and_unknown_units_in_their_own_scope(self):
+        from researchhelper.draft_visuals import display_observation
+        from researchhelper.publication_content import detailed_observation_reading, observation_value
+        from researchhelper.visual_selection import select_figures
+
+        rows = [dict(id=f'D{index}', field='close', unit='元/股', value=float(raw), raw_value=raw)
+                for index, raw in enumerate(('1.0000080', '1.0000100', '1.0000090'), 1)]
+        expected = ['1.000008', '1.00001', '1.000009']
+        self.assertEqual([display_observation(row) for row in rows], expected)
+        self.assertEqual([detailed_observation_reading(row)[0] for row in rows], expected)
+        self.assertEqual(observation_value(rows[0]), '1.0000080')
+        self.assertEqual(display_observation(dict(rows[0], field='unit_nav')), '1.0000080')
+        self.assertEqual(display_observation(dict(rows[0], raw_unit='港元')), '1.0000080')
+        self.assertEqual(display_observation(dict(rows[0], unit='')), '1.0000080')
+        chart, = select_figures({'draft': {'facts': rows}}, [dict(name='收盘价', type='line', unit='元/股',
+            dates=['2026-10-13', '2026-10-14', '2026-10-15'], values=[row['value'] for row in rows],
+            data_refs=[row['id'] for row in rows])])
+        self.assertEqual(chart['auto_visual']['data']['priceLabels'], expected)
+        table = chart['auto_visual']['ledger']['rows'][0]
+        self.assertEqual(table['cells'], ['1.000008', '1.000009', '1.000008至1.00001'])
+
+    def test_share_valuations_keep_extra_digits_only_for_close_readings(self):
+        content = {'calculations': [dict(output=dict(value=8.6364, unit='元/股'),
+                                         inputs=dict(price=8.6354))]}
+        places = share_price_reading_places(content)
+        self.assertEqual(places, 3)
+        self.assertEqual(calculation_number(8.6354, unit='元/股', method='', share_places=places), '8.635')
+        self.assertEqual(calculation_number(8.6364, unit='元/股', method='', share_places=places), '8.636')
+        self.assertEqual(calculation_number(0.000001, unit='元/股', method=''), '0.000001')
+
+    def test_quantity_link_keeps_closing_punctuation_outside_the_link_but_inside_its_visual_group(self):
+        paper = html.fromstring('<main><p>维持在<a class="quantity-link" href="#policy">3.75%至4%</a>。下一句。</p>'
+                                '<p><span class="quantity-with-unit"><a class="quantity-link" href="#price">8.64</a>'
+                                '元/股</span>，上一期不同。</p></main>')
+        text = paper.text_content()
+        _keep_quantity_punctuation(paper)
+        first, second = paper.xpath('.//span[@class="quantity-with-unit"]')
+        self.assertEqual(first.text_content(), '3.75%至4%。')
+        self.assertEqual(second.text_content(), '8.64元/股，')
+        self.assertEqual(paper.xpath('.//a/text()'), ['3.75%至4%', '8.64'])
+        self.assertEqual(paper.xpath('.//a/@href'), ['#policy', '#price'])
+        self.assertEqual(paper.text_content(), text)
 
     def test_no_new_statement_when_integrity_or_span_does_not_match(self):
         for change in ('hash','span','value'):

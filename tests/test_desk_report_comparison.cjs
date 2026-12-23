@@ -107,6 +107,18 @@ test('current evidence and conditions are matched to their own titles and positi
  assert.doesNotMatch(summary,/其他论点|盈利增速转负|已触发|未触发/);
 });
 
+test('first arguments after an outline show their evidence and one historical condition note',()=>{
+ const value=task(),change=value.changes.draft_report_comparison;
+ change.prior.logics=[];
+ value.draft_logic_evidence=change.current.logics.map(({position,title})=>
+  ({position,title,evidence:position===1?'20日中有19日高于前高。':'近5日成交量减少29.8%。'}));
+ const summary=render(value).split('</section>')[0];
+ assert.equal((summary.match(/上版未形成策略逻辑/g)||[]).length,1);
+ assert.match(summary,/19日高于前高/);
+ assert.match(summary,/成交量减少29.8%/);
+ assert.doesNotMatch(summary,/本版未单列|未登记|已触发|未触发/);
+});
+
 test('duplicate titles are never paired by array position',()=>{
  const value=task();
  value.changes.draft_report_comparison.prior.logics.push({position:3,title:'规模变化',claim:'另一种观点',implication:''});

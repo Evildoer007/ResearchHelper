@@ -1,13 +1,13 @@
 """Versioned batch requests and per-table coverage; no network or old mutations."""
 import copy
-import gzip
-import hashlib
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests.market_observation_fixtures import (ETF_UNIT_NAV_AND_SHARES, append_simulated_ifind_response,
+                                               retained_etf_week, retained_limit_policy)
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import ContractError, fingerprint
 from researchhelper.engine import ResearchAgent
@@ -20,7 +20,6 @@ from researchhelper.knowledge import ResearchKnowledge
 from researchhelper.reports import compose, check_content
 
 ROOT = Path(__file__).resolve().parents[1]
-RETAINED = ROOT/'result/acceptance/multimarket-fixed-api-zccl8xwm/task.json.gz'
 
 
 def literal(schema):
@@ -31,22 +30,33 @@ def literal(schema):
     return {'string':'', 'boolean':False, 'integer':0, 'number':0, 'null':None}.get(schema.get('type'))
 
 
-class SeriesBatchTests(unittest.TestCase):
+class _BatchCase(unittest.TestCase):
     def setUp(self):
-        self.original = RETAINED.read_bytes()
-        self.task = json.loads(gzip.decompress(self.original))
-        self.task['series_batch_version'] = 1
-        self.task['input_hash'] = input_fingerprint(self.task)
-        sources = [s for s in self.task['source_records'] if s['operation'] == 'date_sequence']
-        self.params = copy.deepcopy(sources[0]['parameters'])
-        self.params['codes'] = '510300.SH,159919.SZ'
-        self.payload = dict(errorcode=0, tables=[copy.deepcopy(s['snapshot']['tables'][0]) for s in sources])
         guard = patch('socket.socket.connect', side_effect=AssertionError('No network'))
         guard.start(); self.addCleanup(guard.stop)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        agent = ResearchAgent(ResearchArchive(folder.name), ROOT, offline=True, require_argument_support=True)
+        self.addCleanup(agent.close_runtime)
+        with patch('researchhelper.engine.now', return_value='2026-10-28T10:00:00+00:00'):
+            self.task = agent.create('核对两只ETF的净值和份额', entry='ETF',
+                                     objects=['510300.SH', '159919.SZ'], research_mode='current')
+        self.task['synthetic'] = True
+        append_simulated_ifind_response(self.task, 'get_limit_policy', {}, retained_limit_policy())
+        self.original = ETF_UNIT_NAV_AND_SHARES.read_bytes()
+        self.params, self.payload = retained_etf_week()
+        self.params['codes'] = '510300.SH,159919.SZ'
+        # The second table is a synthetic cross-code control, not a captured NAV.
+        first, = self.payload['tables']
+        self.payload['tables'].append(dict(thscode='159919.SZ', time=first['time'].copy(),
+            table=dict(ths_unit_nvnf_fund=[1.01, 1.02, 1.03, 1.04, 1.05],
+                       ths_fund_shares_fund=[150, 160, 170, 180, 190])))
 
     def tearDown(self):
-        self.assertEqual(RETAINED.read_bytes(), self.original)
+        self.assertEqual(ETF_UNIT_NAV_AND_SHARES.read_bytes(), self.original)
 
+
+class SeriesBatchTests(_BatchCase):
     def test_actual_account_policy_enables_same_family_batch(self):
         capacity = batch_capacity(self.task)
         self.assertEqual(capacity['max_codes'], 20)
@@ -191,13 +201,9 @@ class SeriesBatchTests(unittest.TestCase):
             self.assertEqual(content['series_batch_version'], 1)
 
 
-class PartialDateSeriesDraftTests(unittest.TestCase):
+class PartialDateSeriesDraftTests(_BatchCase):
     def setUp(self):
-        retained = SeriesBatchTests()
-        retained.setUp()
-        self.addCleanup(retained.doCleanups)
-        self.addCleanup(retained.tearDown)
-        self.task, self.params, self.payload = retained.task, retained.params, retained.payload
+        super().setUp()
         ResearchAgent._apply_draft_policies(self.task)
         self.task['input_hash'] = input_fingerprint(self.task)
 

@@ -864,6 +864,8 @@ API认证失败、解析错误、计算错误和保存错误属于执行问题�
 
 阶段不设前置查看锁。未产生内容时显示等待或不可用原因，不用演示数据填充运行结果。
 
+对单只股票的近期行情回顾，名称能唯一定位时直接取数，存在多个上市代码时先让用户选择。只回复候选代码也应沿用原问题的期间，再按选定代码获取收盘价、成交量和成交额。基础回顾可在本地完成，额外要求的财务分析、跨市场比较和未来判断仍需分别取证。
+
 #### 5.6.1 工作区与页面入口
 
 界面围绕研究任务组织，不把组件直接做成等数量菜单。左侧提供新建任务、任务历史、知识与模板、报告库和设置；知识与模板只显示已经登记的内容及适用范围，不把计划能力标为可用。报告库和任务历史引用同一交付记录，不另存一套脱离任务的结论。
@@ -972,7 +974,7 @@ ResChat发送追问时绑定当前显示的父轮修订。另一窗口已经更�
 
 标准报告正文采用12px，图表及说明采用11px，小标题按层级适度放大。HTML正文以A4宽度排版，纵向长度随完整内容变化；详细版沿用同一版式，在相应逻辑处展开数据、方法、反证及来源。字体下限按工作台与独立报告分别规定，打印保留完整正文。
 
-正文、图卡和计算依据中的同一核算结果使用一致的十进制显示精度。普通比例通常显示两位小数，已登记的ETF净值折溢价口径保留四位，已有专用计算读数沿用其口径。极小非零结果保留有效位及正负号。证据原值、计算记录和数据附件保留完整精度与原单位。
+正文、图卡和计算依据中的同一核算结果使用一致的十进制显示精度。普通比例和每股估值通常显示两位小数，估值和参考价过于接近时保留可区分的精度。已登记的ETF净值折溢价口径保留四位，已有专用计算读数沿用其口径。极小非零结果保留有效位及正负号。证据原值、计算记录和数据附件保留完整精度与原单位。
 
 ### 6.2 判断追踪
 
@@ -1490,10 +1492,10 @@ ResearchAnalyzer先核验处置、清偿与分配条件，计算一年后股东�
 
 |已检查的依据|OH实际设计|ResearchHelper采用的原则与差异|
 |---|---|---|
-|[模块目录](/Users/haoranxu/Desktop/OptionHelper/core/src/runtime/protocol/tool_catalog.py)、[维护手册](/Users/haoranxu/Desktop/OptionHelper/maintenance/maintainer-guide.md)|DataFetcher、Recommender、Payoffer、Pricer、Backtester、Reporter、Designer按能力登记；七模块不对应七页面|RH用独立名称与rh_标识登记六个业务模块，主编排与共享底座不算业务模块；权益分析不照搬衍生品计算模块|
-|[知识管理规范](/Users/haoranxu/Desktop/OptionHelper/references/knowledger-manager.md)、[唯一加载器](/Users/haoranxu/Desktop/OptionHelper/core/src/runtime/knowledger/registry_loader.py)|OptionList、OptionLib、OptionReg身份与规则修订对应，普通运行只读，机器规则统一加载|RH采用权威条目与派生索引，按类型附说明和方法约束，不强制维护三库；保留统一口径、版本与运行只读原则，不共享OH资料源或加载器|
-|[知识检索](/Users/haoranxu/Desktop/OptionHelper/core/src/runtime/knowledger/search.py)、[解读约束](/Users/haoranxu/Desktop/OptionHelper/core/src/runtime/knowledger/interpretation.py)|相关检索保留必要原文，区分规则说明、条件推导与已完成计算|RH保留知识出处和完整必要条件，区分一般机制、示例、本次证据与实际计算；知识关联不是业务暴露证明|
-|[Reporter请求契约](/Users/haoranxu/Desktop/OptionHelper/modules/reporter/references/report-request-contract.md)|显式绑定任务、候选和运行引用，不搜索最近运行结果|ReportComposer读取指定研究版本，不要求RH具备衍生品合同快照，不从OH结果目录找内容|
-|[Designer数据契约](/Users/haoranxu/Desktop/OptionHelper/modules/designer/references/report-data-contract.md)、[输出约定](/Users/haoranxu/Desktop/OptionHelper/modules/designer/references/output-formats.md)|事实、设计、交付格式分离；Card与Report有各自边界|RH标准报告仍有高密度图表，详细报告展开研究论证；ResearchDesigner与ArtifactExporter各有主责，不照搬OH无图Card、Quote或七章衍生品模板|
+|模块目录（`OptionHelper/core/src/runtime/protocol/tool_catalog.py`）、维护手册（`OptionHelper/maintenance/maintainer-guide.md`）|DataFetcher、Recommender、Payoffer、Pricer、Backtester、Reporter、Designer按能力登记；七模块不对应七页面|RH用独立名称与rh_标识登记六个业务模块，主编排与共享底座不算业务模块；权益分析不照搬衍生品计算模块|
+|知识管理规范（`OptionHelper/references/knowledger-manager.md`）、唯一加载器（`OptionHelper/core/src/runtime/knowledger/registry_loader.py`）|OptionList、OptionLib、OptionReg身份与规则修订对应，普通运行只读，机器规则统一加载|RH采用权威条目与派生索引，按类型附说明和方法约束，不强制维护三库；保留统一口径、版本与运行只读原则，不共享OH资料源或加载器|
+|知识检索（`OptionHelper/core/src/runtime/knowledger/search.py`）、解读约束（`OptionHelper/core/src/runtime/knowledger/interpretation.py`）|相关检索保留必要原文，区分规则说明、条件推导与已完成计算|RH保留知识出处和完整必要条件，区分一般机制、示例、本次证据与实际计算；知识关联不是业务暴露证明|
+|Reporter请求契约（`OptionHelper/modules/reporter/references/report-request-contract.md`）|显式绑定任务、候选和运行引用，不搜索最近运行结果|ReportComposer读取指定研究版本，不要求RH具备衍生品合同快照，不从OH结果目录找内容|
+|Designer数据契约（`OptionHelper/modules/designer/references/report-data-contract.md`）、输出约定（`OptionHelper/modules/designer/references/output-formats.md`）|事实、设计、交付格式分离；Card与Report有各自边界|RH标准报告仍有高密度图表，详细报告展开研究论证；ResearchDesigner与ArtifactExporter各有主责，不照搬OH无图Card、Quote或七章衍生品模板|
 
 名称、工具目录、包根、协议、配置和存储隔离均属于首版验收要求。未来兼容需按第6.4节另行设计适配与验证，不能因参考了这些文档就声称已经兼容、可以直接调用或OH文件已获修改授权。

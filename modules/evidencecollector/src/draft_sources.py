@@ -8,6 +8,7 @@ from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 from datetime import date, datetime, timedelta
 from collections import Counter
+from functools import lru_cache
 import base64
 import hashlib
 import math
@@ -21,7 +22,8 @@ from .subject_scope import QUOTED_TEXT, excluded_subjects, subject_allowed
 
 NUMBER = re.compile(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z')
 FINANCIAL_BATCH_COLUMNS_READER = 28
-VERSION = FINANCIAL_BATCH_COLUMNS_READER
+STOCK_VALUATION_UNIT_READER = 29
+VERSION = STOCK_VALUATION_UNIT_READER
 READER_POLICY = 'draft_source_reader_version'
 SCOPE_VERSION = 3
 CODE_FIELDS = ('thscode', 'ts_code', '股票代码', '证券代码')
@@ -639,6 +641,62 @@ def _bound_financial_scope(record):
             continue
         scope['tables'][index]['cells'].setdefault(field, set()).add(row)
     return scope
+
+
+def comparable_statement_cells(task, rows, owned):
+    """Bind a within-field comparison to the vendor's actual unit and statement selectors.
+
+    An echoed default UNIT can cancel in a ratio for the same function. It
+    cannot establish an amount in yuan or make two different fields comparable.
+    """
+    scopes = {}
+    for row in rows:
+        record = owned.get(row.get('artifact_id'))
+        if (not record or row.get('source') != 'ifind' or row.get('period_basis') != '请求D报告期'
+                or (record.get('kind'), record.get('source'), record.get('operation')) !=
+                   ('api', 'ifind', 'basic_data_service')
+                or not record.get('hash') or not record.get('request_hash')
+                or record.get('status') not in ('成功待核验', '已解析')
+                or not row.get('series_basis')):
+            continue
+        if record['id'] not in scopes:
+            scopes[record['id']] = {} if _source_issue(task, record) else _bound_financial_scope(record)
+        scope = scopes[record['id']]
+        field, day, code = row['field'], row['period'], row['code']
+        locator = row.get('locator') or {}
+        table, index = locator.get('table'), locator.get('row')
+        if (scope.get('request_fields', {}).get(field) != [day, '1'] or not _financial_period(day)
+                or locator.get('field') != field or type(table) is not int or type(index) is not int):
+            continue
+        selection = scope['tables'].get(table, {})
+        if index not in selection.get('cells', {}).get(field, ()) or selection['codes'][index] != code:
+            continue
+        snapshot = record['snapshot']
+        raw = _raw_cell(snapshot['tables'][table]['table'][field], index)
+        if type(raw) not in (int, float) or raw != row.get('raw_value') or raw != row.get('value'):
+            continue
+        echo = next(item for item in snapshot['inputParams']['params'] if item['function'] == field)
+        selectors = {p['name']: p.get('value') for p in echo['params'] if p['name'] != 'FDREPORT'}
+        if not echo.get('id') or not isinstance(selectors.get('UNIT'), str) or selectors.get('THSCODE', '') not in ('', code):
+            continue
+        origin = None
+        if 'archive_reuse' in record:
+            reuse = record['archive_reuse']
+            if (not isinstance(reuse, dict) or reuse.get('snapshot_hash') != record['hash']
+                    or record.get('input_hash') != task.get('input_hash')
+                    or not reuse.get('task_id') or not reuse.get('research_version')
+                    or [code, field, day, '1'] not in (reuse.get('cells') or ())):
+                continue
+            origin = (reuse['task_id'], reuse['research_version'])
+        else:
+            # Live iFinD records carry acquisition receipts, archived imports
+            # carry the importing task's input hash instead.
+            receipt = record.get('acquisition')
+            if (not isinstance(receipt, dict) or receipt.get('snapshot_hash') != record['hash']
+                    or any(receipt.get(k) != record[k] for k in ('task_id', 'research_version', 'request_hash', 'obtained_at'))):
+                continue
+        basis = (origin, echo['id'], fingerprint(selectors), row['series_basis'], row['unit'], row.get('unit_basis'))
+        yield row, basis
 
 
 def retained_financial_statements(task, rows):
@@ -1739,7 +1797,7 @@ def observations(task):
     from .etf_trading import CELL_KIND as ETF_TRADING_CELL, FIELDS as ETF_TRADING_FIELDS, source_cells
     from .mainland_quotes import (DAILY_OPERATIONS, ETF_DAILY, STOCK_CELL_KIND, STOCK_DAILY,
                                   close_windows as mainland_windows, ifind_window_matches, latest_close_cell,
-                                  latest_close_scope as mainland_latest_scope, window_close_cells)
+                                  latest_close_scopes as mainland_latest_scopes, window_close_cells, window_previous_day)
     from .mainland_schedule import possible_session_day
     from .financial_data import (cash_bridge_observation_cells, cash_bridge_reported_comparisons,
                                  matched_summary_comparison, retained_cash_bridge, stated_cash_bridge_scope)
@@ -1751,6 +1809,10 @@ def observations(task):
     from .lpr_rates import (FIELD as LPR_FIELD, NAMES as LPR_NAMES, OPERATION as LPR_OPERATION,
                             cell_locator as lpr_locator, retained_cells as lpr_cells, study_scope as lpr_scope)
     from .nfra_bank_statistics import FIELD as NFRA_MARGIN, OPERATION as NFRA_STATISTICS, retained_cells as nfra_cells
+    from .sse_financial_overview import (FIELDS as SSE_FINANCIAL_FIELDS, OPERATION as SSE_FINANCE,
+                                        PUBLISHER as SSE_FINANCE_NAME, UNIT as SSE_FINANCE_UNIT,
+                                        cell_locator as sse_financial_locator,
+                                        retained_cells as sse_financial_cells, source_page as sse_financial_page)
     from .stock_quality import BASIS as STOCK_QUALITY_BASIS, filing_cells as quality_cells, study_scope as stock_scope
     from .event_market import (HK_CURRENCIES, HK_PERIOD_BASIS, INDEX_NAMES as EVENT_INDEX_NAMES,
                                MAINLAND_OPERATION as MAINLAND_EVENT_HISTORY, MAINLAND_PERIOD_BASIS,
@@ -1759,11 +1821,14 @@ def observations(task):
                                market_scopes, price_trend_scopes, record_matches_price_scope, retained_rows)
     from .hkex_quotes import OPERATION as HKEX_CLOSE, close_windows as hk_close_windows
     from .treasury_rates import (FIELD as H15_FIELD, NAMES as H15_NAMES, OPERATION as H15_YIELDS,
+                                TREASURY_FEED,
                                 PERIOD_BASIS as H15_PERIOD_BASIS, cell_locator, retained_cells, study_scope as treasury_scope)
     from .index_sources import industry_operating_scope, selected_weight_rows, stated_weight_sheets
     from .market_calendar import retained_calendars
-    from .market_series import SERIES_LABELS, OBSERVATION_POLICY, OBSERVATION_VERSION
+    from .market_series import SERIES_LABELS, OBSERVATION_POLICY, OBSERVATION_VERSION, stock_valuation_unit_reference
     reader = _reader_version(task) or 0
+    stock_valuation_units = (reader >= STOCK_VALUATION_UNIT_READER
+                             and task.get('research_mode') == 'current' and market_cell_binding_enabled(task))
     calibrated = evidence_definitions(2 if reader>=9 else 1)
     economic = _economic_metadata(task)
     facts = []
@@ -1777,7 +1842,7 @@ def observations(task):
     bridge_scope = stated_cash_bridge_scope(task)
     peer_scope = peer_financial_scope(task)
     etf_scope = etf_comparison_scope(task)
-    mainland_latest = mainland_latest_scope(task)
+    mainland_latest = mainland_latest_scopes(task)
     mainland_close_windows = mainland_windows(task)
     industry_scope = industry_operating_scope(task)
     chain_scope = study_scope(task)
@@ -1796,13 +1861,16 @@ def observations(task):
     if dated := hk_dated_close_scope(task):
         event_price_scopes.append(dated)
     listed_window_readout = stated_close_window_readout(task, for_report=True)
-    from .hkex_quotes import latest_close_scope
-    if hk_latest := latest_close_scope(task):
-        event_price_scopes.append(hk_latest)
+    from .hkex_quotes import latest_close_scopes as hk_latest_scopes
+    event_price_scopes.extend(hk_latest_scopes(task))
     treasuries = treasury_scope(task)
     cash_bridge = retained_cash_bridge(task, bridge_scope,
         records=[row for row in task.get('source_records', ()) if row['id'] not in superseded
                  and row.get('kind') == 'filing' and _owned(task, row) and not _source_issue(task, row)])
+
+    # A column's reviewed metadata is stable for this one read. Never reuse
+    # it across tasks or across an independent replay of the same task.
+    field_definition = lru_cache(maxsize=128)(definition)
 
     def append(record, code, field, label, period, raw, unit, locator, *, name='', role='time', basis=None,
                period_basis=None, unit_reference=None, previous_close_for=None):
@@ -1825,7 +1893,7 @@ def observations(task):
             unit_basis='来源字面口径' if unit else '接口未明确标注', locator=locator,
             status='原始取数', object_label=str(name or code or ''), axis_role=role,
             series_basis=fingerprint(dict(source=record.get('source'), operation=record.get('operation'), basis=basis)))
-        metadata = definition(field)
+        metadata = field_definition(field)
         if metadata and metadata.get('period_kind') == 'point_in_time':
             result['period_kind'] = 'point_in_time'
         if reader>=8:
@@ -1861,18 +1929,39 @@ def observations(task):
         if record.get('id') in superseded or not _owned(task, record) or _source_issue(task,record):
             continue
         origin = (record.get('source'), record.get('operation'))
-        if mainland_close_windows and origin[0] == 'official' and origin[1] in DAILY_OPERATIONS and current_query_reference(task, record):
-            for cell in window_close_cells(task, record, mainland_close_windows):
-                count = len(facts)
+        if origin == ('official', SSE_FINANCE):
+            code = record['parameters']['code']
+            for cell in sse_financial_cells(task, record):
+                field, period = cell['field'], cell['period']
+                locator = sse_financial_locator(cell)
+                reference = dict(kind='registered_field', registry='official.'+SSE_FINANCE,
+                                 artifact_id=record['id'], snapshot_hash=record['hash'], locator=locator,
+                                 raw_unit=SSE_FINANCE_UNIT, url=sse_financial_page(code, period))
+                before = len(facts)
+                append(record, code, field, SSE_FINANCIAL_FIELDS[field][1], period, cell['value'],
+                       SSE_FINANCE_UNIT, locator, basis={'scope': SSE_FINANCE}, period_basis=SSE_FINANCE_NAME,
+                       unit_reference=reference)
+                if len(facts) > before:
+                    facts[-1].update(source_operation=SSE_FINANCE, currency='RMB', raw_unit=SSE_FINANCE_UNIT)
+            continue
+        registered_close = (origin[0] == 'official' and origin[1] in DAILY_OPERATIONS
+                            and (mainland_latest or mainland_close_windows) and current_query_reference(task, record))
+        if registered_close:
+            window_cells = window_close_cells(task, record, mainland_close_windows, close_calendars or ())
+            for cell in window_cells:
+                previous = cell.get('previous_close_for')
+                bucket = previous_closes if previous else facts
+                count = len(bucket)
                 append(record, cell['code'], 'close', '未复权收盘价', cell['period'], cell['raw_value'],
                        cell['unit'], cell['locator'], basis=dict(code=cell['code'], kind='unadjusted_close'),
                        period_basis='交易所ETF日行情' if origin[1] == ETF_DAILY else '交易所个股日行情',
-                       unit_reference=cell['unit_reference'])
-                if len(facts) > count:
-                    facts[-1].update(mainland_close_window=True, currency='RMB', source_operation=origin[1])
-        if (mainland_latest and origin[0] == 'official' and origin[1] in DAILY_OPERATIONS
-                and current_query_reference(task, record)):
+                       unit_reference=cell['unit_reference'], previous_close_for=previous)
+                if len(bucket) > count:
+                    bucket[-1].update(mainland_close_window=True, currency='RMB', source_operation=origin[1])
             if cell := latest_close_cell(task, record, mainland_latest):
+                # A single exchange row can answer both a range and a recent reading.
+                if any(row['locator'] == cell['locator'] and not row.get('previous_close_for') for row in window_cells):
+                    continue
                 count = len(facts)
                 append(record, cell['code'], 'close', '未复权收盘价', cell['period'], cell['raw_value'],
                        cell['unit'], cell['locator'], basis=dict(code=cell['code'], kind='unadjusted_close'),
@@ -1907,12 +1996,19 @@ def observations(task):
             continue
         if quality_scope and origin == ('official', 'release_original'):
             cells = quality_cells(task, record, quality_scope)
+            name, basis_label = quality_scope['name'], STOCK_QUALITY_BASIS
+            if quality_scope.get('annual_cash') and cells:
+                from .annual_cash_flow import BASIS
+                from .source_catalogue import disclosure_fields
+
+                name = disclosure_fields(record).get('issuer_name', quality_scope['code'])
+                basis_label = BASIS
             for cell in cells:
                 count = len(facts)
                 unit_reference = dict(kind='literal_source', artifact_id=record['id'],
                                       snapshot_hash=record['snapshot_hash'], locator=cell['locator']['unit_basis'])
                 append(record, cell['code'], cell['field'], cell['label'], cell['period'], cell['raw'],
-                       cell['unit'], cell['locator'], name=quality_scope['name'], period_basis=STOCK_QUALITY_BASIS,
+                       cell['unit'], cell['locator'], name=name, period_basis=basis_label,
                        basis=dict(artifact_id=record['id'], field=cell['field']), unit_reference=unit_reference)
                 if len(facts) > count:
                     facts[-1].update(source_operation=record['operation'], currency='RMB',
@@ -1949,9 +2045,11 @@ def observations(task):
                     if len(facts) > count:
                         facts[-1].update(source_operation='release_original', raw_unit=cell['unit'])
         if origin == ('official', H15_YIELDS):
+            quotation = ('美国财政部名义国债平价收益率' if record['parameters'].get('feed') == TREASURY_FEED
+                         else 'H.15名义固定期限收益率')
             for code, day, value, offset in retained_cells(task, record, treasuries):
                 append(record, code, H15_FIELD, H15_NAMES[code]+'收益率', day, value, '%', cell_locator(code, offset),
-                       name=H15_NAMES[code], basis=dict(series=code, quotation='H.15名义固定期限收益率'),
+                       name=H15_NAMES[code], basis=dict(series=code, quotation=quotation),
                        period_basis=H15_PERIOD_BASIS)
             continue
         matched_scopes = [scope for scope in event_price_scopes if record_matches_price_scope(record, scope)]
@@ -2110,9 +2208,9 @@ def observations(task):
         tables = snapshot.get('tables', [])
         if not isinstance(tables, list):
             continue
-        mainland_request = ifind_window_matches(record, mainland_close_windows) if mainland_close_windows else []
-        if mainland_request and not current_query_reference(task, record):
-            mainland_request = []
+        mainland_request = ifind_window_matches(record, mainland_close_windows, task=task, calendars=close_calendars or ())
+        mainland_spans = [(window['code'], window_previous_day(task, window, close_calendars or ()) or window['start'], window['end'])
+                          for window in mainland_request] if mainland_request and current_query_reference(task, record) else []
         for table_index, table in enumerate(tables):
             if not isinstance(table, dict):
                 continue
@@ -2150,7 +2248,7 @@ def observations(task):
                 explicit_period = re.search(r'\[(\d{8})\]', field)
                 if not period and explicit_period:
                     period = explicit_period[1]
-                metadata = definition(field)
+                metadata = field_definition(field)
                 basis = dict(functionpara=params.get('functionpara'), statement_type=report_type)
                 if reader >= 24 and operation == 'date_sequence' and record.get('source') == 'ifind':
                     basis = date_sequence_basis(record, field)
@@ -2194,6 +2292,10 @@ def observations(task):
                         if reader>=8 and unit:
                             unit_reference=dict(kind='registered_field',registry='ifind.'+str(operation),
                                 family=family,field=field,definition_hash=fingerprint(registered),currency_parameter='RMB')
+                    elif stock_valuation_units and operation == 'date_sequence':
+                        unit_reference = stock_valuation_unit_reference(record, field, code)
+                        if unit_reference:
+                            unit = unit_reference['unit']
                     label = metadata['name'] if metadata else SERIES_LABELS.get(field, LABELS.get(field, field))
                     if explicit_period and label == field:
                         label = label.replace(explicit_period[0], '')
@@ -2204,8 +2306,8 @@ def observations(task):
                     if reader >= 7 and operation == 'basic_data_service' and (metadata is not None or bound_financial):
                         observed_period = _financial_period(period)
                         period_basis = '请求D报告期' if observed_period else '报告期未明确'
-                    mainland_close = field == 'close' and any(window['code'] == code and isinstance(observed_period, str)
-                        and window['start'] <= observed_period <= window['end'] for window in mainland_request)
+                    mainland_close = field == 'close' and isinstance(observed_period, str) and any(
+                        subject == code and first <= observed_period <= last for subject, first, last in mainland_spans)
                     if mainland_close:
                         day = _sequence_day(observed_period)
                         if (day is None or observed_period != day.isoformat() or not possible_session_day(task, day)
@@ -2213,17 +2315,18 @@ def observations(task):
                                 or not _ifind_response_currency(snapshot.get('inputParams'), 'CNY', nested=True)
                                 or not _ifind_response_currency(table, 'CNY', nested=True)):
                             continue
-                    count = len(facts)
+                    bucket = previous_closes if close_target and not selected else facts
+                    count = len(bucket)
                     append(record, code, field, label, observed_period,
                         raw, unit, dict(table=table_index, field=field, row=index), name=name,
                         role='cross_section' if operation == 'smart_stock_picking' or (
                             operation == 'basic_data_service' and ',' in str(params.get('codes', ''))) else 'time',
                         basis=basis, period_basis=period_basis,
                         unit_reference=unit_reference, previous_close_for=None if selected else close_target)
-                    if refresh_latest and close_target and len(facts) > count:
-                        facts[-1]['previous_close_target'] = close_target
-                    if mainland_close and selected and len(facts) > count:
-                        facts[-1]['mainland_close_window'] = True
+                    if refresh_latest and close_target and bucket is facts and len(bucket) > count:
+                        bucket[-1]['previous_close_target'] = close_target
+                    if mainland_close and len(bucket) > count:
+                        bucket[-1]['mainland_close_window'] = True
     for row in previous_closes:
         row['id'] = 'D' + str(len(facts) + 1)
         facts.append(row)
@@ -2777,10 +2880,21 @@ def acquisition_coverage(task, requests=None, *, facts=None, include_retained_ec
             for scope in scopes]
         if direct_latest and task[STATED_LATEST_POLICY] >= STATED_LATEST_EXACT_NAV_VERSION:
             result['direct_latest_readout'] = True
-    from .market_series import valuation_history_sample, valuation_history_scope
+    from .market_series import stock_panel_rows, stock_panel_scope, valuation_history_panel, valuation_history_scope
+    if panel_scope := stock_panel_scope(task):
+        result['stock_panel'] = dict(panel_scope, observations={
+            field: dict(count=len(rows), first=rows[0]['period'], last=rows[-1]['period']) if rows else dict(count=0)
+            for field, rows in stock_panel_rows(task, panel_scope, facts).items()})
     if history := valuation_history_scope(task):
+        panel = valuation_history_panel(task, history, facts, records)
         result['valuation_history'] = dict(code=history['code'], cutoff=history['cutoff'],
-            comparable_sample_available=bool(valuation_history_sample(task, history, facts, records)))
+            comparable_sample_available=bool(panel and all(panel[1])))
+        if 'start' in history:
+            result['valuation_history'].update(start=history['start'],
+                comparable_months=sum(bool(row) for row in panel[1]) if panel else 0)
+    from .financial_sources import recent_financial_scope
+    if recent := recent_financial_scope(task):
+        result['recent_financial_disclosures'] = recent
     finance = _stated_financial_coverage(task, facts, records, period_requests)
     if finance:
         result['stated_financial_periods'] = finance
@@ -2961,9 +3075,10 @@ def _latest_ifind_unavailable(task, question_id):
 
 def stated_latest_coverage(task, facts, records, requests, scope, *, calendars=None):
     """Track latest-observation scope separately from whether it was queried."""
-    from .evidence import FIELD_REGISTRY, IFIND_QUOTA_ERRORS, identity_candidates, identity_resolutions, current_query_reference
+    from .evidence import FIELD_REGISTRY, IFIND_QUOTA_ERRORS, identity_resolutions, current_query_reference
+    from .stock_names import market_candidates
     from .etf_sources import enabled as etf_pcf_enabled, validate_snapshot as validate_etf_snapshot
-    from .mainland_quotes import DAILY_OPERATIONS, latest_close_scope as mainland_latest_scope
+    from .mainland_quotes import DAILY_OPERATIONS, latest_close_scopes as mainland_latest_scopes
     from .market_series import (NAV_INDICATOR, SERIES_FAMILIES, STATED_LATEST_POLICY, exact_session_nav,
                                 mixed_latest_enabled, observation_selection, series_family, stated_latest_cutoff,
                                 VALUATION_HISTORY_REQUEST_PREFIX)
@@ -2981,13 +3096,9 @@ def stated_latest_coverage(task, facts, records, requests, scope, *, calendars=N
     candidates = []
     matching_candidates = []
     if name:
-        rows = [row for row in identity_candidates(task) if row['query'] == name and row['business_lookup_authorized']]
-        candidates = sorted({code for row in rows for code in row['codes']})
-        market = scope.get('market')
-        matching_candidates = [code for code in candidates if market is None
-                               or (code.endswith('.HK') if market == '港股' else code.endswith(('.SH', '.SZ')))]
-        if len(matching_candidates) == 1 and any(matching_candidates[0] in row['exact_lookup_codes'] for row in rows):
-            source_codes = matching_candidates
+        candidates, matching_candidates, selected = market_candidates(task, name, scope.get('market'))
+        if selected:
+            source_codes = [selected]
         queried_identity = any(row.get('source') == 'ifind' and row.get('operation') == 'get_thscode'
                                and row['parameters'].get('secname') == name
                                for row in [*requests, *records.values()])
@@ -3131,12 +3242,15 @@ def stated_latest_coverage(task, facts, records, requests, scope, *, calendars=N
                 unqueried_codes=[code for code in codes if code not in current_refs and code not in queried
                     and (not explicit_official or code not in official_queried)])
     if field == 'close' and any(code.endswith('.HK') for code in targets):
-        from .hkex_quotes import OPERATION as HKEX_CLOSE, latest_close_scope
+        from .event_market import record_matches_price_scope
+        from .hkex_quotes import OPERATION as HKEX_CLOSE, latest_close_scopes
 
-        if latest := latest_close_scope(task):
+        latest = next((quote for quote in latest_close_scopes(task)
+                       if quote['question_id'] == question and tuple(quote['codes']) == tuple(source_codes)), None)
+        if latest:
             parameters = dict(codes=latest['codes'], day=latest['start'], currency=latest['currency'])
             queried = any(row.get('source') == 'official' and row.get('operation') == HKEX_CLOSE
-                          and row.get('parameters') == parameters and question in (row.get('question_ids') or ())
+                          and record_matches_price_scope(row, latest) and question in (row.get('question_ids') or ())
                           for row in [*requests, *records.values()])
             if not queried and not current_refs:
                 result['hkex_close_request'] = parameters
@@ -3147,7 +3261,10 @@ def stated_latest_coverage(task, facts, records, requests, scope, *, calendars=N
                     current_refs.setdefault(row['code'], row['id'])
                     if exact_session and current_refs[row['code']] == row['id']:
                         latest_sessions[row['code']] = row['period']
-    if field == 'close' and (latest := mainland_latest_scope(task)) and latest['question_id'] == question:
+    mainland_scopes = mainland_latest_scopes(task) if field == 'close' else ()
+    latest = next((quote for quote in mainland_scopes
+                   if quote['question_id'] == question and quote['query_codes'] == tuple(source_codes)), None)
+    if latest:
         operations = latest['operations']
         exchange_records = {ident for ident, row in records.items() if row['source'] == 'official'
                             and row['operation'] in DAILY_OPERATIONS and question in (row.get('question_ids') or ())}
@@ -3331,7 +3448,9 @@ def _financial_request_cells(task, params):
 
 def _financial_cell_address(task, row, record, *, include_alternatives=False):
     """Match an actual financial observation to its own fiscal window."""
+    from .annual_cash_flow import BASIS as ANNUAL_CASH_BASIS
     from .tinyshare_sources import analysis_field
+    from .sse_financial_overview import FIELDS as SSE_FIELDS, OPERATION as SSE_FINANCE
 
     if record is None or row.get('value') is None or type(row.get('value')) is bool:
         return None
@@ -3342,11 +3461,21 @@ def _financial_cell_address(task, row, record, *, include_alternatives=False):
                      if cell[:3] == (code, field, period)), None)
     if not include_alternatives:
         return None
+    if (record.get('source'), record.get('operation')) == ('official', SSE_FINANCE):
+        params = record['parameters']
+        if (field in SSE_FIELDS and row.get('locator', {}).get('kind') == SSE_FINANCE and code == params.get('code')
+                and field in params.get('fields_by_period', {}).get(period, ())):
+            return code, field, period, '1'
     if (record.get('source') == 'tinyshare' and row.get('source_operation') in ('income', 'cashflow')
             and record['parameters'].get('report_type') == '1'
             and record['parameters'].get('period') == period):
         return code, field, period, '1'
     locator = row.get('locator', {})
+    if (locator.get('kind') == 'stock_quality_filing_cell' and locator.get('statement') == '合并报表'
+            and row.get('period_basis') == ANNUAL_CASH_BASIS
+            and (record.get('source'), record.get('operation')) == ('official', 'release_original')
+            and re.fullmatch(r'\d{4}-12-31', period)):
+        return code, field, period.replace('-', ''), '1'
     if (locator.get('kind') == 'peer_filing_cell' and locator.get('statement') == '合并报表'
             and (record.get('source'), record.get('operation')) in (('ifind', 'filing_original'), ('official', 'release_original'))
             and re.fullmatch(r'\d{4}-06-30', period)):
@@ -3365,18 +3494,26 @@ def direct_financial_observations(task, facts, scope):
                                                              include_alternatives=True) in scope['cells']]
 
 
-def archived_financial_snapshots(task, archive, check_active):
-    """Select same-account iFinD business responses for explicit offline reuse."""
-    from .archive import ArchiveRecordError
-    from .evidence import current_query_reference, security_code_mentions
+def archived_financial_scope(task):
+    """Only an explicit archive request can open another task's financial cells."""
     from .financial_sources import stated_financial_requests
 
     text = _unquoted_local_scope(task['question'])
-    if (task.get('run_mode') != 'offline' or task.get('research_mode') != 'current'
-            or not _ARCHIVE_DATA_ONLY.search(text)
+    if (task.get('research_mode') != 'current' or not _ARCHIVE_DATA_ONLY.search(text)
+            or _FINANCIAL_ORIGINAL_ONLY.search(text)
             or any(match['source'].casefold() == 'ifind' for match in _EXCLUDED_PROVIDER.finditer(text))):
         return []
-    scopes = stated_financial_requests(task)
+    return stated_financial_requests(task)
+
+
+def archived_financial_snapshots(task, archive, check_active):
+    """Select same-account iFinD responses for both local delivery and host preparation."""
+    from .archive import ArchiveRecordError
+    from .evidence import current_query_reference, security_code_mentions
+
+    if task.get('run_mode') not in ('offline', 'direct', 'host'):
+        return []
+    scopes = archived_financial_scope(task)
     requested = {(row['codes'], field, row['report_period'], row['statement_type']): row['question_ids']
                  for row in scopes for field in row['indicators']}
     if not requested:
@@ -3506,6 +3643,7 @@ def stated_financial_supplements(task, coverage):
 
 def direct_compound_scope(task):
     """Admit a direct report only when every clause has a matching lookup."""
+    from .annual_cash_flow import COMPOUND_VERSION, POLICY as ANNUAL_CASH_POLICY, study_scope as annual_cash_scope
     from .economic_sources import direct_economic_scope, direct_economic_scopes
     from .evidence import _DIRECT_FILING_OPTION, filing_directory_scope
     from .financial_sources import direct_financial_scope, stated_financial_requests
@@ -3526,10 +3664,15 @@ def direct_compound_scope(task):
     if len(clauses) < 2:
         return None
     financial, latest, directories, weights, economics = [], [], [], [], []
+    annual = None
     points, calculations = set(), set()
     market_clauses = [resolve_named_index_points(task, clause)[0] for clause in clauses]
     for clause, antecedent in latest_clauses_with_subject(task, resolve_same_day_market_clauses(task, market_clauses)):
-        if directory := filing_directory_scope(task, clause=clause):
+        if task.get(ANNUAL_CASH_POLICY) == COMPOUND_VERSION and (cash := annual_cash_scope(task, clause=clause)):
+            if not cash['whole_question'] or annual is not None:
+                return None
+            annual = cash
+        elif directory := filing_directory_scope(task, clause=clause):
             if directory not in directories:
                 directories.append(directory)
         elif scope := direct_financial_scope(task, clause=clause):
@@ -3555,10 +3698,20 @@ def direct_compound_scope(task):
             return None
     # Keep the established single-family paths when the entire question
     # already matches their parser.
-    if not (directories or financial or latest or weights or economics) and stated_direct_market_day(task):
+    if not (directories or financial or latest or weights or economics or annual) and stated_direct_market_day(task):
         return None
 
     cells = set().union(*(scope['cells'] for scope in financial))
+    expected_cells = set(cells)
+    if annual:
+        from .stock_quality import CASH, REVENUE
+
+        if (financial or directories or weights or economics or not (points or latest)
+                or any(measure != 'daily_return' for _, _, _, measure, _ in calculations)):
+            return None
+        measures = (CASH, REVENUE) if annual['revenue_requested'] else (CASH,)
+        expected_cells.update((annual['code'], field, period.replace('-', ''), '1')
+                              for field in measures for period in annual['periods'])
     admitted_cells = {(row['codes'], field, row['report_period'], row['statement_type'])
                       for row in stated_financial_requests(task) for field in row['indicators']}
 
@@ -3566,7 +3719,7 @@ def direct_compound_scope(task):
         return (row['question_id'], tuple(sorted(row.get('codes', ()))), row['indicator'],
                 bool(row.get('require_latest_session')), bool(row.get('require_valuation_session')))
 
-    if (cells != admitted_cells or points != stated_market_points(task)
+    if (expected_cells != admitted_cells or points != stated_market_points(task)
             or weights and weights != stated_weight_scopes(task)
             or economics and economics != direct_economic_scopes(task)
             or calculations != stated_market_calculations(task)
@@ -3578,6 +3731,8 @@ def direct_compound_scope(task):
         finance = dict(financial[0], cells=cells, kind=kind)
     scope = dict(financial=finance, latest=bool(latest), directories=directories,
                  points={(code, day.isoformat(), field) for code, day, field, _ in points})
+    if annual:
+        scope['annual_cash'] = annual
     if calculations:
         scope['market_calculations'] = {(code, start.isoformat(), end.isoformat(), measure)
                                         for code, start, end, measure, _ in calculations}
@@ -3633,6 +3788,15 @@ def stated_window_requests(task, *, include_financial=True):
     declared_edb = set(declared_economic_indicators(task)) if task['research_mode'] == 'current' else set()
     declared_securities = {subject_key(code).upper(): code for code in declared_security_codes(task)}
     quote_codes = {key: code for key, code in declared_securities.items() if code.endswith(('.SH', '.SZ'))}
+    if not declared_securities:
+        from .stock_names import market_lookup, market_subject
+
+        if subject := market_subject(task):
+            lookup = market_lookup(task, subject)
+            if lookup['request']:
+                return [lookup['request']]
+            if lookup['code']:
+                quote_codes[subject_key(lookup['code']).upper()] = lookup['code']
     hk_windows = hk_close_windows(task)
     hk_bindings = {(subject_key(code).upper(), scope['question_id'], scope['start'], scope['end'])
                    for scope in hk_windows for code in scope['codes']}
@@ -3734,11 +3898,13 @@ def stated_window_requests(task, *, include_financial=True):
                 for field in params['indicators'].split(','):
                     if (code, field) in liquidity:
                         covered.setdefault((code, field), []).append((params['startdate'], params['enddate']))
+        from .economic_sources import unqueried_date_windows
         for (code, field), intervals in liquidity.items():
+            queried = sorted((date.fromisoformat(a), date.fromisoformat(b))
+                             for a, b in covered.get((code, field), ()))
             for start, end, ident in intervals:
-                first, last = start.isoformat(), end.isoformat()
-                if not any(a <= first <= last <= b for a, b in covered.get((code, field), ())):
-                    quote_fields.setdefault((ident, first, last, code), set()).add(field)
+                for first, last in unqueried_date_windows(start, end, queried):
+                    quote_fields.setdefault((ident, first.isoformat(), last.isoformat(), code), set()).add(field)
     quote_batches = {}
     for (ident, first, last, code), fields in sorted(quote_fields.items()):
         indicators = ','.join(field for field in ('close', 'volume', 'amount') if field in fields)
@@ -3802,6 +3968,8 @@ def stated_window_requests(task, *, include_financial=True):
                     source='official', operation=OPERATION, parameters=params, question_ids=sorted(question_ids),
                     selection_reason='按原问题查阅上交所当前公布的申赎清单，按净值所属日匹配。'))
     if include_financial:
+        from .financial_sources import recent_financial_catalog_requests
+        requests.extend(recent_financial_catalog_requests(task))
         requests.extend(stated_financial_supplements(task, coverage))
     return requests
 
@@ -3882,11 +4050,12 @@ def financial_period_scope(task, facts):
     sources={row['id']:row for row in task.get('source_records',[]) if _owned(task,row)
         and row.get('source')=='ifind' and row.get('operation')=='basic_data_service' and not _source_issue(task,row)}
     from .financial_sources import stated_financial_requests
+    from .sse_financial_overview import OPERATION as SSE_FINANCE
     stated=stated_financial_requests(task)
     if stated:
         sources.update({row['id']:row for row in task.get('source_records',[])
             if _owned(task,row) and (row.get('source')=='tinyshare' or row.get('kind')=='filing'
-                                     or (row.get('source'), row.get('operation')) == ('official', 'release_original'))
+                                     or row.get('source') == 'official' and row.get('operation') in ('release_original', SSE_FINANCE))
             and not _source_issue(task,row)})
     selected=[];available={};labels={}
     units = {}
@@ -4366,7 +4535,7 @@ def writing_context(task, facts, text_limit=24_000, *, prefer_current_pdf=True):
     in the workpaper; document scope restrictions still accompany quoted text.
     """
     from .index_sources import selected_weight_rows, stated_weight_sheets
-    from .market_series import valuation_history_writing_rows
+    from .market_series import valuation_history_sample, valuation_history_scope, valuation_history_writing_rows
 
     weight_sheets = stated_weight_sheets(task)
     selected_weights = {sheet['source_ref']: selected_weight_rows(weight_sheets, sheet['source_ref'])
@@ -4400,11 +4569,18 @@ def writing_context(task, facts, text_limit=24_000, *, prefer_current_pdf=True):
         key = (row['artifact_id'], row['field'], row['unit'], row.get('axis_role', 'time'),
                row.get('series_basis', ''), _fact_request_scope(row, request_fields[row['artifact_id']]))
         groups.setdefault(key, []).append(row)
+    history_refs = None
+    scope = valuation_history_scope(task)
+    if scope and 'start' in scope and (sample := valuation_history_sample(task, scope, facts, records)):
+        current, monthly = sample
+        history_refs = {current['id'], *(row['id'] for row in monthly)}
     series = []
     used = set()
     for (artifact, field, unit, role, _, request_scope), rows in groups.items():
         used.add(artifact)
-        projected_rows = valuation_history_writing_rows(records[artifact], rows)
+        projected_rows = valuation_history_writing_rows(records[artifact], rows, history_refs)
+        if not projected_rows:
+            continue
         item = dict(source_ref=artifact, field=field, label=rows[0]['label'], unit=unit,
                     unit_basis=rows[0].get('unit_basis', ''), axis_role=role)
         if len(projected_rows) != len(rows):

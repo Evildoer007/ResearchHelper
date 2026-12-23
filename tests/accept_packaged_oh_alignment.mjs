@@ -1,9 +1,8 @@
 /* Real packaged service + disposable Store. No native bridge or state injection. */
 import assert from 'node:assert/strict';
-import {createRequire} from 'node:module';
+import {chromium} from './browser_runtime.mjs';
 import {readFile,writeFile} from 'node:fs/promises';
 import path from 'node:path';
-const {chromium}=createRequire(import.meta.url)('/Users/haoranxu/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
 const base=new URL(process.env.RESEARCHHELPER_PACKAGE_URL), output=path.resolve(process.env.RESEARCHHELPER_ACCEPTANCE_DIR);
 assert.equal(base.hostname,'127.0.0.1'); assert.equal(base.protocol,'http:');
 const record={status:'failed',checks:[],screens:[],errors:[],externalRequests:0,headless:true,
@@ -292,6 +291,27 @@ try{
   await page.keyboard.press('Enter');
   check('closing the assistant restores its launcher',await page.locator('[data-action=assistant-toggle]').evaluate(el=>
     !el.inert&&document.activeElement===el));
+  // Observe the first visible frame, before an inaccurate transition can settle.
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  check('closed task conversation is saved in Desk',await page.evaluate(()=>flushWorkspaceDraft()));
+  await page.addInitScript(()=>{
+    const observe=new MutationObserver(()=>{
+      const shell=document.querySelector('[data-workspace-shell][data-initializing=false]');
+      if(!shell)return;
+      observe.disconnect();
+      const panel=shell.querySelector('#assistant-panel');
+      const rail=shell.querySelector('[data-mode-switch]');
+      window.initialDesk={mode:shell.dataset.mode,opacity:getComputedStyle(panel).opacity,
+        hidden:panel.inert,pressed:rail.querySelector('[data-mode=desk]').getAttribute('aria-pressed'),
+        moving:rail.getAnimations({subtree:true}).some(animation=>animation.transitionProperty==='transform')};
+    });
+    observe.observe(document,{subtree:true,attributes:true,attributeFilter:['data-initializing']});
+  });
+  await page.reload();
+  await page.waitForFunction(()=>window.initialDesk);
+  check('first restored frame highlights Desk and leaves the closed assistant invisible',
+    await page.evaluate(()=>initialDesk.mode==='desk'&&initialDesk.opacity==='0'&&initialDesk.hidden&&
+      initialDesk.pressed==='true'&&!initialDesk.moving));
   await mode('chat');
   const shell=page.locator('[data-workspace-shell]'), motion=page.locator('.workspace-mode-motion');
   const switchFast=async mode=>page.evaluate(mode=>

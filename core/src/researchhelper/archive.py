@@ -804,10 +804,12 @@ class ResearchArchive:
                 from .chain_readout import verified_chain_answer
                 from .lpr_readout import verified_lpr_answer
                 from .macro_readout import verified_macro_answer
+                from .market_review import verified_market_study_answer
                 from .stock_quality_readout import verified_stock_quality_answer
-                from .draft_readout import (verified_etf_answer, verified_event_market_answer, verified_financial_answer,
-                                            verified_fomc_answer, verified_industry_answer, verified_latest_nav_answer,
-                                            verified_market_close_answer)
+                from .draft_readout import (verified_annual_valuation_answer, verified_daily_quote_answer, verified_etf_answer,
+                                            verified_event_market_answer, verified_financial_answer,
+                                            verified_fomc_answer, verified_industry_answer, verified_latest_metrics_answer,
+                                            verified_latest_nav_answer, verified_market_close_answer, verified_stock_panel_answer)
 
                 question, = required
                 draft = task['draft_report']
@@ -825,6 +827,11 @@ class ResearchArchive:
                         ('fomc_answer', verified_fomc_answer),
                         ('market_close_answer', verified_market_close_answer),
                         ('latest_nav_answer', verified_latest_nav_answer),
+                        ('latest_metrics_answer', verified_latest_metrics_answer),
+                        ('annual_valuation_answer', verified_annual_valuation_answer),
+                        ('daily_quote_answer', verified_daily_quote_answer),
+                        ('market_study_answer', verified_market_study_answer),
+                        ('stock_panel_answer', verified_stock_panel_answer),
                         ('industry_chain_answer', verified_chain_answer),
                         ('macro_demand_answer', verified_macro_answer),
                         ('lpr_answer', verified_lpr_answer),

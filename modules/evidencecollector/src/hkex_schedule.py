@@ -29,6 +29,13 @@ _SCHEDULES = {
                frozenset(('02-05', '12-24', '12-31')))
     }
 }
+_NOTICE_ROOT = ('https://www.hkex.com.hk/-/media/HKEX-Market/Services/Circulars-and-Notices/'
+                'Participant-and-Members-Circulars/SEHK/')
+_NOTICES = {
+    2025: '2024/cc_SEHK_CT_063_2024.pdf',
+    2026: '2025/cc_SEHK_CT_075_2025.pdf',
+    2027: '2026/cc_SEHK_CT_077_2026.pdf',
+}
 
 
 def enabled(task):
@@ -79,3 +86,11 @@ def scheduled_sessions(task, first, last):
             return None
     days = (first + timedelta(days=offset) for offset in range((last-first).days+1))
     return tuple(day for day in days if (close := session_close(task, day)) is not None and close <= cutoff)
+
+
+def schedule_notices(first, last):
+    first_year, last_year = int(first[:4]), int(last[:4])
+    if not 0 <= last_year - first_year <= 1:
+        return []
+    return [dict(title=f'{year}年港交所证券市场休市安排', url=_NOTICE_ROOT+_NOTICES[year])
+            for year in range(first_year, last_year+1) if year in _NOTICES]

@@ -1,6 +1,8 @@
-"""Source handover must include every package input and exclude local secrets."""
-from pathlib import Path
-import subprocess,sys,unittest
+"""Required release sources travel with Git. Local showcases and secrets stay local."""
+import json
+import subprocess
+import sys
+import unittest
 from tests import ROOT
 sys.path.insert(0,str(ROOT/'packaging'))
 from source_snapshot import source_files
@@ -15,8 +17,19 @@ def ignored(paths):
 
 class SourceTrackingPolicyTests(unittest.TestCase):
     def test_every_first_party_release_source_is_trackable(self):
-        paths=[str(path.relative_to(ROOT)) for path in source_files(ROOT)]
-        self.assertFalse(ignored(paths),'A clean checkout would silently omit required release source')
+        manifest = json.loads((ROOT / 'packaging/package-source-map.json').read_text(encoding='utf-8'))
+        required = set(manifest['files'])
+        showcase = set(manifest.get('local_demo_examples', []))
+        selected = {path.relative_to(ROOT).as_posix() for path in source_files(ROOT)}
+        self.assertTrue(required)
+        self.assertTrue(required.isdisjoint(showcase))
+        self.assertIn(selected, (required, required | showcase))
+        self.assertEqual(ignored(sorted(required | showcase)), showcase)
+
+    def test_local_showcase_cannot_be_staged_as_release_source(self):
+        tracked = subprocess.check_output(
+            ['/usr/bin/git', 'ls-files', '-z', '--', 'demo', 'packaging/demo/examples'], cwd=ROOT)
+        self.assertEqual(tracked, b'', 'Offline showcase files must stay outside source commits')
 
     def test_source_exception_does_not_expose_credentials_or_local_research(self):
         private=['.env','config.local.json','private.key','credentials/model.secret',

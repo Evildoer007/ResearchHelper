@@ -28,7 +28,10 @@ MAINLAND_STOCK_VERSION = 12
 NAMED_BENCHMARK_VERSION = 13
 CASH_SESSION_READOUT_VERSION = 14
 CASH_CLOSE_LEVEL_VERSION = 15
-READING_VERSION = CASH_CLOSE_LEVEL_VERSION
+CASH_SUBJECT_REFERENCE_VERSION = 16
+HK_LISTED_TREND_VERSION = 17
+PUBLISHED_EVENT_SESSIONS_VERSION = 18
+READING_VERSION = PUBLISHED_EVENT_SESSIONS_VERSION
 _EVENT_SESSION_SEARCH_DAYS = 14
 HK_LISTED_MARKET = 'hong_kong_listed'
 HK_PERIOD_BASIS = '香港当地交易日'
@@ -43,6 +46,8 @@ _OTHER_PRICE_WINDOW = re.compile(
     r'(?:过去|最近|近|此前|未来|接下来|会后|议息后|事件后)[一二两三四五六七八九十百0-9]+个?(?:交易日|日|天|周|星期|月|季度|季|年)'
     r'|第[二三四五六七八九十2-9][一二三四五六七八九十0-9]*个?(?:本地|当地)?交易日|本周|本月|本季')
 _PRICE_TREND = re.compile(r'收盘(?:价|点位)?|日线|价格|走势|涨跌(?:幅)?')
+_CASH_PAIR_REFERENCE = re.compile(r'两地|两市|两个市场|两边(?:市场|股价)')
+_POLICY_PAIR_CONTEXT = re.compile(r'(?:FOMC|美联储|议息|利率决议).*?对(?P<subjects>.+?)(?:的)?(?:影响|冲击|传导)', re.I)
 _OTHER_TREND_METRIC = re.compile(
     r'净值|总回报|(?<!未)(?<!不)复权|成交|换手|估值|盈利|持仓|股息|盘中|分时|分钟|波动率|归因|未来|预测')
 _HK_QUOTE_CURRENCY = re.compile(
@@ -341,7 +346,7 @@ def _trend_start(last, count, unit):
     return last - timedelta(days=days)
 
 
-def _trend_bounds(task, clause, *, hong_kong):
+def _trend_bounds(task, clause, *, hong_kong, anchor_mainland_session=False):
     from .hkex_schedule import enabled as hkex_schedule_enabled, latest_completed_day as latest_hkex_day
     from .market_series import daily_market_as_of
     from .numeric_integrity import _number
@@ -357,6 +362,11 @@ def _trend_bounds(task, clause, *, hong_kong):
     if len(periods) == 1 and not trailing:
         first, end = periods[0]
     elif len(trailing) == 1 and not periods:
+        if anchor_mainland_session and not hong_kong:
+            from .mainland_schedule import latest_possible_session
+            last = latest_possible_session(task, last - timedelta(days=29), last)
+            if last is None:
+                return None
         count = int(_number(trailing[0]['count']))
         unit = trailing[0]['unit']
         if not 0 < count <= _TREND_LIMIT_DAYS:
@@ -433,6 +443,8 @@ def price_trend_scopes(task):
                              clause=clause, complete_scope=all(windows.values()) and (not groups[HK_LISTED_MARKET] or bool(currency)))
                 if market == HK_LISTED_MARKET:
                     scope['currency'] = currency
+                    if currency == 'HKD' and task[READING_POLICY] >= HK_LISTED_TREND_VERSION:
+                        scope['hk_listed_trend'] = True
                 elif market == 'mainland' and stock_codes:
                     scope['stock_codes'] = stock_codes
                 scopes.append(dict(scope, key=fingerprint(scope)[:20]))
@@ -491,6 +503,32 @@ def _event_index_question(task, question):
     return _TARGET.sub(lambda match: ' ' if _FUND_NAME_SUFFIX.match(question, match.end()) else match[0], question)
 
 
+def _referenced_event_security_codes(task, question, quote_clauses, excluded):
+    """Resolve a first-session reference to a pair already named in the event question."""
+    from .evidence import security_code_mentions
+    from .subject_scope import subject_allowed
+
+    if task[READING_POLICY] < CASH_SUBJECT_REFERENCE_VERSION:
+        return []
+    encoding = task.get('security_declaration_encoding', 1)
+    candidates = set()
+    for clause in _active_event_clauses(question):
+        if (clause in quote_clauses and _CASH_PAIR_REFERENCE.search(clause)
+                and _first_session_pattern(task).search(clause) and _PRICE_TREND.search(clause)
+                and not _OTHER_TREND_METRIC.search(clause) and not stated_index_mentions(clause)):
+            return list(next(iter(candidates))) if len(candidates) == 1 else []
+        if not (context := _POLICY_PAIR_CONTEXT.search(clause)):
+            continue
+        subjects = context['subjects']
+        codes = list(dict.fromkeys(hk_listed_code(code) or code for code in security_code_mentions(subjects, encoding=encoding)))
+        if (len(codes) == 2 and not stated_index_mentions(subjects)
+                and all(code not in excluded and subject_allowed(task, code) for code in codes)
+                and sum(event_close_unit(code) in ('元/份', '元') for code in codes) == 1
+                and sum(hk_listed_code(code) is not None for code in codes) == 1):
+            candidates.add(tuple(sorted(codes)))
+    return []
+
+
 def requested_markets(task):
     """Return cash-market targets independently of when the event occurred."""
     question, excluded = event_market_selection(task)
@@ -505,9 +543,10 @@ def requested_markets(task):
         from .evidence import security_code_mentions
         from .subject_scope import subject_allowed
 
-        securities = list(dict.fromkeys(code for clause in clauses for code in security_code_mentions(
-            clause, encoding=task.get('security_declaration_encoding', 1))
-            if subject_allowed(task, code)))
+        stated = list(dict.fromkeys(code for clause in clauses for code in security_code_mentions(
+            clause, encoding=task.get('security_declaration_encoding', 1))))
+        securities = [code for code in stated if subject_allowed(task, code)] if stated else (
+            _referenced_event_security_codes(task, question, clauses, excluded))
         if task.get(MAINLAND_POLICY) == 1:
             selections['mainland'] = [*(code for code in securities if event_close_unit(code) in ('元/份', '元')),
                                       *selections['mainland']]
@@ -642,6 +681,7 @@ def cash_session_question_covered(task):
     from .evidence import security_code_matches
     from .official_sources import fomc_meeting_references
     from .subject_scope import without_security_display_labels
+    from .treasury_rates import is_treasury_readout_clause, requested_series as requested_treasury_series
 
     questions = task.get('questions', ())
     if (not event_reading_enabled(task) or task[READING_POLICY] < CASH_SESSION_READOUT_VERSION
@@ -674,8 +714,12 @@ def cash_session_question_covered(task):
     codes = {code for selected in markets.values() for code in selected}
     codes.update(code for scope in trend_scopes for code in scope['codes'])
     encoding = task.get('security_declaration_encoding', 1)
+    treasury_series = requested_treasury_series(task)
+    allow_previous_treasury_session = task[READING_POLICY] >= PUBLISHED_EVENT_SESSIONS_VERSION
     for clause in _active_event_clauses(question):
         trend_clause = clause in trends
+        if treasury_series and is_treasury_readout_clause(clause, allow_previous_session=allow_previous_treasury_session):
+            continue
         if re.search(r'两地|两个市场|跨市场', clause) and len(venues) < 2:
             return False
         actual_codes = {match[1] for match in security_code_matches(clause, encoding=encoding)}
@@ -938,7 +982,7 @@ def policy_price_queries(task):
 
 def record_matches_price_scope(record, scope):
     from .etf_trading import DAILY
-    from .hkex_quotes import OPERATION as HKEX_CLOSE
+    from .hkex_quotes import OPERATION as HKEX_CLOSE, SIMPLIFIED_SITE
     from .mainland_quotes import STOCK_DAILY
 
     parameters = record.get('parameters')
@@ -952,9 +996,13 @@ def record_matches_price_scope(record, scope):
     if origin == ('official', STOCK_DAILY):
         return any(parameters == {'ts_code': code} for code in scope.get('stock_codes', ()))
     if origin == ('official', HKEX_CLOSE):
-        if scope.get('hk_close_window'):
-            return (scope['currency'] == 'HKD' and isinstance(parameters, dict)
-                    and set(parameters) == {'day', 'currency', 'codes'} and parameters['currency'] == 'HKD'
+        if not isinstance(parameters, dict) or 'edition' in parameters and parameters['edition'] != SIMPLIFIED_SITE:
+            return False
+        parameters = {key: value for key, value in parameters.items() if key != 'edition'}
+        if set(parameters) != {'day', 'currency', 'codes'}:
+            return False
+        if scope.get('hk_close_window') or scope.get('hk_listed_trend'):
+            return (scope['currency'] == 'HKD' and parameters['currency'] == 'HKD'
                     and isinstance(parameters['day'], str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', parameters['day'])
                     and scope['start'] <= parameters['day'] <= scope['end'] and isinstance(parameters['codes'], list)
                     and bool(parameters['codes']) and all(code in scope['codes'] for code in parameters['codes'])
@@ -969,9 +1017,10 @@ def record_matches_price_scope(record, scope):
     return origin == ('official', DAILY) and any(parameters == {'ts_code': code} for code in event_etf_codes(scope))
 
 
-def price_trend_rows(scope, rows, calendars):
+def price_trend_rows(scope, rows, calendars, *, task=None):
     """Select one independently retained price series per requested security."""
     from collections import defaultdict
+    from .hkex_quotes import window_sessions as hkex_sessions
     from .market_calendar import verified_session_window
 
     series = defaultdict(lambda: defaultdict(dict))
@@ -987,13 +1036,25 @@ def price_trend_rows(scope, rows, calendars):
     result = {}
     start, end = map(date.fromisoformat, (scope['start'], scope['end']))
     for code, sources in series.items():
-        expected = verified_session_window(code, start, end, calendars)
+        expected = (hkex_sessions(task, code, start, end, calendars)
+                    if scope.get('hk_listed_trend') and task is not None
+                    else verified_session_window(code, start, end, calendars))
         dates = None if expected is None else [day.isoformat() for day in expected]
         sessions = scope['sessions']
         if dates is not None and sessions:
             dates = dates[-sessions:]
         options = []
-        for by_day in sources.values():
+        candidates = sources.values()
+        if scope.get('hk_listed_trend'):
+            # Exchange originals are issued per day. Combine equivalent, bound
+            # HKD closes only, preferring iFinD when both agree on a date.
+            combined = {}
+            for by_day in candidates:
+                for day, row in by_day.items():
+                    if day not in combined or row['source'] == 'ifind':
+                        combined[day] = row
+            candidates = (combined,)
+        for by_day in candidates:
             days = dates if dates is not None else sorted(by_day)
             if dates is None and sessions:
                 days = days[-sessions:]
@@ -1012,6 +1073,7 @@ def price_trend_rows(scope, rows, calendars):
 def freeze_price_trends(task):
     """Carry just the market receipts needed to draw the same series offline."""
     from .evidence import current_query_reference
+    from .hkex_schedule import POLICY as HKEX_SCHEDULE
     from .market_calendar import CALENDAR_EVENT_FIELDS
     from .mainland_schedule import POLICY as MAINLAND_SCHEDULE
 
@@ -1026,11 +1088,14 @@ def freeze_price_trends(task):
                   task_id=task['id'], research_version=task['version'], input_hash=task['input_hash'], cutoff=task['cutoff'])
     if MAINLAND_SCHEDULE in task and any(scope.get('stock_codes') for scope in scopes):
         replay[MAINLAND_SCHEDULE] = task[MAINLAND_SCHEDULE]
+    if HKEX_SCHEDULE in task and any(scope.get('hk_listed_trend') for scope in scopes):
+        replay[HKEX_SCHEDULE] = task[HKEX_SCHEDULE]
     return replay
 
 
 def replay_price_trends(content, facts):
     """Read the same original rows and calendar before admitting a continuous chart."""
+    from .hkex_schedule import POLICY as HKEX_SCHEDULE
     from .market_calendar import replay_calendar_windows
     from .mainland_schedule import POLICY as MAINLAND_SCHEDULE
 
@@ -1042,8 +1107,9 @@ def replay_price_trends(content, facts):
         calendars = replay_calendar_windows(content)
         task = dict(id=content['task_id'], version=content['research_version'], cutoff=content['cutoff'],
                     intent=content.get('intent'), created_at=replay['created_at'], research_mode=replay['research_mode'])
-        if MAINLAND_SCHEDULE in replay:
-            task[MAINLAND_SCHEDULE] = replay[MAINLAND_SCHEDULE]
+        for policy in (MAINLAND_SCHEDULE, HKEX_SCHEDULE):
+            if policy in replay:
+                task[policy] = replay[policy]
         sources = content.get('source_records', ())
         result = {}
         for scope in replay['scopes']:
@@ -1056,12 +1122,12 @@ def replay_price_trends(content, facts):
                 task['ledger'] = dict(dispatches=[event])
                 detached = dict(record, acquisition=dict(record['acquisition'], dispatch_index=0))
                 original.update((record['id'], row['code'], row['date'], row['close'], row['table'], row['row'])
-                                for row in retained_rows(task, detached, scope))
+                                for row in retained_rows(task, detached, scope, calendars=calendars))
             verified = [row for row in facts if (row['artifact_id'], row['code'], row['period'], row['raw_value'],
                         row['locator'].get('table'), row['locator'].get('row')) in original
                         and row['value'] == float(Decimal(row['raw_value']))]
             result.update({(scope['key'], code): selection['rows']
-                           for code, selection in price_trend_rows(scope, verified, calendars).items()
+                           for code, selection in price_trend_rows(scope, verified, calendars, task=task).items()
                            if selection['complete']})
         return result
     except (ContractError, KeyError, TypeError, ValueError, AttributeError):
@@ -1072,7 +1138,8 @@ _EVENT_REPLAY_POLICIES = (POLICY, MAINLAND_POLICY, READING_POLICY, 'draft_first_
     'official_channels_version', 'official_policy_channels_version', 'official_catalogue_pagination_version',
     'market_calendar_coverage_version', 'draft_source_reader_version', 'market_observation_selection_version',
     'security_declaration_encoding', 'plan_version', 'draft_parallel_study_version', 'official_fed_website_scope_version',
-    'mainland_securities_schedule_version')
+    'mainland_securities_schedule_version', 'hkex_securities_schedule_version',
+    'draft_stated_latest_version', 'draft_nav_source_scope_version')
 
 
 def freeze_event_market_replay(task):
@@ -1229,20 +1296,25 @@ def download_snapshot(codes, timeout):
     return dict(url=url, original_text=raw.decode('utf-8'), original_sha256=sha256(raw).hexdigest())
 
 
-def retained_rows(task, record, scope):
+def retained_rows(task, record, scope, *, calendars=None):
     from .evidence import current_query_reference
     from .mainland_schedule import possible_session_day
 
     if not scope or not current_query_reference(task, record):
         return []
-    if scope.get('hk_close_window'):
+    if scope.get('latest_close') and (record['source'] != 'official'
+                                     or scope['question_id'] not in record.get('question_ids', ())):
+        return []
+    if scope.get('hk_close_window') or scope.get('hk_listed_trend'):
         from .hkex_quotes import window_sessions
         from .market_calendar import hk_close_available_at_cutoff, retained_calendars
 
-        if scope['question_id'] not in record.get('question_ids', ()):
+        if scope.get('hk_close_window') and scope['question_id'] not in record.get('question_ids', ()):
             return []
+        if calendars is None:
+            calendars = retained_calendars(task)
         sessions = window_sessions(task, scope['codes'][0], date.fromisoformat(scope['start']),
-                                   date.fromisoformat(scope['end']), retained_calendars(task))
+                                   date.fromisoformat(scope['end']), calendars, limit=scope.get('sessions', 0))
         dates = None if sessions is None else {day.isoformat() for day in sessions}
         return [cell for cell in _price_snapshot_rows(record, scope)
                 if hk_close_available_at_cutoff(task, cell['date']) and (dates is None or cell['date'] in dates)]
@@ -1284,7 +1356,7 @@ def _price_snapshot_rows(record, scope):
             currency = scope.get('currency')
             stock_codes = scope.get('stock_codes', ())
             stock_currency_valid = not stock_codes or _ifind_response_currency(snapshot.get('inputParams'), 'CNY')
-            window = scope.get('hk_close_window', False)
+            window = bool(scope.get('hk_close_window') or scope.get('hk_listed_trend'))
             if currency and not _ifind_response_currency(snapshot.get('inputParams'), currency, nested=window):
                 return []
             for index, table in enumerate(snapshot.get('tables', [])):
@@ -1309,7 +1381,7 @@ def _price_snapshot_rows(record, scope):
                             and re.fullmatch(r'\d{1,9}(?:\.\d{1,8})?', str(price)) and Decimal(str(price)) > 0):
                         cell = dict(code=code, date=day, close=str(price), table=index, row=offset)
                         result.append(dict(cell, currency=currency) if currency else cell)
-            if scope.get('dated_close') or scope.get('hk_close_window'):
+            if scope.get('dated_close') or window:
                 from collections import Counter
 
                 counts = Counter((cell['code'], cell['date']) for cell in result)
@@ -1349,7 +1421,7 @@ def frozen_hk_close_refs(content, facts):
     """Verify linked Hong Kong closes against the frozen request and its original cell."""
     from collections import Counter
 
-    from .hkex_quotes import OPERATION as HKEX_CLOSE, close_windows, latest_close_scope, window_sessions
+    from .hkex_quotes import OPERATION as HKEX_CLOSE, close_windows, latest_close_scopes, window_sessions
     from .market_calendar import (hk_close_available_at_cutoff, hk_dated_close_scope, replay_calendar_windows,
                                   retained_calendars)
 
@@ -1359,9 +1431,7 @@ def frozen_hk_close_refs(content, facts):
         return set()
     dated = hk_dated_close_scope(content)
     scopes = [dated] if dated else close_windows(content)
-    latest = latest_close_scope(content, for_report=True) if not scopes else None
-    if latest:
-        scopes = [latest]
+    scopes.extend(latest_close_scopes(content, for_report=True))
     if not scopes:
         return set()
     calendars = (retained_calendars(content) if 'ledger' in content else replay_calendar_windows(content))
@@ -1385,7 +1455,6 @@ def frozen_hk_close_refs(content, facts):
         ref = record['id']
         source, operation = record.get('source'), record.get('operation')
         if (ref not in facts_by_record or (source, operation) not in (('ifind', 'cmd_history_quotation'), ('official', HKEX_CLOSE))
-                or latest and source != 'official'
                 or counts[ref] != 1 or record.get('task_id') != content['task_id']
                 or record.get('research_version') != content['research_version'] or record.get('retained_from_version')):
             continue
@@ -1398,7 +1467,8 @@ def frozen_hk_close_refs(content, facts):
                 or receipt.get('request_hash') != fingerprint({k:record[k] for k in ('source', 'operation', 'parameters')})):
             continue
         for scope, dates in windows:
-            if ((scope.get('question_id') and scope['question_id'] not in record.get('question_ids', ()))
+            if ((scope.get('latest_close') and source != 'official')
+                    or (scope.get('question_id') and scope['question_id'] not in record.get('question_ids', ()))
                     or not record_matches_price_scope(record, scope)):
                 continue
             currency = scope['currency']
@@ -1484,8 +1554,35 @@ def frozen_hong_kong_returns(content, event_day, facts):
         return {}
 
 
-def _event_endpoints(scope, code, calendars, *, task=None):
-    """Prove session adjacency with a calendar or two adjacent dated closes."""
+def _surrounding_sessions(days, anchor):
+    before = next((day for day in reversed(days) if day < anchor), None)
+    after = next((day for day in days if day >= anchor), None)
+    return (before.isoformat(), after.isoformat()) if before and after else None
+
+
+def _published_event_days(task, market, start, end):
+    if not (task and event_reading_enabled(task) and task[READING_POLICY] >= PUBLISHED_EVENT_SESSIONS_VERSION):
+        return None
+    from .draft_sources import fed_website_only, validate_stated_source
+    from .market_calendar import MARKETS
+
+    if fed_website_only(task):
+        return None
+    try:
+        validate_stated_source(task, 'official')
+    except ContractError:
+        return None
+    if market == MARKETS['HK']:
+        from .hkex_schedule import scheduled_sessions
+    elif market in (MARKETS['SH'], MARKETS['SZ']):
+        from .mainland_schedule import scheduled_sessions
+    else:
+        return None
+    return scheduled_sessions(task, start, end)
+
+
+def _event_session_window(scope, code, calendars, *, task=None):
+    """Resolve the pair from an independent calendar, then a published schedule."""
     from .market_calendar import MARKETS, calendar_market, verified_session_window
 
     anchor = date.fromisoformat(scope['session_day'])
@@ -1496,11 +1593,16 @@ def _event_endpoints(scope, code, calendars, *, task=None):
     if any(record['parameters']['startdate'] <= scope['start'] and record['parameters']['enddate'] >= scope['end']
            for record, _ in windows):
         days = verified_session_window(code, start, end, windows)
-        if days is None:
-            return None
-        before = next((day for day in reversed(days) if day < anchor), None)
-        after = next((day for day in days if day >= anchor), None)
-        return (before.isoformat(), after.isoformat()) if before and after else None
+        return (_surrounding_sessions(days, anchor) if days is not None else None), False
+    days = _published_event_days(task, market, start, end)
+    if days is not None:
+        if pair := _surrounding_sessions(days, anchor):
+            for record, response in windows:
+                left, right = record['parameters']['startdate'], record['parameters']['enddate']
+                if (tuple(day for day in response['dates'] if pair[0] <= day <= pair[1])
+                        != tuple(day for day in pair if left <= day <= right)):
+                    return None, False
+        return pair, bool(pair)
     if task and code in scope.get('stock_codes', ()):
         from .mainland_schedule import latest_possible_session, possible_session_day
 
@@ -1508,17 +1610,34 @@ def _event_endpoints(scope, code, calendars, *, task=None):
         candidates = (anchor + timedelta(days=offset) for offset in range((end - anchor).days + 1))
         after = next((day for day in candidates if possible_session_day(task, day)), None)
         if not before or not after:
-            return None
+            return None, False
         proposed = (before.isoformat(), after.isoformat())
     else:
         proposed = ((anchor - timedelta(days=1)).isoformat(), anchor.isoformat())
     if any(record['parameters']['startdate'] <= day <= record['parameters']['enddate'] and day not in response['dates']
            for record, response in windows for day in proposed):
+        return None, False
+    return proposed, False
+
+
+def _event_endpoints(scope, code, calendars, *, task=None):
+    return _event_session_window(scope, code, calendars, task=task)[0]
+
+
+def event_schedule_proof(task, scope, code, before, after, calendars):
+    """Cite the dated schedule used for a verified return during a closure."""
+    if (not event_reading_enabled(task) or task[READING_POLICY] < PUBLISHED_EVENT_SESSIONS_VERSION
+            or date.fromisoformat(after) - date.fromisoformat(before) <= timedelta(days=1)):
         return None
-    return proposed
+    from .market_calendar import published_schedule_notices
+
+    pair, published = _event_session_window(scope, code, calendars, task=task)
+    if published and pair == (before, after) and (notices := published_schedule_notices(code, before, after)):
+        return dict(kind='published_exchange_schedule', notices=notices, source_refs=[])
+    return None
 
 
-def matched_sessions(scope, rows, *, task=None):
+def matched_sessions(scope, rows, *, task=None, calendars=None):
     """Keep matching observed sessions, without estimating missing prices."""
     if not scope:
         return {}
@@ -1527,9 +1646,10 @@ def matched_sessions(scope, rows, *, task=None):
     check = task is not None and verified_event_sessions_enabled(task)
     expected = {}
     if check:
-        from .market_calendar import retained_calendars
+        if calendars is None:
+            from .market_calendar import retained_calendars
 
-        calendars = retained_calendars(task)
+            calendars = retained_calendars(task)
         expected = {code: _event_endpoints(scope, code, calendars, task=task) for code in scope['codes']}
     sources = {}
     for row in rows:

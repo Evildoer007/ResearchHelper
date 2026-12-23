@@ -1,8 +1,6 @@
 """Report-writing inputs keep usable facts and scope without workflow noise."""
 import copy
-import hashlib
 import json
-from pathlib import Path
 import socket
 import unittest
 from unittest.mock import patch
@@ -14,8 +12,7 @@ from researchhelper.draft_workflow import _write, _source_context
 from researchhelper.drafts import normalize_report, compose, render, logic_basis
 from tests.test_draft_source_types import record, task_for
 
-FINANCIAL = ROOT/'result/acceptance/one-sentence-research-q3r0y_qo/task.json'
-HK = ROOT/'result/acceptance/one-sentence-research-_kw2k9ap/task.json'
+from tests.report_visual_fixture import frozen_financial_task, frozen_quote_task
 
 
 def rows(context):
@@ -29,13 +26,13 @@ def rows(context):
 class DraftWritingContextTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (FINANCIAL, HK)}
-        cls.financial = json.loads(FINANCIAL.read_text())
-        cls.hk = json.loads(HK.read_text())
+        cls.financial = frozen_financial_task(legacy=True)
+        cls.hk = frozen_quote_task()
+        cls.original = canonical([cls.financial, cls.hk])
 
     @classmethod
     def tearDownClass(cls):
-        assert all(hashlib.sha256(path.read_bytes()).hexdigest() == sha for path, sha in cls.hashes.items())
+        assert canonical([cls.financial, cls.hk]) == cls.original
 
     def setUp(self):
         guard = patch.object(socket.socket, 'connect', side_effect=AssertionError('No live I/O'))
@@ -104,7 +101,7 @@ class DraftWritingContextTests(unittest.TestCase):
         self.assertIn('2026-10-21',context['other_data'][0]['content'])
         self.assertNotIn('"close"',context['other_data'][0]['content'])
 
-    def test_same_actual_quote_context_uses_less_than_half_the_previous_characters(self):
+    def test_same_quote_context_uses_less_than_half_the_previous_characters(self):
         facts=observations(self.hk)
         previous=canonical(dict(facts=facts,sources=_source_context(self.hk)))
         compact=canonical(writing_context(self.hk,facts))

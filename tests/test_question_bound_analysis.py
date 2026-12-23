@@ -87,7 +87,7 @@ class QuestionBoundAnalysisTests(unittest.TestCase):
 
     def test_new_policy_is_input_bound_not_applied_to_fixtures_or_documents(self):
         from researchhelper.contracts import DOCUMENT_CONTENT_INTENT
-        with tempfile.TemporaryDirectory(prefix='question-policy-', dir=ROOT / 'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory(prefix='researchhelper-question-policy-') as folder:
             agent = ResearchAgent(ResearchArchive(folder), ROOT, offline=True, require_argument_support=True)
             try:
                 task = agent.create('分析制造业PMI生产与新订单')
@@ -148,7 +148,7 @@ class QuestionBoundAnalysisTests(unittest.TestCase):
         response = dict(object='response', status='completed', error=None, incomplete_details=None,
             output=[dict(type='message', role='assistant', status='completed',
                          content=[dict(type='output_text', text=json.dumps(self.wire))])], usage={})
-        with tempfile.TemporaryDirectory(prefix='question-scope-', dir=ROOT / 'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory(prefix='researchhelper-question-scope-') as folder:
             settings = ModelSettings(folder)
             settings.save(dict(endpoint='https://api.deepseek.com/responses', model='deepseek-flash',
                                api_key='OFFLINE_FIXTURE_KEY', reasoning_effort='low'))

@@ -1,7 +1,7 @@
 """Replay the amount-correction counterexample in the actual DMG and Skill."""
 from tests.accept_discovery_navigation_package import run,WORKER_SETUP
 from tests.test_client_amount_metric_identity import run_amount_identity_research
-from tests.test_draft_discovery_navigation import retained_inputs
+from tests.market_observation_fixtures import retained_limit_policy
 
 WORKER=WORKER_SETUP+r'''
 import csv,io,unicodedata,zipfile
@@ -75,7 +75,7 @@ Path(destination).write_text(json.dumps(dict(cases=dict(profit_identity=dict(tas
 
 
 def configuration():
-    return dict(runner=run_amount_identity_research,inputs=[retained_inputs()[3]['snapshot']],worker=WORKER,
+    return dict(runner=run_amount_identity_research,inputs=[retained_limit_policy()],worker=WORKER,
         output_folder='client-metric-identity-20261105',browser_case='profit_identity',required_report_text='归母净利润12元',
         browser_script='tests/accept_client_metric_identity_browser.mjs')
 

@@ -31,6 +31,23 @@ const draft={theses:[],draft_report:{conclusion:'不重复报告结论',logics:[
 html=render(draft,ctx);assert.match(html,/data-reading-key="draft-logic:0"/);assert.match(html,/有待检验/);assert.match(html,/未关联的取数/);
 assert.equal((html.match(/data-observation="draft:D1"/g)||[]).length,1);assert.equal((html.match(/data-observation="draft:D2"/g)||[]).length,1);assert.match(html,/>10<\/span>/);assert.match(html,/>20<\/span>/);
 assert.doesNotMatch(html,/不重复报告结论|策略逻辑/);assert.doesNotMatch(html,/已通过核验|已核验/);
+const study={id:'STUDY',version:2,delivery:{version:2},
+  draft_report:{organization:'research',conclusion:'区间仍有效。',facts:[],logics:[{title:'区间位置'},{title:'成交变化'}]},
+  questions:[{id:'main',group:'main',status:'已回答',question:'走势如何',answer:'区间仍有效。'}]};
+const notebook=render(study,ctx);
+assert.match(notebook,/2条判断/);
+assert.equal((notebook.match(/data-paper-target=/g)||[]).length,2);
+assert.doesNotMatch(notebook,/走势如何|问题回答|3条判断/);
+for(const detail of [{limitation:'仅日线'},{refs:['independent']},{calculation_refs:['extra']},
+  {answer:'有其他判断。'},{group:'extra'},{dependencies:['sub']}]) {
+  const copy=structuredClone(study);
+  Object.assign(copy.questions[0],detail);
+  const panel=render(copy,ctx);
+  assert.match(panel,/2条判断，1项回答/);
+  assert.match(panel,/走势如何/);
+}
+assert.match(render({...study,delivery:{version:1}},ctx),/走势如何/);
+assert.match(render({...study,draft_report:null},ctx),/1项回答/);
 const originals={id:'DOC',version:2,materials:[
   {id:'same',task_id:'DOC',research_version:2},{id:'previous',task_id:'DOC',research_version:1},{id:'foreign',task_id:'OTHER',research_version:2},
 ],draft_report:{facts:[],logics:[{title:'合作条件',analysis:'项目需先完成验收。',source_refs:['same','same','previous','foreign']}]}};
@@ -78,4 +95,4 @@ assert.doesNotMatch(html,/其余正文|引用原件/);
 const moved=structuredClone(publicPaper);
 moved.source_records[0].snapshot_hash='changed';
 assert.doesNotMatch(render(moved,ctx),/须备案/);
-console.log('workingpaper: 10 scenarios passed');
+console.log('workingpaper scenarios passed');

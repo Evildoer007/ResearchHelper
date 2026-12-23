@@ -11,6 +11,7 @@ from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import ContractError, charge, fingerprint
 from researchhelper.draft_workflow import direct_readout
 from researchhelper.engine import ResearchAgent
+from researchhelper.mainland_quotes import ETF_DAILY
 from researchhelper.market_calendar import LITERAL_MARKET_SCOPE_VERSION, stated_market_points
 from researchhelper.report_designer import render_html
 from tests import ROOT
@@ -19,7 +20,7 @@ from tests.market_observation_fixtures import (
     scoped_etf_nav_reply, simulated_ifind_response,
 )
 from tests.test_financial_market_readout import (
-    ETF_CUTOFF, ETF_DIRECTORY_QUERY, ETF_NAV_REFERENT, scoped_retained_reply,
+    ETF_CUTOFF, ETF_DIRECTORY_QUERY, ETF_NAV_REFERENT, REPLAY_CREDENTIALS, scoped_retained_reply,
 )
 
 CALCULATION_QUERIES = {
@@ -73,6 +74,10 @@ def replay_compound_calculation(agent, submit, inputs, kind, missing=None, *, ow
         if (source, operation) == ('official', 'etf_pcf'):
             assert parameters == {'ts_code':'510300.SH'} and missing != 'ifind_only'
             return external(task, source, operation, parameters, credentials)
+        if (source, operation) == ('official', ETF_DAILY):
+            assert parameters == {'ts_code': '510300.SH'} and missing != 'ifind_only'
+            charge(task['ledger'], 'data_requests')
+            raise ContractError('本次回放未留存上交所ETF日行情。')
         assert source == 'ifind'
         if operation == 'report_query':
             assert inputs['directory']['request'] == parameters
@@ -96,8 +101,9 @@ def replay_compound_calculation(agent, submit, inputs, kind, missing=None, *, ow
         event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
         return inputs['exchange'].encode('utf-8')
 
-    with patch.object(agent.collector,'external',side_effect=reproduce), patch(
-            'researchhelper.source_transport.official_etf',side_effect=public_pcf):
+    with (patch.object(agent, 'source_credentials', REPLAY_CREDENTIALS),
+          patch.object(agent.collector, 'external', side_effect=reproduce),
+          patch('researchhelper.source_transport.official_etf', side_effect=public_pcf)):
         result = submit(task['id'])
     assert result.get('delivery'), result.get('error')
     assert result['ledger']['used']['model_calls'] == 0 and result['run_mode'] == 'direct'
@@ -149,7 +155,8 @@ def test_compound_calculations_freeze_the_part_that_can_be_verified(tmp_path, ki
                 expected = (second['value']/first['value']-1)*100
             assert calculation['value'] == pytest.approx(expected)
             if missing == 'get_trade_dates':
-                assert '两条未填充收盘记录的日期相连' in calculation['condition']
+                assert calculation['session_basis']['kind'] == 'published_exchange_schedule'
+                assert all(operation != 'get_trade_dates' for _, operation, _ in calls)
             links = draft['quantity_links']['conclusion']['links']
             assert sum(calculation['id'] in item['calculation_refs'] for item in links) == 1
 

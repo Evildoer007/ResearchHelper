@@ -117,8 +117,11 @@ class MethodDependencyWorkflowTests(unittest.TestCase):
                 content = self.archive.report(task["id"], 1)["content"]
                 for profile in ("standard", "detailed"):
                     page = html.document_fromstring(design(content, ROOT, profile=profile)["html"])
-                    reading, = page.xpath('//article[@data-question-ref="q1"]//p[@data-answer-part]/a[@class="quantity-link"]')
+                    reading, = page.xpath('//article[@data-question-ref="q1"]//p[@data-answer-part]//a[@class="quantity-link"]')
                     self.assertEqual(reading.get("href"), "#calc_main")
+                    self.assertEqual(reading.get("aria-haspopup"), "dialog")
+                    self.assertEqual(page.get_element_by_id('calc_main').xpath('.//@data-raw-value'),
+                                     [str(calculation['output']['value'])])
                     shown = reading.text_content()
                     self.assertTrue(shown.endswith("%"))
                     self.assertEqual(Decimal(shown.removesuffix("%")), Decimal(str(expected)))

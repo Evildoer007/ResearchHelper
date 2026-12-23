@@ -9,11 +9,13 @@ import shutil
 import subprocess
 import tempfile
 import sys
+import unicodedata
 import zlib
 from .contracts import ContractError
 from .layout import default_resource_root, resource_directory
 
 _VISUAL_LIBRARY_START = b'<script>/* Shared offline ECharts grammar. Data and financial calculations stay frozen. */'
+_TABLE_PAGINATION_START = b'<script>/* Offline print-only table groups. Original rows and reading DOM stay intact. */'
 
 
 class PDFConversionError(ContractError):
@@ -42,7 +44,7 @@ def renderer_path(resources=None):
 
 
 def _normalize_quartz_xref(data, worker):
-    """Fix the single unused zero-offset entry emitted by the signed macOS print worker."""
+    """Link unused object slots left by Quartz, without moving any PDF object."""
     empty = b'0000000000 00000 n \n'
     if sys.platform != 'darwin' or empty not in data or b'Quartz PDFContext' not in data:
         return data
@@ -57,7 +59,7 @@ def _normalize_quartz_xref(data, worker):
     if not data.startswith(b'trailer\n', first + 20 * count):
         return data
     entries = data[first:first + 20 * count]
-    if (not entries.startswith(b'0000000000 65535 f \n') or entries.count(empty) != 1
+    if (not entries.startswith(b'0000000000 65535 f \n')
             or b'/ByteRange' in data or b'/Prev' in data[first + len(entries):]
             or b'/XRefStm' in data[first + len(entries):]):
         return data
@@ -65,17 +67,22 @@ def _normalize_quartz_xref(data, worker):
     # physical object with the bad offset must never be marked free.
     headers = {match.start(): int(match[1]) for match in
                re.finditer(rb'(?m)^([1-9]\d{0,9}) 0 obj(?=[\r\n ])', data)}
-    slot = entries.index(empty) // 20
+    unused = []
     for number in range(1, count):
         entry = entries[number * 20:(number + 1) * 20]
-        if number == slot and entry == empty:
+        if entry == empty:
+            unused.append(number)
             continue
         if not re.fullmatch(rb'\d{10} 00000 n \n', entry) or headers.pop(int(entry[:10]), None) != number:
             return data
-    # PDF permits comments between tokens and leading zeros in object IDs.
+    if headers or not unused:
+        return data
+    # Check every slot as a group. If even one is occupied or referenced,
+    # preserve the entire input. Comments and leading zeros are valid in PDF.
+    unused_ids = set(unused)
     separator = rb'(?:[\x00\t\n\f\r ]|%[^\r\n]*[\r\n])+'
-    slot_token = rb'(?<!\d)0*' + str(slot).encode() + separator + rb'0+' + separator + rb'(?:R|obj)\b'
-    if headers or re.search(slot_token, data):
+    slot_token = rb'(?<!\d)0*([1-9]\d{0,9})' + separator + rb'0+' + separator + rb'(?:R|obj)\b'
+    if any(int(token[1]) in unused_ids for token in re.finditer(slot_token, data)):
         return data
 
     from pypdf import PdfReader
@@ -88,11 +95,11 @@ def _normalize_quartz_xref(data, worker):
         # Inspect parsed references too: PDF comments may separate object and
         # generation numbers. Scan direct objects without following graph cycles.
         objects = [reader.trailer] + [reader.get_object(IndirectObject(i, 0, reader))
-                                      for i in range(1, count) if i != slot]
+                                      for i in range(1, count) if i not in unused_ids]
         while objects:
             obj = objects.pop()
             if isinstance(obj, IndirectObject):
-                if obj.generation != 0 or not 0 < obj.idnum < count or obj.idnum == slot:
+                if obj.generation != 0 or not 0 < obj.idnum < count or obj.idnum in unused_ids:
                     return data
             elif isinstance(obj, DictionaryObject):
                 if '/ByteRange' in obj or obj.get('/Type') in ('/Sig', '/XRef', '/ObjStm'):
@@ -117,10 +124,75 @@ def _normalize_quartz_xref(data, worker):
         # which the native engine already completed.
         return data
     result = bytearray(data)
-    result[first:first + 10] = f'{slot:010d}'.encode()
-    pos = first + 20 * slot
-    result[pos:pos + 20] = b'0000000000 00001 f \n'
+    # PDF free entries form a linked list starting and ending at object zero.
+    result[first:first + 10] = f'{unused[0]:010d}'.encode()
+    for number, following in zip(unused, unused[1:] + [0]):
+        pos = first + 20 * number
+        result[pos:pos + 20] = f'{following:010d} 00001 f \n'.encode()
     return bytes(result)
+
+
+_QUARTZ_SINGLE_GLYPH = re.compile(
+    rb'(?im)^<(?P<cid>[a-f0-9]{2,4})>(?:<(?P=cid)>)?<(?P<radical>2[ef][0-9a-f]{2})>$')
+_SUPPLEMENTARY_RADICALS = {
+    '⺟': '母', '⺠': '民', '⻅': '见', '⻆': '角', '⻉': '贝', '⻋': '车',
+    '⻓': '长', '⻔': '门', '⻙': '韦', '⻚': '页', '⻛': '风', '⻜': '飞',
+    '⻝': '食', '⻢': '马', '⻥': '鱼', '⻦': '鸟', '⻧': '卤', '⻨': '麦',
+    '⻩': '黄', '⻬': '齐', '⻮': '齿', '⻰': '龙', '⻳': '龟',
+}
+
+
+def _searchable_cmap(cmap, source):
+    """Recover the original Han character only for unambiguous singleton mappings."""
+    def restore(match):
+        glyph = chr(int(match['radical'], 16))
+        letter = _SUPPLEMENTARY_RADICALS.get(glyph, unicodedata.normalize('NFKC', glyph))
+        if letter == glyph or glyph.encode() in source or letter.encode() not in source:
+            return match[0]
+        return match[0][:-5] + f'{ord(letter):04x}>'.encode('ascii')
+
+    return _QUARTZ_SINGLE_GLYPH.sub(restore, cmap)
+
+
+def _searchable_quartz_pdf(data, source):
+    """Fix PingFang text selection in freshly rendered reports without redrawing pages."""
+    if (sys.platform != 'darwin' or b'Quartz PDFContext' not in data or b'PingFangSC' not in data
+            or b'/ByteRange' in data or data.count(b'\nstartxref\n') != 1):
+        return data
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.errors import PyPdfError
+    try:
+        reader = PdfReader(io.BytesIO(data), strict=True)
+        if reader.is_encrypted or not re.fullmatch(r'macOS Version .+ Quartz PDFContext', reader.metadata.producer or ''):
+            return data
+        seen = set()
+        changed = False
+        for page in reader.pages:
+            resources = page['/Resources']
+            if '/Font' not in resources:
+                continue
+            for ref in resources['/Font'].values():
+                font = ref.get_object()
+                if (not re.fullmatch(r'/[A-Z]{6}\+PingFangSC-[A-Za-z]+', font.get('/BaseFont', ''))
+                        or '/ToUnicode' not in font):
+                    continue
+                stream = font['/ToUnicode']
+                if id(stream) in seen or stream.get('/Filter') != '/FlateDecode':
+                    continue
+                seen.add(id(stream))
+                original = stream.get_data()
+                restored = _searchable_cmap(original, source)
+                if restored != original:
+                    stream.set_data(restored)
+                    changed = True
+        if not changed:
+            return data
+        target = io.BytesIO()
+        PdfWriter(clone_from=reader).write(target)
+        return target.getvalue()
+    except (PyPdfError, AttributeError, KeyError, TypeError, ValueError, zlib.error):
+        # An unfamiliar font layout must not prevent saving the native print.
+        return data
 
 
 def render_saved_html(source,*,expected_sha256,resources=None,refresh_chart_layout=False):
@@ -147,13 +219,28 @@ def render_saved_html(source,*,expected_sha256,resources=None,refresh_chart_layo
                     # Keep the exact archived data, chart choice and source
                     # bytes. Use the current chart layout in the print copy.
                     print_html = original[:start] + library + original[end:]
-        # Older saved publications carry their original styles. Apply the
-        # current pagination rule only to the private WebKit print copy.
-        if b'<section id="risk"' in print_html and b'id="rh-publication-document"' in print_html:
-            from .report_designer import RISK_PRINT_STYLE
-            risk_style = RISK_PRINT_STYLE.encode('utf-8')
-            if risk_style not in print_html:
-                print_html = print_html.replace(b'</head>', b'<style>' + risk_style + b'</style></head>', 1)
+        # Archived publications keep their bytes. Refresh layout rules only
+        # in the copy passed to WebKit, as for chart layout updates above.
+        if b'id="rh-publication-document"' in print_html:
+            from .report_designer import PRINT_ENDING_STYLE, RISK_PRINT_STYLE
+
+            styles = [PRINT_ENDING_STYLE.encode('utf-8')]
+            if b'<section id="risk"' in print_html:
+                styles.append(RISK_PRINT_STYLE.encode('utf-8'))
+            missing = b''.join(style for style in styles if style not in print_html)
+            if missing:
+                print_html = print_html.replace(b'</head>', b'<style>'+missing+b'</style></head>', 1)
+            start = print_html.find(_TABLE_PAGINATION_START)
+            end = print_html.find(b'</script>', start) if start >= 0 else -1
+            if end > start:
+                try:
+                    design = resource_directory(resources or default_resource_root(), 'report_design')
+                except ContractError:
+                    design = resource_directory(default_resource_root(), 'report_design')
+                layout = design / 'table-pagination.js'
+                pagination = b'<script>'+layout.read_bytes()
+                if pagination != print_html[start:end]:
+                    print_html = print_html[:start]+pagination+print_html[end:]
         print_source = folder/'print-input.html'
         print_source.write_bytes(print_html)
         try:
@@ -174,4 +261,4 @@ def render_saved_html(source,*,expected_sha256,resources=None,refresh_chart_layo
             raise ContractError('HTML版本已变化，未保存PDF')
         data=target.read_bytes()
         if not data.startswith(b'%PDF-') or len(data)<1024:raise PDFConversionError('PDF内容不可用')
-        return _normalize_quartz_xref(data, executable)
+        return _searchable_quartz_pdf(_normalize_quartz_xref(data, executable), original)

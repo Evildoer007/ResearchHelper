@@ -18,6 +18,7 @@ STOCK_DAILY = 'stock_daily_quotes'
 ETF_LATEST_POLICY = 'official_etf_latest_close_version'
 STOCK_LATEST_POLICY = 'official_stock_latest_close_version'
 WINDOW_POLICY = 'official_mainland_close_window_version'
+DATED_POLICY = 'official_mainland_dated_close_version'
 STOCK_CELL_KIND = 'exchange_stock_close_cell'
 REGISTRY = {'official.' + STOCK_DAILY: dict(version=1, kind='A股日收盘价', fields={}, raw_only=False)}
 DAILY_OPERATIONS = (ETF_DAILY, STOCK_DAILY)
@@ -35,12 +36,16 @@ def registered_stock_code(code):
     return isinstance(code, str) and _STOCK_CODE.fullmatch(code) is not None
 
 
+def dated_closes_enabled(task):
+    return type(task.get(DATED_POLICY)) is int and task[DATED_POLICY] == 1 and task.get('research_mode') == 'current'
+
+
 def close_windows(task):
     """Select only the explicitly requested, unadjusted mainland close ranges."""
     from .draft_sources import _unquoted_local_scope
     from .evidence import declared_security_codes
     from .event_market import _FOREIGN_MAINLAND_PRICES
-    from .market_calendar import stated_close_intervals
+    from .market_calendar import stated_close_intervals, stated_close_returns
     from .market_series import series_family
     from .subject_scope import scope_question
 
@@ -53,10 +58,30 @@ def close_windows(task):
         return []
     excluded = {question['id'] for question in task.get('questions', ()) if _FOREIGN_MAINLAND_PRICES.search(
         _unquoted_local_scope(scope_question(task) if question['question'] == task['question'] else question['question']))}
-    return [dict(code=code, operation=operations[code], question_id=ident,
-                 start=first.isoformat(), end=last.isoformat())
-            for code, windows in sorted(stated_close_intervals(task, explicit=True).items()) if code in operations
-            for first, last, ident in sorted(windows) if first < last and ident not in excluded]
+    dated = dated_closes_enabled(task)
+    returns = stated_close_returns(task) if dated else set()
+    windows = []
+    for code, intervals in sorted(stated_close_intervals(task, explicit=True).items()):
+        if code not in operations:
+            continue
+        for first, last, ident in sorted(intervals):
+            if ident in excluded or first == last and not dated:
+                continue
+            scope = dict(code=code, operation=operations[code], question_id=ident,
+                         start=first.isoformat(), end=last.isoformat())
+            if first == last and (code, first, ident) in returns:
+                scope['previous_close'] = True
+            windows.append(scope)
+    return windows
+
+
+def window_previous_day(task, scope, calendars):
+    if not scope.get('previous_close'):
+        return None
+    from .market_calendar import close_return_previous_session
+
+    resolved = close_return_previous_session(scope['code'], date.fromisoformat(scope['end']), calendars, task=task)
+    return resolved[0][0] if resolved else None
 
 
 def window_sessions(task, code, first, last, calendars):
@@ -66,6 +91,11 @@ def window_sessions(task, code, first, last, calendars):
     days = verified_session_window(code, first, last, calendars)
     if days is None:
         days = scheduled_sessions(task, first, last)
+    if first == last and dated_closes_enabled(task):
+        if not possible_session_day(task, first):
+            return ()
+        if not mainland_close_available_at_cutoff(task, first.isoformat()):
+            return None
     if days is None:
         return None
     return tuple(day for day in days if possible_session_day(task, day)
@@ -82,7 +112,7 @@ def official_window_matches(record, windows):
             and scope['question_id'] in linked]
 
 
-def ifind_window_matches(record, windows):
+def ifind_window_matches(record, windows, *, task=None, calendars=()):
     from .evidence import IFIND_QUOTE_FUNCTION
 
     if (record.get('source'), record.get('operation')) != ('ifind', 'cmd_history_quotation'):
@@ -95,14 +125,15 @@ def ifind_window_matches(record, windows):
     codes = set(codes.split(','))
     linked = record.get('question_ids', ())
     return [scope for scope in windows if scope['code'] in codes and scope['question_id'] in linked
-            and scope['start'] <= last and first <= scope['end']]
+            and ((window_previous_day(task, scope, calendars) if task is not None else None) or scope['start']) <= last
+            and first <= scope['end']]
 
 
 def window_requests(task, windows):
     """Use at most one exchange snapshot per security, after checking existing readings."""
     from .draft_sources import observations, validate_stated_source
     from .evidence import current_query_reference
-    from .market_calendar import retained_calendars
+    from .market_calendar import mainland_close_available_at_cutoff, retained_calendars
 
     if not windows:
         return []
@@ -117,8 +148,12 @@ def window_requests(task, windows):
     for scope in windows:
         code, ident, operation = (scope[key] for key in ('code', 'question_id', 'operation'))
         first, last = (date.fromisoformat(scope[key]) for key in ('start', 'end'))
+        if first == last and not mainland_close_available_at_cutoff(task, scope['end']):
+            continue
         days = window_sessions(task, code, first, last, calendars)
         needed = {day.isoformat() for day in days} if days is not None else {scope['start'], scope['end']}
+        if needed and (previous := window_previous_day(task, scope, calendars)):
+            needed.add(previous)
         observed = {row['period'] for row in facts if row['code'] == code and row.get('mainland_close_window')
                     and row.get('value') is not None and ident in records[row['artifact_id']].get('question_ids', ())}
         if not needed - observed or any(
@@ -280,37 +315,38 @@ def download_stock(code, timeout):
     return parse_daily_snapshot(STOCK_DAILY, code, read_exchange_bytes(url, referer, mime, timeout))
 
 
-def latest_close_scope(task, *, for_report=False):
-    """Resolve explicitly requested stock or ETF quotes after iFinD authentication fails."""
+def latest_close_scopes(task, *, for_report=False):
+    """Resolve each requested stock or ETF close independently of other metrics."""
     from .draft_sources import _latest_ifind_unavailable, local_sources_only, validate_stated_source
     from .mainland_schedule import latest_possible_session
-    from .market_series import series_family, stated_latest_cutoff, stated_latest_request
+    from .market_series import series_family, stated_latest_close_readouts, stated_latest_cutoff
 
     etf_enabled = type(task.get(ETF_LATEST_POLICY)) is int and task[ETF_LATEST_POLICY] == 1
     stock_enabled = type(task.get(STOCK_LATEST_POLICY)) is int and task[STOCK_LATEST_POLICY] == 1
     if not (etf_enabled or stock_enabled) or task.get('research_mode') != 'current' or local_sources_only(task):
-        return None
-    query = stated_latest_request(task)
-    if not query or query['indicator'] != 'close' or query.get('name'):
-        return None
-    operations = {}
-    for code in query.get('codes', ()):
-        if etf_enabled and series_family(code) == 'ETF' and _ETF_CODE.fullmatch(code):
-            operations[code] = ETF_DAILY
-        elif stock_enabled and registered_stock_code(code):
-            operations[code] = STOCK_DAILY
-    if not operations or not (for_report or _latest_ifind_unavailable(task, query['question_id'])):
-        return None
+        return []
     try:
         validate_stated_source(task, 'official')
     except ContractError:
-        return None
-    end = date.fromisoformat(stated_latest_cutoff(task, next(iter(operations)), 'close'))
-    start = end - timedelta(days=query.get('requested_lookback_days', 30) - 1)
-    if possible := latest_possible_session(task, start, end):
-        return dict(operations=operations, start=start.isoformat(), end=end.isoformat(),
-                    possible_session=possible.isoformat(), question_id=query['question_id'])
-    return None
+        return []
+    scopes = []
+    for query in stated_latest_close_readouts(task, for_report=for_report):
+        operations = {}
+        for code in query.get('codes', ()):
+            if etf_enabled and series_family(code) == 'ETF' and _ETF_CODE.fullmatch(code):
+                operations[code] = ETF_DAILY
+            elif stock_enabled and registered_stock_code(code):
+                operations[code] = STOCK_DAILY
+        question = query['question_id']
+        if not operations or not (for_report or _latest_ifind_unavailable(task, question)):
+            continue
+        end = date.fromisoformat(stated_latest_cutoff(task, next(iter(operations)), 'close'))
+        start = end - timedelta(days=query.get('requested_lookback_days', 30) - 1)
+        if possible := latest_possible_session(task, start, end):
+            scopes.append(dict(operations=operations, start=start.isoformat(), end=end.isoformat(),
+                               possible_session=possible.isoformat(), question_id=question,
+                               query_codes=tuple(query['codes'])))
+    return scopes
 
 
 def validate_stock_request(task, parameters):
@@ -322,8 +358,7 @@ def validate_stock_request(task, parameters):
     code = parameters['ts_code']
     endpoint = daily_endpoint(STOCK_DAILY, code)
     validate_stated_source(task, 'official')
-    scope = latest_close_scope(task)
-    if scope and scope['operations'].get(code) == STOCK_DAILY:
+    if any(scope['operations'].get(code) == STOCK_DAILY for scope in latest_close_scopes(task)):
         return endpoint
     if any(code in scope.get('stock_codes', ()) for scope in price_request_scopes(task, 'mainland')):
         return endpoint
@@ -332,7 +367,7 @@ def validate_stock_request(task, parameters):
     raise ContractError('本轮未授权该股票日行情请求')
 
 
-def latest_close_cell(task, record, scope):
+def latest_close_cell(task, record, scopes):
     """Select the last completed day with positive turnover from the original bytes."""
     from .mainland_schedule import possible_session_day
 
@@ -341,12 +376,16 @@ def latest_close_cell(task, record, scope):
         return None
     parameters = record.get('parameters') or {}
     code = parameters.get('ts_code')
-    if (scope['operations'].get(code) != operation or parameters != {'ts_code': code}
-            or scope['question_id'] not in (record.get('question_ids') or ())):
+    if parameters != {'ts_code': code}:
+        return None
+    windows = [(scope['start'], scope['possible_session']) for scope in scopes
+               if scope['operations'].get(code) == operation
+               and scope['question_id'] in (record.get('question_ids') or ())]
+    if not windows:
         return None
     row = max((item for item in verified_quote_rows(record, operation, code, parse_daily_snapshot)
-               if scope['start'] <= item['day'] <= scope['possible_session'] and Decimal(item['turnover']) > 0
-               and possible_session_day(task, date.fromisoformat(item['day']))),
+               if Decimal(item['turnover']) > 0 and possible_session_day(task, date.fromisoformat(item['day']))
+               and any(first <= item['day'] <= last for first, last in windows)),
               key=lambda item: item['day'], default=None)
     if row is None:
         return None
@@ -363,7 +402,7 @@ def _quoted_cell(record, code, operation, row):
                                     artifact_id=record['id'], snapshot_hash=record['hash'], locator=locator))
 
 
-def window_close_cells(task, record, windows):
+def window_close_cells(task, record, windows, calendars=()):
     from .mainland_schedule import possible_session_day
     from .market_calendar import mainland_close_available_at_cutoff
 
@@ -371,11 +410,19 @@ def window_close_cells(task, record, windows):
     if not scopes:
         return []
     operation, code = scopes[0]['operation'], scopes[0]['code']
-    return [_quoted_cell(record, code, operation, row) for row in verified_quote_rows(record, operation, code, parse_daily_snapshot)
-            if any(scope['start'] <= row['day'] <= scope['end'] for scope in scopes)
-            and possible_session_day(task, date.fromisoformat(row['day']))
-            and mainland_close_available_at_cutoff(task, row['day'])
-            and row['close'] is not None and Decimal(row['turnover']) > 0]
+    predecessors = {day: scope['end'] for scope in scopes if (day := window_previous_day(task, scope, calendars))}
+    cells = []
+    for row in verified_quote_rows(record, operation, code, parse_daily_snapshot):
+        day = row['day']
+        if (row['close'] is None or Decimal(row['turnover']) <= 0
+                or not possible_session_day(task, date.fromisoformat(day))
+                or not mainland_close_available_at_cutoff(task, day)):
+            continue
+        if any(scope['start'] <= day <= scope['end'] for scope in scopes):
+            cells.append(_quoted_cell(record, code, operation, row))
+        elif day in predecessors:
+            cells.append(dict(_quoted_cell(record, code, operation, row), previous_close_for=predecessors[day]))
+    return cells
 
 
 def freeze_quote_replay(task, operations):
@@ -392,13 +439,14 @@ def freeze_quote_replay(task, operations):
 def frozen_mainland_close_refs(content, facts):
     """Rebind each report link to its captured dispatch and original quote cell."""
     from .evidence import current_query_reference
-    from .market_calendar import CALENDAR_EVENT_FIELDS
+    from .market_calendar import CALENDAR_EVENT_FIELDS, replay_calendar_windows
 
-    scope = latest_close_scope(content, for_report=True)
+    latest = latest_close_scopes(content, for_report=True)
     windows = close_windows(content)
-    if scope is None and not windows:
+    if not latest and not windows:
         return set()
     records = content.get('source_records', ())
+    calendars = replay_calendar_windows(content) if dated_closes_enabled(content) else ()
     source_counts = Counter(row['id'] for row in records)
     fact_counts = Counter(row['id'] for row in facts)
     verified = set()
@@ -420,8 +468,8 @@ def frozen_mainland_close_refs(content, facts):
                     research_mode='current', created_at=replay['created_at'], ledger=dict(dispatches=[event]))
         if not current_query_reference(task, dict(record, acquisition=dict(receipt, dispatch_index=0))):
             continue
-        cells = {cell['period']: cell for cell in window_close_cells(content, record, windows)}
-        point = latest_close_cell(content, record, scope) if scope else None
+        cells = {cell['period']: cell for cell in window_close_cells(content, record, windows, calendars)}
+        point = latest_close_cell(content, record, latest)
         for row in facts:
             if (fact_counts[row['id']] != 1 or row['artifact_id'] != record['id'] or row['field'] != 'close'
                     or row.get('source_operation') != operation):

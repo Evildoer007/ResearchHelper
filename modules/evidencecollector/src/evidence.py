@@ -304,6 +304,9 @@ from .treasury_rates import FIELD as H15_YIELD_FIELD, METHOD_SOURCE as H15_METHO
 from .lpr_rates import FIELD as LPR_FIELD, HISTORY_PAGE as LPR_PAGE, OPERATION as LPR_HISTORY
 from .nfra_bank_statistics import (CATALOGUE_PAGE as NFRA_BANK_PAGE, FIELD as NFRA_BANK_FIELD,
                                    OPERATION as NFRA_BANK_STATISTICS)
+from .sse_financial_overview import (FIELDS as SSE_FINANCIAL_FIELDS, OPERATION as SSE_FINANCIAL_OVERVIEW,
+                                     PAGE as SSE_FINANCIAL_PAGE, PUBLISHER as SSE_FINANCIAL_PUBLISHER,
+                                     UNIT as SSE_FINANCIAL_UNIT)
 FIELD_REGISTRY['official.'+HK_EVENT_HISTORY] = dict(version=1, frequency='日', markets=['港股'],
     fields=dict(close=dict(raw_unit='点', unit='点', factor=1, definition='价格指数日收盘点位')),
     kind='恒生指数收盘历史', documentation='https://www.hsi.com.hk/en-hk/indexes/all-indexes/index-details/?seriesCode=hstech',
@@ -328,6 +331,11 @@ FIELD_REGISTRY['official.'+NFRA_BANK_STATISTICS] = dict(version=1, frequency='�
     fields={NFRA_BANK_FIELD: dict(raw_unit='小数', unit='%', factor=100, definition='商业银行合计净息差')},
     kind='商业银行主要监管指标表', documentation=NFRA_BANK_PAGE,
     limitations='核对当期披露的商业银行合计季报表，区分公告日与统计期。')
+FIELD_REGISTRY['official.'+SSE_FINANCIAL_OVERVIEW] = dict(version=1, frequency='报告期', markets=['沪市A股'],
+    fields={field: dict(raw_unit=SSE_FINANCIAL_UNIT, unit=SSE_FINANCIAL_UNIT, factor=1, definition=label)
+            for field, (_, label) in SSE_FINANCIAL_FIELDS.items()},
+    kind=SSE_FINANCIAL_PUBLISHER, documentation=SSE_FINANCIAL_PAGE,
+    limitations='按当前概览展示精度核对半年及全年经营现金流净额。历史首次披露和报表版本须另有原件。')
 
 # One public, secret-free inventory for App, Skill and generated demo.
 # A documented provider tool is not callable until its request contract is
@@ -942,7 +950,7 @@ def data_request_contract(task, *, first_report=False):
     for qualified, definition in FIELD_REGISTRY.items():
         if qualified in ('official.index_file', 'official.etf_pcf', 'official.'+HK_EVENT_HISTORY,
                          'official.'+MAINLAND_EVENT_HISTORY, 'official.'+HKEX_DAY_CLOSE, 'official.'+H15_TREASURY_YIELDS,
-                         'official.'+LPR_HISTORY, 'official.'+NFRA_BANK_STATISTICS):
+                         'official.'+LPR_HISTORY, 'official.'+NFRA_BANK_STATISTICS, 'official.'+SSE_FINANCIAL_OVERVIEW):
             continue  # These sources own their task-bound request shapes, not quotation parameters.
         source, operation = qualified.split(".", 1)
         if source == "ifind":
@@ -1079,13 +1087,13 @@ def data_request_contract(task, *, first_report=False):
         tools.append(mainland_event)
     from .hkex_quotes import available_requests as hkex_requests
 
-    if parameters := hkex_requests(task):
+    if parameters := hkex_requests(task, include_trends=True):
         tools.append(dict(qualified_id_for_lookup_only='official.'+HKEX_DAY_CLOSE, source='official',
             operation=HKEX_DAY_CLOSE, parameter_keys=['codes', 'day', 'currency'], numeric_fields=['close'],
             credential_required=False, available_parameter_sets=parameters,
             selection_rule='按本题已明确的港股代码、已结束的交易日及交易所日报本币收盘价取数。'))
     from .draft_sources import local_sources_only, validate_stated_source
-    from .mainland_quotes import DAILY_OPERATIONS, close_windows as mainland_close_windows, latest_close_scope
+    from .mainland_quotes import DAILY_OPERATIONS, close_windows as mainland_close_windows, latest_close_scopes
 
     if not local_sources_only(task):
         try:
@@ -1093,7 +1101,8 @@ def data_request_contract(task, *, first_report=False):
         except ContractError:
             pass
         else:
-            codes = dict((latest_close_scope(task) or {}).get('operations', {}))
+            codes = {code: operation for scope in latest_close_scopes(task)
+                     for code, operation in scope['operations'].items()}
             codes.update((scope['code'], scope['operation']) for scope in mainland_close_windows(task))
             for operation in DAILY_OPERATIONS:
                 parameters = [dict(ts_code=code) for code, registered in sorted(codes.items()) if registered == operation]
@@ -1455,6 +1464,9 @@ def validate_source_request(task, source, operation, params, *, require_identity
     elif qualified == 'official.'+NFRA_BANK_STATISTICS:
         from .nfra_bank_statistics import validated_request as validate_nfra_request
         validate_nfra_request(task, params)
+    elif qualified == 'official.'+SSE_FINANCIAL_OVERVIEW:
+        from .sse_financial_overview import validate_request as validate_sse_overview
+        validate_sse_overview(task, params)
     elif qualified in IFIND_METADATA_REGISTRY:
         from .financial_sources import financial_request_parameters
         params = financial_request_parameters(task, operation, params)
@@ -4827,19 +4839,37 @@ class EvidenceCollector:
     def _official(self, task, operation, params):
         if operation in ('etf_pcf', ETF_LISTING, STOCK_DAILY) or 'official.'+operation in ETF_TRADING_REGISTRY:
             return self._official_exchange(task, operation, params)
-        if operation in (HK_EVENT_HISTORY, MAINLAND_EVENT_HISTORY, HKEX_DAY_CLOSE,
-                         H15_TREASURY_YIELDS, LPR_HISTORY, NFRA_BANK_STATISTICS):
-            return self._official_event_history(task, operation, params)
+        if operation in (HK_EVENT_HISTORY, MAINLAND_EVENT_HISTORY, HKEX_DAY_CLOSE, H15_TREASURY_YIELDS,
+                         LPR_HISTORY, NFRA_BANK_STATISTICS, SSE_FINANCIAL_OVERVIEW):
+            return self._official_structured_data(task, operation, params)
         if 'official.'+operation in INDEX_REQUEST_REGISTRY:
             return self._official_index(task,operation,params)
         from .official_sources import validate_request
-        from .source_transport import official_html, official_announcement
-        from .announcement_sources import CHANNELS as ANNOUNCEMENT_CHANNELS
+        from .transport import TransportFailure, public_read_interrupted
+
         selected = validate_request(task, operation, params)
         channel = (params.get('channel') if operation == 'release_catalog' else
             next(record['parameters']['channel'] for record in task['source_records']
                  if record['id'] == params['catalog_id']))
+        ledger = task['ledger']
+        offset = len(ledger['dispatches'])
+        try:
+            return self._official_release(task, operation, params, selected, channel)
+        except TransportFailure:
+            if (channel != 'fed_fomc' or len(ledger['dispatches']) != offset + 1
+                    or not public_read_interrupted(ledger['dispatches'][offset])
+                    or ledger['used']['data_requests'] >= ledger['limits']['data_requests']
+                    or ledger['used']['seconds'] >= ledger['limits']['seconds'] - ledger['reserve']['seconds']):
+                raise
+            # This anonymous, already-bound HTML GET can be sent once more.
+            # The next dispatch checks cancellation and reserves its own budget.
+            return self._official_release(task, operation, params, selected, channel, attempt=2)
+
+    def _official_release(self, task, operation, params, selected, channel, *, attempt=1):
+        from .announcement_sources import CHANNELS as ANNOUNCEMENT_CHANNELS
         from .miit_releases import CHANNELS as MIIT_CHANNELS
+        from .source_transport import official_announcement, official_html
+
         announcement = channel in ANNOUNCEMENT_CHANNELS
         miit = channel in MIIT_CHANNELS
         if announcement and operation=='release_catalog':
@@ -4856,7 +4886,9 @@ class EvidenceCollector:
         digest = fingerprint(dict(source='official',operation=operation,parameters=params))
         charge(task['ledger'],'data_requests')
         event = dict(kind='data_requests',source='official',operation=operation,fingerprint=digest,
-            batch=task['batch'],status='已派发',time=now(),attempt=1)
+            batch=task['batch'],status='已派发',time=now(),attempt=attempt)
+        if channel == 'fed_fomc':
+            event['public_retry_eligible'] = True
         task['ledger']['dispatches'].append(event)
         if self.journal:self.journal(task)
         started=time.monotonic()
@@ -4866,7 +4898,8 @@ class EvidenceCollector:
                 payload = official_announcement(task, params, 'catalogue' if operation=='release_catalog' else 'original',
                     started, min(30, remaining), event, issuer_raw=issuer_payload, selected=selected, **options)
             else:
-                payload = official_html(task, url, started, min(30, remaining), event, **options)
+                timeout = min(12 if channel == 'fed_fomc' else 30, remaining)
+                payload = official_html(task, url, started, timeout, event, **options)
             obtained=now()
             suffix = '.pdf' if announcement and operation=='release_original' else '.html'
             name = (channel+'-catalogue-'+digest[:12]+('.json' if announcement else '.html')
@@ -5058,13 +5091,14 @@ class EvidenceCollector:
             charge(task['ledger'], 'seconds', max(0, time.monotonic()-started), delivery=True)
             self._finish_query(task, record)
 
-    def _official_event_history(self, task, operation, params):
+    def _official_structured_data(self, task, operation, params):
         from .event_market import parse_close_history, validated_mainland_history
         from .hkex_quotes import validated_snapshot as validated_hkex_day
         from .lpr_rates import validated_snapshot as validated_lpr_history
         from .nfra_bank_statistics import validate_snapshot as validate_nfra_snapshot, validated_request as nfra_request
         from .source_transport import (official_h15_treasury_yields, official_hkex_day_close, official_hsi_history, official_lpr_history,
-                                       official_mainland_index_history, official_nfra_bank_statistics)
+                                       official_mainland_index_history, official_nfra_bank_statistics, official_sse_financial_overview)
+        from .sse_financial_overview import validated_snapshot as validated_sse_overview
         from .treasury_rates import validated_snapshot as validated_h15_history
 
         active = getattr(self, 'active', None)
@@ -5073,7 +5107,7 @@ class EvidenceCollector:
         ledger = task['ledger']
         remaining = ledger['limits']['seconds'] - ledger['used']['seconds'] - ledger['reserve']['seconds']
         if remaining <= 0:
-            raise ContractError('事件窗口取数时间不足，保留交付预留')
+            raise ContractError('公开数据取数时间不足，已保留交付时间')
         digest = fingerprint(dict(source='official', operation=operation, parameters=params))
         charge(ledger, 'data_requests')
         event = dict(kind='data_requests', source='official', operation=operation, fingerprint=digest,
@@ -5102,6 +5136,9 @@ class EvidenceCollector:
                 selected = nfra_request(task, params)
                 snapshot = official_nfra_bank_statistics(task, selected['url'], started, min(20, remaining), event, **options)
                 validate_nfra_snapshot(task, selected, snapshot)
+            elif operation == SSE_FINANCIAL_OVERVIEW:
+                snapshot = official_sse_financial_overview(task, params, started, min(20, remaining), event, **options)
+                validated_sse_overview(snapshot, params)
             else:
                 snapshot = official_h15_treasury_yields(task, params, started, min(20, remaining), event, **options)
                 validated_h15_history(snapshot, params)

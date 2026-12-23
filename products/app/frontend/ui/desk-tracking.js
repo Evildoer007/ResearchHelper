@@ -61,7 +61,8 @@ function draftRows(task,comparison,priorConditions,currentConditions){
   const archived=text(evidence.find(item=>item.position===logic.position&&item.title===logic.title)?.evidence);
   const reason=ambiguous?'同名或无标题条目需要人工核对。':archived||
    (status==='判断沿用'?'两版留存的判断表述与条件一致。':'本版未单列这条逻辑的变化依据。');
-  let invalidation='未登记';
+  // No historical test can fire when the preceding version only had an outline.
+  let invalidation=comparison.prior.logics.length?'未登记':'';
   if(ambiguous){
    invalidation='两版对应待核实';
   }else if(original){
@@ -225,8 +226,8 @@ views.reportReview=function(task,ctx){
  const logicMarkup=rows.map(row=>'<li'+(row.archived?' data-archived="true"':'')+'><header><h4>'+esc(row.title)+'</h4>'+
   '<span class="review-state" data-state="'+esc(row.status)+'">'+esc(row.status)+'</span></header>'+
   (row.reason?'<p class="review-rationale" aria-label="依据">'+esc(reasonExcerpt(row.reason))+'</p>':'')+
-  '<p class="review-invalidation"><span>'+esc(row.conditionLabel||'失效条件')+'</span><strong'+(row.invalidation.includes('待')?' data-pending="true"':'')+'>'+
-  esc(row.invalidation)+'</strong></p></li>').join('');
+  (row.invalidation?'<p class="review-invalidation"><span>'+esc(row.conditionLabel||'失效条件')+'</span><strong'+
+   (row.invalidation.includes('待')?' data-pending="true"':'')+'>'+esc(row.invalidation)+'</strong></p>':'')+'</li>').join('');
  const formalDetail=(formal?.malformed?paragraph('部分复核记录不完整。'):'')+(formal?.saved.map(record=>{
   const current=record.current_theses.map(item=>item.title+'，'+item.judgment).join('；');
   return '<article class="thesis judgment-review"><div class="section-heading"><h3>'+esc(record.prior_title)+'</h3>'+
@@ -242,7 +243,9 @@ views.reportReview=function(task,ctx){
   '<article class="report-condition"><h4>'+esc(item.title)+'</h4>'+paragraph(item.evidence)+'</article>').join('');
  const original=originalRules.map(rule=>formatRule(rule.indicator,'',rule)).join('')+draftConditionEntries(oldConditions);
  const currentConditions=draftConditionEntries(newConditions);
+ const firstJudgments=!formalRows.length&&drafts.length&&!comparison.prior.logics.length;
  const summary='<section class="review-strategies" aria-label="策略变化">'+
+  (firstJudgments?paragraph('上版未形成策略逻辑，没有可复核的失效条件。'):'')+
   (logicMarkup?'<ul class="review-logic-list">'+logicMarkup+'</ul>':paragraph('本版未保存可逐条对照的策略复核。'))+'</section>';
  const prose=originalConclusion(),changes=dataDifferences();
  const basis=formalDetail+draftDetail+(original?'<h3>原判断条件</h3>'+original:'')+

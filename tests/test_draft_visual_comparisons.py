@@ -1,30 +1,28 @@
 """Financial figures use frozen arithmetic, retain data and fail locally."""
 import copy
-import hashlib
-import json
 import unittest
 from decimal import Decimal
 from lxml import html as html_parser
 from tests import ROOT
-from researchhelper.contracts import fingerprint
+from researchhelper.contracts import canonical, fingerprint
 from researchhelper.drafts import draft_figures,render
 from researchhelper.draft_visuals import (ARGUMENT_VISUAL_SCOPE_VERSION, _calculation_dependencies,
                                          comparison_figures, comparison_table, logic_figure_plan)
 from researchhelper.report_designer import design
 
-SOURCE=ROOT/'result/acceptance/one-sentence-research-vgjkyxq9/report.json'
-HK=ROOT/'result/acceptance/one-sentence-research-_kw2k9ap/report.json'
+from tests.report_visual_fixture import financial_report, quote_report
 
 
 class DraftVisualComparisonTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.hashes={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (SOURCE,HK)}
-        cls.content=json.loads(SOURCE.read_text());cls.hk=json.loads(HK.read_text())
+        cls.content = financial_report()
+        cls.hk = quote_report()
+        cls.original = canonical([cls.content, cls.hk])
 
     @classmethod
     def tearDownClass(cls):
-        assert all(hashlib.sha256(p.read_bytes()).hexdigest()==s for p,s in cls.hashes.items())
+        assert canonical([cls.content, cls.hk]) == cls.original
 
     def figures(self,content):
         return comparison_figures(content,draft_figures(content['draft']['facts']))
@@ -142,7 +140,7 @@ class DraftVisualComparisonTests(unittest.TestCase):
         self.assertEqual(len(self.figures(content)),5)
         self.assertFalse(any(row.get('kind') for row in self.figures(content)))
 
-    def test_hk_quote_keeps_the_real_line_and_five_points(self):
+    def test_hk_quote_keeps_the_close_line_and_five_points(self):
         figures=self.figures(self.hk)
         self.assertEqual(len(figures),1);self.assertEqual(figures[0]['type'],'line')
         self.assertEqual(len(figures[0]['values']),5)

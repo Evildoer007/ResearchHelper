@@ -13,6 +13,7 @@ from researchhelper.reasoning import extractable_source_views, validate_model_sp
 from researchhelper.report_designer import design
 from researchhelper.reports import compose, check_content
 from researchhelper.visual import economic_observation_figures
+from tests import ROOT
 
 _prefix = __package__+'.' if __package__ else ''
 fixture = importlib.import_module(_prefix+'test_economic_observations')
@@ -114,7 +115,7 @@ class EconomicObservationDeliveryTests(unittest.TestCase):
 
     def test_partial_report_is_rendered_without_folding_or_mutating_its_content(self):
         before = fingerprint(self.content)
-        resources = Path(os.environ.get('RESEARCHHELPER_IFIND_METADATA_RESOURCES', fixture.ROOT))
+        resources = Path(os.environ.get('RESEARCHHELPER_IFIND_METADATA_RESOURCES', ROOT))
         result = design(self.content, resources)
         page = result['html']
         self.assertIn('rh-economic-observations-1', page)

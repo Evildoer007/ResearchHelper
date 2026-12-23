@@ -46,10 +46,11 @@
       if(!dialog.open||exiting)return;
       exiting=true;dialog.inert=true;animate('exit',()=>finishClose(true));
     }
-    function render(){
+    function render(resetScroll=false){
       const query=input.value.trim().toLocaleLowerCase();
       const rows=entries(query),disabled=!canSelect();
       const next=JSON.stringify([query,disabled,rows]);
+      if(resetScroll)list.scrollTop=0;
       if(next===snapshot)return;
       const focused=list.contains(document.activeElement)?document.activeElement.dataset.id:null;
       list.replaceChildren();feedback.hidden=true;snapshot=next;
@@ -76,7 +77,7 @@
       if(destroyed||!canOpen()||exiting)return;
       if(document.querySelector('dialog[open]')!==dialog&&document.querySelector('dialog[open]'))return;
       if(!dialog.open){origin=document.activeElement;beforeOpen();input.value='';composing=false;imeEscape=false;restoreOnClose=true;dialog.showModal();animate('enter')}
-      render();input.focus({preventScroll:true});
+      render(true);input.focus({preventScroll:true});
     }
     function shortcut(event){
       if(!event.defaultPrevented&&!isComposition(event)&&(event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='k'){
@@ -84,7 +85,7 @@
         event.preventDefault();open();
       }
     }
-    input.oninput=render;
+    input.oninput=()=>render(true);
     input.addEventListener('compositionstart',()=>{composing=true});
     input.addEventListener('compositionend',()=>{composing=false});
     input.onkeydown=event=>{

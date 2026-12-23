@@ -434,9 +434,11 @@
     return messages.length?'<p class="source-boundary source-boundary-issues" role="status">'+messages.map(escapeHTML).join(' ')+'</p>':'';
   }
 
-  function apiFieldRow(name,value,label=name,focused=false){
-    return '<tr'+(focused?' class="source-field-target" aria-label="证据定位字段"':'')+'><th scope="row" title="'+escapeHTML(name)+'">'+
-      escapeHTML(label)+(focused?'（定位字段）':'')+'</th><td>'+escapeHTML(rawText(value))+'</td></tr>';
+  function apiFieldRow(name,value,label=name,focused=false,record=null){
+    const display=record&&label===name?window.RHResearchData?.sourceFieldLabel?.(record,name):'';
+    const heading=display?escapeHTML(display)+'<span class="source-field-code">'+escapeHTML(name)+'</span>':escapeHTML(label);
+    return '<tr'+(focused?' class="source-field-target" aria-current="true" aria-label="证据定位字段"':'')+'><th scope="row" title="'+escapeHTML(name)+'">'+
+      heading+'</th><td>'+escapeHTML(rawText(value))+'</td></tr>';
   }
 
   function apiFieldTable(label,rows){
@@ -482,7 +484,7 @@
       ? '研究候选。行业归属和样本完整性未核验，后续需查原件。'
       : record.source==='ifind'&&record.operation==='smart_stock_picking'
       ? '财务原始记录。单位、币种、合并范围及历史版本未核验，不用于计算或投资判断。'
-      : '原始接口快照，浏览不批准证据，也不改变研究结论。';
+      : '';
     const compactHkex=hkexQuotes(record)&&tables?.[0]?.length<=1?' hidden':'';
     container.innerHTML=(boundary?'<p class="source-boundary">'+escapeHTML(boundary)+'</p>':'')+
       financialQueryIssues(record)+
@@ -509,11 +511,16 @@
       if(!table.length)fields.innerHTML='<p>当前表没有可逐行浏览的数据。</p>';
       else if(!isObject(cells))fields.innerHTML='<p>返回结构异常：当前行不是字段对象。</p>';
       else{
-        const context=(table.context?.(rowIndex)||[]).map(([name,value])=>apiFieldRow(name,value,Object.hasOwn(cells,name)?'表级'+name:name));
+        const metadata=table.context?.(rowIndex)||[];
+        // A nested field can shadow a table-level date or code. Preserve both
+        // names verbatim rather than assigning an unproven business meaning.
+        const duplicateNames=new Set(metadata.map(([name])=>name).filter(name=>Object.hasOwn(cells,name)));
+        const context=metadata.map(([name,value])=>apiFieldRow(name,value,duplicateNames.has(name)?'表级'+name:name,false,record));
         const rows=Object.entries(cells).map(([name,value])=>{
           const focused=position&&tableIndex===position.table&&rowIndex===position.row&&name===position.field;
           const suppliedLabel=record.source==='ifind'&&record.operation==='data_pool'?record.snapshot?.outParams?.[name]:null;
-          return apiFieldRow(name,value,typeof suppliedLabel==='string'&&suppliedLabel.trim()?suppliedLabel:name,focused);
+          const label=typeof suppliedLabel==='string'&&suppliedLabel.trim()?suppliedLabel:name;
+          return apiFieldRow(name,value,label,focused,duplicateNames.has(name)?null:record);
         });
         fields.innerHTML=apiFieldTable('原始接口字段',context.concat(rows).join(''));
       }

@@ -17,13 +17,16 @@
   return examples.get(current);
  }
  function miniOption(kind,data,width,height){
-  const o=V.option(kind,data,themeID,{width,height});
+  const o=V.option(kind,data,themeID,{width,height,thumbnail:true});
   o.tooltip={show:false};o.legend={show:false};o.title=[];
   if(o.visualMap)o.visualMap={...o.visualMap,show:false};
   if(!Array.isArray(o.grid))o.grid={left:7,right:10,top:12,bottom:10,containLabel:false};
   const hideAxis=axis=>({...axis,name:'',axisLabel:{show:false}});
   for(const axis of ['xAxis','yAxis'])if(o[axis])o[axis]=Array.isArray(o[axis])?o[axis].map(hideAxis):hideAxis(o[axis]);
-  for(const s of o.series||[]){s.label={show:false};if(s.type==='graph')s.symbolSize=12;}
+  for(const s of o.series||[]){
+   s.label={show:false};
+   if(s.markLine)s.markLine.label={show:false};
+  }
   return o;
  }
  function refreshMini(id,instance){

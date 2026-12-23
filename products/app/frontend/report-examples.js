@@ -93,8 +93,7 @@ function exampleOption(figure,width,height=270){
   const categoryAxis={type:'category',data:figure.categories,...axisFrame,
     axisLabel:{color:figureInk,fontSize:11,interval:0,width:vertical?70:narrow?104:160,
       overflow:'break',lineHeight:14,margin:8,formatter:missingLabel}};
-  const valueAxis={type:'value',name:figure.unit,nameLocation:'end',nameGap:12,...axisFrame,
-    nameTextStyle:{fontSize:11,color:'#54647A',align:vertical?'left':'right'},
+  const valueAxis={type:'value',...axisFrame,
     axisLabel:{fontSize:11,color:axisColor},splitNumber:height<190?2:3};
   const observations=figure.series.flatMap(series=>series.data).filter(value=>value!==null);
   const minimum=Math.min(0,...observations),maximum=Math.max(0,...observations);
@@ -136,27 +135,13 @@ function exampleOption(figure,width,height=270){
   const option={animation:false,color:groupedColors,textStyle:{fontFamily:figureFont,fontSize:11,color:figureInk},
     tooltip:{show:false},legend:{show:!one,top:0,left:0,itemWidth:12,itemHeight:5,itemGap:12,
       textStyle:{fontSize:11,color:'#54647A'},formatter:name=>name==='全年实际/最新预期'?'实际/最新预期':name},
+    graphic:[{type:'text',right:0,top:one?0:20,
+      style:{text:figure.unit,fill:'#54647A',font:'11px '+figureFont}}],
     // Category text, unit and legend live outside the plotting rectangle.
     // containLabel would reserve them again, flattening the compact print charts.
     grid:vertical?{left:38,right:12,top:one?22:36,bottom:categoryRoom,containLabel:false}:
       {left:8,right:48,top:one?22:42,bottom:26,containLabel:true},
     xAxis:vertical?categoryAxis:valueAxis,yAxis:vertical?valueAxis:{...categoryAxis,inverse:true},series:barSeries};
-  if(vertical){
-    // A separate unit label keeps the axis name clear of the compact legend.
-    option.yAxis.name='';
-    option.graphic=[{type:'text',right:0,top:one?0:20,
-      style:{text:figure.unit,fill:'#54647A',font:'11px '+figureFont}}];
-  }
-  if(figure.presentation==='endpoints'){
-    // One reported terminal estimate per company, not a manufactured revenue path.
-    option.series=[{...barSeries[0],barMaxWidth:2,label:{show:false}},
-      {name:figure.series[0].name,type:'scatter',silent:true,symbolSize:10,
-        data:figure.series[0].data.map((value,index)=>({value:[value,index],
-          itemStyle:{color:palette[index%2]},label:{show:true,position:'right',distance:9,
-            fontSize:11,fontFamily:figureFont,color:figureInk,formatter:String(value)}}))}];
-    option.series[0].data=option.series[0].data.map((item,index)=>({...item,itemStyle:{color:palette[index%2],opacity:.65}}));
-    option.xAxis={...valueAxis,max:Math.max(...figure.series[0].data)*1.2};
-  }
   return option;
 }
 
@@ -217,6 +202,7 @@ function exampleSize(node,figure){
   return {width,height:node.clientHeight};
 }
 for(const [index,figure] of window.RH_EXAMPLE_FIGURES.entries()){
+  if(figure.presentation==='readings')continue;
   const node=document.getElementById('example-chart-'+index);
   const chart=echarts.init(node,null,{renderer:'svg'});
   const {width,height}=exampleSize(node,figure);chart.resize({width,height});

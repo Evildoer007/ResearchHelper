@@ -45,8 +45,8 @@ def run_cohort_research(folder,resources,policy=None):
     from researchhelper.draft_sources import observations
     from researchhelper.evidence import snapshot_record,_record_current_acquisition,_controlled_financial_definitions
     if policy is None:
-        from tests.test_draft_discovery_navigation import retained_inputs
-        policy=retained_inputs()[3]['snapshot']
+        from tests.market_observation_fixtures import retained_limit_policy
+        policy=retained_limit_policy()
     phases=[];operations=[]
     scopes=[('1',('ths_revenue_stock','ths_operating_cost_stock'),[(100,70),(120,72)]),
             ('2',('ths_revenue_stock','ths_np_stock'),[(80,8),(90,18)])]

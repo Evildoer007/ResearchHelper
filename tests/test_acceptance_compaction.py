@@ -8,6 +8,7 @@ from unittest.mock import patch
 import zipfile
 
 from maintenance.compact_acceptance import compact_case
+from tests import read_retained_export
 
 
 class AcceptanceCompactionTests(unittest.TestCase):
@@ -54,6 +55,18 @@ class AcceptanceCompactionTests(unittest.TestCase):
         self.assertEqual(result['research_status'], '部分完成')
         self.assertFalse(result['financial_quality_accepted'])
         self.assertGreater(result['saved_bytes'], 0)
+
+    def test_full_compaction_keeps_one_copy_of_the_same_report_and_its_store(self):
+        report = {'title': '验收结果', 'status': '部分完成', 'body': '案例' * 1024}
+        raw = json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2).encode()
+        (self.case/'task.json').write_text(json.dumps(dict(self.task, pending_content=report)))
+        (self.case/'report.json').write_bytes(raw)
+        result = compact_case(self.case, root=self.root)
+        self.assertEqual(read_retained_export(self.case/'report.json'), raw)
+        self.assertFalse((self.case/'report.json.gz').exists())
+        self.assertTrue((self.case/'test-store.zip').is_file())
+        self.assertEqual(result['research_status'], '部分完成')
+        self.assertFalse(result['financial_quality_accepted'])
 
     def test_running_or_unrecovered_workspace_is_never_removed(self):
         for key in ('service_stopped','browser_stopped','mount_detached','temporary_credentials_cleared',

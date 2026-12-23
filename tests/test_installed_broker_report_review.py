@@ -3,7 +3,7 @@ import gzip
 import hashlib
 import json
 import unittest
-from tests import ROOT
+from tests import ROOT, read_retained_json
 from tests.test_asset_data_acceptance_review import verify_source
 from tests.test_current_operating_report_review import CustomerReportText
 from tests.review_requested_asset_data_matrix import broker_fields
@@ -21,9 +21,7 @@ REPLAY=ROOT/'result/acceptance/broker-period-20261106/rebound-source.json.gz'
 
 
 def retained(name):
-    path=FOLDER/name
-    if path.is_file():return json.loads(path.read_text())
-    with gzip.open(FOLDER/(name+'.gz'),'rt',encoding='utf-8') as stream:return json.load(stream)
+    return read_retained_json(FOLDER/name)
 
 
 class InstalledBrokerReportReviewTests(unittest.TestCase):

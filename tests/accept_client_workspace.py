@@ -3,20 +3,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import signal
-import subprocess
 import tempfile
 
 from tests.accept_native_workbench_render import RenderRuntime
+from tests.browser_acceptance import run_browser
 
 ROOT = Path(__file__).resolve().parents[1]
-NODE = Path('/Users/haoranxu/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node')
-OH = Path('/Users/haoranxu/Desktop/OptionHelper')
+OH = (Path.home() / 'Desktop/OptionHelper')
 
 
 def browser_fixture(output):
     original = ROOT / 'tests/accept_packaged_oh_alignment.mjs'
-    text = original.read_text()
+    # The generated suite runs outside tests/. Keep its module dependency anchored here.
+    runtime = (ROOT / 'tests/browser_runtime.mjs').as_uri()
+    text = original.read_text().replace("'./browser_runtime.mjs'", json.dumps(runtime))
     login_theme = "      for(const theme of ['light','dark']){"
     assert text.count(login_theme) == 1
     text = text.replace(login_theme, """
@@ -398,38 +398,6 @@ def browser_fixture(output):
         "const page=await context.newPage();page.setDefaultTimeout(15000);page.on('pageerror'")
     fixture.write_text(text)
     return fixture, hashlib.sha256(original.read_bytes()).hexdigest()
-
-
-def run_browser(fixture, environment, *, timeout=240):
-    """Stop the browser owned by this one disposable workspace on timeout."""
-    marker = '--researchhelper-acceptance-run=' + fixture.parent.name
-    env = dict(environment, RESEARCHHELPER_BROWSER_RUN=marker)
-    command = [str(NODE), str(fixture)]
-    with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True) as process:
-        try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            # Playwright can close the detached Chromium group on SIGTERM.
-            process.terminate()
-            try:
-                process.communicate(timeout=8)
-            except subprocess.TimeoutExpired:
-                process.kill()
-            finally:
-                # If the Playwright connection itself stalled, limit cleanup
-                # to our uniquely marked headless browser group.
-                rows = subprocess.check_output(['/bin/ps', '-axo', 'pid=,pgid=,command='], text=True, timeout=5)
-                for row in rows.splitlines():
-                    pid, group, program = row.strip().split(maxsplit=2)
-                    if (pid == group and program.startswith('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome ')
-                            and '--headless' in program.split() and marker in program.split()):
-                        try:
-                            os.killpg(int(pid), signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-            raise
-        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def run():

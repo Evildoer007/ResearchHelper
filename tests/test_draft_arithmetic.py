@@ -1,6 +1,5 @@
 """Independent arithmetic, applicability and source-scope checks for first drafts."""
 import copy
-import hashlib
 import json
 import math
 import socket
@@ -14,19 +13,19 @@ from researchhelper.draft_sources import observations
 from researchhelper.draft_workflow import _write
 from researchhelper.drafts import normalize_report,compose,render,source_binding,logic_basis
 
-HK=ROOT/'result/acceptance/one-sentence-research-_kw2k9ap/task.json'
-FINANCIAL=ROOT/'result/acceptance/one-sentence-research-q3r0y_qo/task.json'
+from tests.report_visual_fixture import frozen_financial_task, frozen_quote_task
 
 
 class DraftArithmeticTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.hashes={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (HK,FINANCIAL)}
-        cls.hk=json.loads(HK.read_text());cls.financial=json.loads(FINANCIAL.read_text())
+        cls.financial = frozen_financial_task(legacy=True)
+        cls.hk = frozen_quote_task()
+        cls.original = canonical([cls.financial, cls.hk])
 
     @classmethod
     def tearDownClass(cls):
-        assert all(hashlib.sha256(p.read_bytes()).hexdigest()==h for p,h in cls.hashes.items())
+        assert canonical([cls.financial, cls.hk]) == cls.original
 
     def setUp(self):
         guard=patch.object(socket.socket,'connect',side_effect=AssertionError('No real I/O'))
@@ -39,7 +38,7 @@ class DraftArithmeticTests(unittest.TestCase):
         self.assertNotIn('financial_approval', result)
         with self.assertRaises(ContractError):execute('__import__',dict(a=1,b=2))
 
-    def test_actual_hk_change_is_minus_5_84_percent_not_7_31_amplitude(self):
+    def test_hk_change_is_minus_5_84_percent_not_7_31_amplitude(self):
         task=copy.deepcopy(self.hk);facts=observations(task);result=analyze(task,facts)
         change=next(row for row in result['results'] if row['method']=='raw_change_v1')
         self.assertEqual((change['display'],change['unit']),('-5.84','%'))
@@ -53,7 +52,7 @@ class DraftArithmeticTests(unittest.TestCase):
         self.assertEqual(bounds['unit'],'元')
         self.assertNotIn('振幅',bounds['label']);self.assertNotIn('波动率',bounds['label'])
 
-    def test_actual_financial_growth_and_same_period_ratios_are_reproducible(self):
+    def test_financial_growth_and_same_period_ratios_are_reproducible(self):
         result=analyze(self.financial,observations(self.financial))
         values={(row['label'],row['period']):row for row in result['results']}
         self.assertEqual(values[('营业收入原值同比变化','20260630')]['display'],'-7.13')

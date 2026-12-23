@@ -2,11 +2,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {createRequire} from 'node:module';
+import {chromium} from './browser_runtime.mjs';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
-const require=createRequire(import.meta.url);
-const {chromium}=require('/Users/haoranxu/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
 const root=path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const script=await fs.readFile(path.join(root,'products/app/frontend/source-viewer.js'),'utf8');
 
@@ -241,10 +239,15 @@ test('retained originals keep the source field and row without modifying the sna
    }
   });
   await t.test('one-day historical quotation retains scalar string, zero and explicit null',async()=>{
+   await page.addScriptTag({path:path.join(root,'products/app/frontend/ui/research-data.js')});
    const single=quote(['2026-10-14'],{close:'107.2500',open:0,low:null});
    for(const [field,literal] of [['close','107.2500'],['open','0'],['low','null']]){
     await mount(single,{table:0,row:0,field});
     assert.equal(await quoteFields.textContent(),literal);
+    const heading=page.locator('.source-field-target th');
+    assert.equal(await heading.getAttribute('title'),field);
+    assert.equal(await heading.locator('.source-field-code').innerText(),field);
+    assert.ok((await heading.innerText()).startsWith({close:'收盘价',open:'开盘价',low:'最低价'}[field]));
     assert.equal(await page.locator('#source-row').getAttribute('max'),'1');
     assert.equal(await page.locator('.source-api-feedback').textContent(),'');
     assert.match(await fields(),/2026-10-14/);

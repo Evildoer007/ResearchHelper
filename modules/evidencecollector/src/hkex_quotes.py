@@ -19,8 +19,11 @@ OPERATION = 'hkex_mainboard_day_close'
 WINDOW_POLICY = 'hk_listed_close_window_version'
 PUBLISHER = '香港交易所主板日报'
 CATALOGUE = 'https://www.hkex.com.hk/eng/stat/smstat/dayquot/qtn.asp'
+SIMPLIFIED_SITE = 'simplified_site'
+_SIMPLIFIED_BASE = 'https://sc.hkex.com.hk/TuniS/'
 MAX_DOCUMENT_BYTES = 32 * 1024 * 1024
 MAX_COMPRESSED_BYTES = 8 * 1024 * 1024
+MAX_REVIEW_GAP_DAYS = 5
 _QUOTATIONS = b'<a name = "quotations">QUOTATIONS</a>'
 _NEXT_SECTION = b'<a name = "sales_all">SALES RECORDS FOR ALL STOCKS</a>'
 _TRADE_ROW = re.compile(rb'^\s*\*?\s*(\d{1,5})\s+(.+?)\s+(HKD|CNY|USD)\s+(.*)$')
@@ -31,53 +34,59 @@ _HKD_CLOSE = re.compile(r'港元|港币|(?<![A-Za-z])HKD(?![A-Za-z])', re.I)
 _OTHER_WINDOW_BASIS = re.compile(r'美元|(?<![A-Za-z])USD(?![A-Za-z])|(?:折算|换算)(?:为|成|到)', re.I)
 
 
-def source_url(day):
+def source_url(day, edition=None):
     try:
         value = date.fromisoformat(day)
         if value.isoformat() != day or not 2000 <= value.year <= 2099:
             raise ValueError
     except (TypeError, ValueError) as error:
         raise ContractError('香港交易所行情须使用明确的交易日') from error
-    return f'https://www.hkex.com.hk/eng/stat/smstat/dayquot/d{value:%y%m%d}e.htm'
+    path = f'www.hkex.com.hk/eng/stat/smstat/dayquot/d{value:%y%m%d}e.htm'
+    if edition == SIMPLIFIED_SITE:
+        return _SIMPLIFIED_BASE + path
+    if edition is not None:
+        raise ContractError('港交所日报站点未登记')
+    return 'https://' + path
 
 
-def latest_close_scope(task, *, for_report=False):
-    """Select one HKEX issue date for an explicit, bounded latest-close question."""
+def latest_close_scopes(task, *, for_report=False):
+    """Select the appropriate HKEX issue for each explicit recent close."""
     from .draft_sources import _latest_ifind_unavailable, local_sources_only, validate_stated_source
     from .event_market import _hk_quote_currency
     from .market_calendar import (HK_DATED_CLOSE_VERSION, QUOTE_ENDPOINT_POLICY, calendar_market,
                                   replay_calendar_windows, retained_calendars, verified_session_window)
-    from .market_series import stated_latest_request, stated_latest_cutoff
+    from .market_series import stated_latest_close_readouts, stated_latest_cutoff
 
     if (task.get(QUOTE_ENDPOINT_POLICY) != HK_DATED_CLOSE_VERSION or '.HK' not in task.get('question', '').upper()
-            or local_sources_only(task) or task.get('materials') or task.get('pending_materials')):
-        return None
-    scope = stated_latest_request(task)
-    if not scope or scope['indicator'] != 'close' or not scope.get('codes') or scope.get('name'):
-        return None
-    codes = list(scope['codes'])
-    if (not all(re.fullmatch(r'(?!00000)[0-9]{5}\.HK', code) for code in codes)
-            or _hk_quote_currency(task['question']) != 'HKD'
-            or (not for_report and not _latest_ifind_unavailable(task, scope['question_id']))):
-        return None
+            or local_sources_only(task) or task.get('materials') or task.get('pending_materials')
+            or _hk_quote_currency(task['question']) != 'HKD'):
+        return []
     try:
         validate_stated_source(task, 'official')
     except ContractError:
-        return None
-    limit = date.fromisoformat(stated_latest_cutoff(task, codes[0], 'close'))
+        return []
     calendars = replay_calendar_windows(task) if for_report else retained_calendars(task)
-    covering_starts = [date.fromisoformat(record['parameters']['startdate']) for record, _ in calendars
-                       if record['parameters']['marketcode'] == calendar_market(codes[0])
-                       and record['parameters']['startdate'] <= limit.isoformat() <= record['parameters']['enddate']]
-    day = limit.isoformat()
-    if covering_starts:
-        first = max(min(covering_starts), limit-timedelta(days=scope.get('requested_lookback_days', 30)-1))
-        days = verified_session_window(codes[0], first, limit, calendars)
-        if not days:
-            return None
-        day = days[-1].isoformat()
-    return dict(codes=codes, start=day, end=day, dated_close=True, currency='HKD',
-                question_id=scope['question_id'])
+    scopes = []
+    for query in stated_latest_close_readouts(task, for_report=for_report):
+        codes = list(query['codes'])
+        question = query['question_id']
+        if (not all(re.fullmatch(r'(?!00000)[0-9]{5}\.HK', code) for code in codes)
+                or not (for_report or _latest_ifind_unavailable(task, question))):
+            continue
+        day = stated_latest_cutoff(task, codes[0], 'close')
+        covering_starts = [date.fromisoformat(record['parameters']['startdate']) for record, _ in calendars
+                           if record['parameters']['marketcode'] == calendar_market(codes[0])
+                           and record['parameters']['startdate'] <= day <= record['parameters']['enddate']]
+        if covering_starts:
+            limit = date.fromisoformat(day)
+            first = max(min(covering_starts), limit-timedelta(days=query.get('requested_lookback_days', 30)-1))
+            days = verified_session_window(codes[0], first, limit, calendars)
+            if not days:
+                continue
+            day = days[-1].isoformat()
+        scopes.append(dict(codes=codes, start=day, end=day, dated_close=True, latest_close=True,
+                           currency='HKD', question_id=question))
+    return scopes
 
 
 def close_windows(task):
@@ -113,43 +122,66 @@ def close_windows(task):
             for (ident, first, last, currency), codes in sorted(groups.items())]
 
 
-def window_sessions(task, code, first, last, calendars):
+def window_sessions(task, code, first, last, calendars, *, limit=0):
     from .hkex_schedule import scheduled_sessions
     from .market_calendar import hk_close_available_at_cutoff, verified_session_window
 
     dates = verified_session_window(code, first, last, calendars)
     if dates is None:
-        return scheduled_sessions(task, first, last)
-    return tuple(day for day in dates if hk_close_available_at_cutoff(task, day))
+        dates = scheduled_sessions(task, first, last)
+    else:
+        dates = tuple(day for day in dates if hk_close_available_at_cutoff(task, day))
+    return dates[-limit:] if dates and limit else dates
 
 
 def window_downloads(task):
+    from .market_calendar import trailing_stock_window
+
+    # A broad price review uses the batch feed. Daily exchange sheets can
+    # fill isolated gaps, not replace a failed quarter with dozens of calls.
+    review = trailing_stock_window(task)
+    for scope in close_windows(task):
+        missing = missing_window_downloads(task, scope)
+        if review and review['code'] in scope['codes']:
+            missing = list(missing)
+            if len(missing) > MAX_REVIEW_GAP_DAYS:
+                continue
+        for parameters in missing:
+            yield scope['question_id'], parameters
+
+
+def missing_window_downloads(task, scope):
     """Ask the exchange only for the admitted local sessions still missing their price."""
     from .event_market import retained_rows
     from .market_calendar import retained_calendars
 
+    if scope['currency'] != 'HKD':
+        return
     calendars = retained_calendars(task)
-    for scope in close_windows(task):
-        if scope['currency'] != 'HKD':
-            continue  # The exchange publishes native prices, not converted quotes.
-        days = window_sessions(task, scope['codes'][0], date.fromisoformat(scope['start']),
-                               date.fromisoformat(scope['end']), calendars)
-        if not days:
+    days = window_sessions(task, scope['codes'][0], date.fromisoformat(scope['start']),
+                           date.fromisoformat(scope['end']), calendars, limit=scope.get('sessions', 0))
+    if not days:
+        return
+    present = defaultdict(set)
+    for record in task.get('source_records', ()):
+        if (record.get('source'), record.get('operation')) not in (
+                ('ifind', 'cmd_history_quotation'), ('official', OPERATION)):
             continue
-        present = defaultdict(set)
-        for record in task.get('source_records', ()):
-            if (record.get('source'), record.get('operation')) not in (
-                    ('ifind', 'cmd_history_quotation'), ('official', OPERATION)):
-                continue
-            for row in retained_rows(task, record, scope):
-                present[row['date']].add(row['code'])
-        for day in days:
-            key = day.isoformat()
-            if missing := sorted(set(scope['codes']) - present[key]):
-                yield scope['question_id'], dict(codes=missing, day=key, currency='HKD')
+        for row in retained_rows(task, record, scope, calendars=calendars):
+            present[row['date']].add(row['code'])
+    for day in days:
+        key = day.isoformat()
+        if missing := sorted(set(scope['codes']) - present[key]):
+            yield dict(codes=missing, day=key, currency='HKD')
 
 
-def available_requests(task):
+def trend_windows(task):
+    from .event_market import price_trend_scopes
+
+    return [scope for scope in price_trend_scopes(task) if scope.get('hk_listed_trend')]
+
+
+def available_requests(task, *, include_trends=False):
     from .event_market import HK_LISTED_MARKET, _event_endpoints, market_scopes, retained_rows
     from .market_calendar import hk_close_available_at_cutoff, hk_dated_close_scope, retained_calendars, verified_session_window
 
@@ -163,25 +195,49 @@ def available_requests(task):
                      for cell in retained_rows(task, record, dated)}
         missing = [code for code in dated['codes'] if code not in preferred]
         return [dict(codes=missing, day=dated['start'], currency=dated['currency'])] if missing else []
-    if latest := latest_close_scope(task):
-        return [dict(codes=latest['codes'], day=latest['start'], currency=latest['currency'])]
     scope = market_scopes(task).get(HK_LISTED_MARKET)
-    if not scope:
-        return [parameters for _, parameters in window_downloads(task)]
-    days = _event_endpoints(scope, scope['codes'][0], retained_calendars(task))
-    return [dict(codes=scope['codes'], day=day, currency=scope['currency']) for day in (days or ())]
+    if scope:
+        days = _event_endpoints(scope, scope['codes'][0], retained_calendars(task), task=task)
+        requests = [dict(codes=scope['codes'], day=day, currency=scope['currency']) for day in (days or ())]
+    else:
+        requests = [parameters for _, parameters in window_downloads(task)]
+    for latest in latest_close_scopes(task):
+        parameters = dict(codes=latest['codes'], day=latest['start'], currency=latest['currency'])
+        if parameters not in requests:
+            requests.append(parameters)
+    if include_trends:
+        for trend in trend_windows(task):
+            requests.extend(params for params in missing_window_downloads(task, trend) if params not in requests)
+    return requests
+
+
+def alternate_parameters(task, parameters):
+    from .draft_sources import _unquoted_local_scope
+    from .subject_scope import scope_question
+
+    text = _unquoted_local_scope(scope_question(task))
+    if re.search(r'(?:(?:只|仅)(?:限|用|取|查询|访问|使用|从)*(?:(?:港交所|HKEX)?英文站|www\.hkex\.com\.hk)|'
+                 r'(?:不用|不查|禁止使用)(?:港交所|HKEX)?简体站)', text, re.I):
+        return None
+    return dict(parameters, edition=SIMPLIFIED_SITE)
 
 
 def validate_request(task, parameters):
     from .event_market import record_matches_price_scope
     from .market_calendar import retained_calendars
 
+    if 'edition' in parameters:
+        primary = {key: value for key, value in parameters.items() if key != 'edition'}
+        if parameters != alternate_parameters(task, primary):
+            raise ContractError('港交所日报站点未登记')
+        parameters = primary
     request = dict(source='official', operation=OPERATION, parameters=parameters)
-    for scope in close_windows(task):
+    for scope in [*close_windows(task), *trend_windows(task)]:
         if scope['currency'] == 'HKD' and record_matches_price_scope(request, scope):
             day = date.fromisoformat(parameters['day'])
             dates = window_sessions(task, scope['codes'][0], date.fromisoformat(scope['start']),
-                                    date.fromisoformat(scope['end']), retained_calendars(task))
+                                    date.fromisoformat(scope['end']), retained_calendars(task),
+                                    limit=scope.get('sessions', 0))
             if dates is not None and day in dates:
                 return
     if parameters not in available_requests(task):
@@ -236,7 +292,7 @@ def snapshot_from_original(raw, parameters):
     compressed = gzip.compress(raw, compresslevel=5, mtime=0)
     if len(compressed) > MAX_COMPRESSED_BYTES:
         raise ContractError('香港交易所日报归档超过登记长度')
-    return dict(url=source_url(day), day=day, original_sha256=sha256(raw).hexdigest(),
+    return dict(url=source_url(day, parameters.get('edition')), day=day, original_sha256=sha256(raw).hexdigest(),
                 original_gzip=b64encode(compressed).decode('ascii'), rows=rows)
 
 
@@ -255,7 +311,7 @@ def _original_rows(encoded, digest, day, codes, currency):
 def validated_snapshot(snapshot, parameters):
     try:
         day = parameters['day']
-        if snapshot['url'] != source_url(day) or snapshot['day'] != day:
+        if snapshot['url'] != source_url(day, parameters.get('edition')) or snapshot['day'] != day:
             raise ValueError
         rows = list(_original_rows(snapshot['original_gzip'], snapshot['original_sha256'], day,
                                    tuple(parameters['codes']), parameters['currency']))
@@ -267,7 +323,8 @@ def validated_snapshot(snapshot, parameters):
 
 
 def download(parameters, timeout):
-    request = Request(source_url(parameters['day']), headers={'Accept': 'text/html', 'Accept-Encoding': 'identity'})
+    request = Request(source_url(parameters['day'], parameters.get('edition')),
+                      headers={'Accept': 'text/html', 'Accept-Encoding': 'identity'})
     with open_verified_https(request, timeout=timeout, follow_redirects=False) as response:
         if response.headers.get_content_type() != 'text/html':
             raise ContractError('香港交易所日报响应格式不符')

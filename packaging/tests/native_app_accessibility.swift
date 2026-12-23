@@ -28,11 +28,22 @@ func actions(_ element: AXUIElement) -> [String] {
     guard AXUIElementCopyActionNames(element, &names) == .success else { return [] }
     return names as? [String] ?? []
 }
-func nodes(_ root: AXUIElement, limit: Int = 2500) -> [AXUIElement] {
+// Fetch metadata in one round trip per element. Never batch AXValue because
+// the role and subrole must be known before reading a field.
+func metadata(_ element: AXUIElement, _ names: [String]) -> [String: Any] {
+    var values: CFArray?
+    let status = AXUIElementCopyMultipleAttributeValues(
+        element, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+    guard status == .success, let result = values as? [Any], result.count == names.count else {
+        return names.reduce(into: [:]) { $0[$1] = attribute(element, $1) }
+    }
+    return Dictionary(uniqueKeysWithValues: zip(names, result))
+}
+func nodes(_ root: AXUIElement, limit: Int = 2500, excluding: [AXUIElement] = []) -> [AXUIElement] {
     // Forms and modal controls precede deep report/file-list descendants.
     var pending = [root], result: [AXUIElement] = []
     var cursor = 0
-    var visited: [CFHashCode: [AXUIElement]] = [:]
+    var visited = Dictionary(grouping: excluding, by: { CFHash($0) })
     while cursor < pending.count && result.count < limit {
         let item = pending[cursor]
         cursor += 1
@@ -85,13 +96,10 @@ func nativeDirectory(_ panels: [AXUIElement], _ name: String) -> AXUIElement? {
 func matches(_ element: AXUIElement, _ selector: String) -> Bool {
     if selector == "@focused" { return attribute(element, kAXFocusedAttribute) as? Bool == true }
     if selector.hasPrefix("@") { return string(element, kAXRoleAttribute) == String(selector.dropFirst()) }
-    if selector.hasPrefix("~") {
-        return ["AXIdentifier", kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute].contains {
-            string(element, $0).contains(String(selector.dropFirst()))
-        }
-    }
-    return ["AXIdentifier", kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute].contains {
-        string(element, $0) == selector
+    let fields = metadata(element, ["AXIdentifier", kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute])
+    return fields.values.contains {
+        guard let text = $0 as? String else { return false }
+        return selector.hasPrefix("~") ? text.contains(String(selector.dropFirst())) : text == selector
     }
 }
 func emit(_ data: [String: Any]) {
@@ -297,7 +305,10 @@ func runController() {
     let sheets = nativePanels(application)
     // A native file sheet owns all input while it is open. Do not scan the
     // inactive WebKit report behind it or thousands of unrelated folder rows.
-    let all = sheets.isEmpty ? windows.flatMap { nodes($0) } + nodes(application) : sheets.flatMap { nodes($0, limit: 250) }
+    // The application also lists its windows as children. Traverse their
+    // WebKit content once, preserving window order and non-window controls.
+    let all = sheets.isEmpty ? windows.flatMap { nodes($0) } + nodes(application, excluding: windows)
+                             : sheets.flatMap { nodes($0, limit: 250) }
     if command == "value" {
         let permitted = ["研究对象", "模型调用上限", "数据请求上限", "执行秒数上限", "任务要求"]
         guard arguments.count == 4, permitted.contains(arguments[3]),
@@ -308,14 +319,18 @@ func runController() {
         emit(["value": string(item, kAXValueAttribute)]); exit(0)
     }
     if command == "snapshot" {
+        let keys = [kAXRoleAttribute, kAXSubroleAttribute, "AXIdentifier", kAXTitleAttribute,
+                    kAXDescriptionAttribute, kAXEnabledAttribute, kAXFocusedAttribute]
         let items: [[String: Any]] = all.map { item in
-            let role = string(item, kAXRoleAttribute), subrole = string(item, kAXSubroleAttribute)
+            let fields = metadata(item, keys)
+            let role = fields[kAXRoleAttribute] as? String ?? ""
+            let subrole = fields[kAXSubroleAttribute] as? String ?? ""
             var row: [String: Any] = ["role": role, "subrole": subrole,
-                "id": string(item, "AXIdentifier"), "title": string(item, kAXTitleAttribute),
-                "description": string(item, kAXDescriptionAttribute), "actions": actions(item),
-                "enabled": attribute(item, kAXEnabledAttribute) as? Bool ?? true,
-                "focused": attribute(item, kAXFocusedAttribute) as? Bool ?? false]
-            if subrole != "AXSecureTextField" && (role != "AXTextField" || !sheets.isEmpty) {
+                "id": fields["AXIdentifier"] as? String ?? "", "title": fields[kAXTitleAttribute] as? String ?? "",
+                "description": fields[kAXDescriptionAttribute] as? String ?? "", "actions": actions(item),
+                "enabled": fields[kAXEnabledAttribute] as? Bool ?? true,
+                "focused": fields[kAXFocusedAttribute] as? Bool ?? false]
+            if !role.isEmpty && subrole != "AXSecureTextField" && (role != "AXTextField" || !sheets.isEmpty) {
                 row["value"] = String(string(item, kAXValueAttribute).prefix(400))
             }
             if ["AXWebArea", "AXLink"].contains(role), let path = reportPath(item) {

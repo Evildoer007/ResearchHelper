@@ -1,11 +1,10 @@
 """Candidate retrieval finishes its query, then follows the actual research need.
 
-Public provider responses are read unchanged. All model and transport objects
-below are explicit local substitutes; sockets are denied during execution.
+Unit cases combine a retained industry response with simulated chain and quote
+inputs. The package replay requires the originals. All transports are isolated.
 """
 from copy import deepcopy
 import gzip
-import hashlib
 import json
 from pathlib import Path
 import socket
@@ -14,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import ROOT, test_object_discovery_contract as fixture
+from tests.market_observation_fixtures import industry_sample_inputs, simulated_two_day_ohlc
 from researchhelper.contracts import fingerprint
 from researchhelper.draft_sources import acquisition_coverage, observations
 from researchhelper.object_discovery import retained_discovery_results
@@ -23,6 +23,7 @@ SOURCE = ROOT / 'result/acceptance/source-matrix-20261031/current/sources.json.g
 
 
 def retained_inputs():
+    """The historical acceptance runner must never substitute generated inputs."""
     with gzip.open(SOURCE, 'rt') as stream:
         records = json.load(stream)
     selected = [row for row in records if row['operation'] == 'smart_stock_picking']
@@ -204,17 +205,24 @@ class DraftDiscoveryCoverageTests(unittest.TestCase):
 class DraftDiscoveryWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original_hash=hashlib.sha256(SOURCE.read_bytes()).hexdigest();cls.inputs=retained_inputs()
+        policy, industry = industry_sample_inputs()
+        chain = dict(operation='smart_stock_picking',
+            parameters=dict(searchstring='算力产业链股票', searchtype='stock'),
+            snapshot=dict(errorcode=0, tables=[dict(table={
+                '股票代码': [f'{600100+i}.SH' for i in range(50)],
+                '股票简称': [f'测试样本{i}' for i in range(50)]})]))
+        cls.inputs = [industry, chain, simulated_two_day_ohlc('600519.SH', '002594.SZ'), policy]
+        cls.original_hash = fingerprint(cls.inputs)
 
     @classmethod
     def tearDownClass(cls):
-        assert hashlib.sha256(SOURCE.read_bytes()).hexdigest()==cls.original_hash
+        assert fingerprint(cls.inputs) == cls.original_hash
 
     def setUp(self):
         temporary=tempfile.TemporaryDirectory(prefix='rh-discovery-flow-');self.folder=Path(temporary.name);self.addCleanup(temporary.cleanup)
         guard=patch.object(socket.socket,'connect',side_effect=AssertionError('Real network denied'));guard.start();self.addCleanup(guard.stop)
 
-    def test_actual_industry_and_chain_returns_continue_to_independent_prices(self):
+    def test_industry_and_chain_returns_continue_to_independent_prices(self):
         for index,count in [(0,48),(1,50)]:
             with self.subTest(topic=index):
                 result=run_navigation_case(self.folder/str(index),ROOT,[self.inputs[index],self.inputs[2],self.inputs[3]])

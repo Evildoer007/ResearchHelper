@@ -10,9 +10,13 @@ const source=readFileSync(path.join(__dirname,'../frontend/workspace.js'),'utf8'
 const reportCode=['sameReport','latestReport','shownReport','validReportCorrection','validSavedVersion',
   'reportProfile','savedReportURL','historicalReportURL','reportURL','reportView','recoveryAction','taskActionButton',
   'reportVisuals','reportStyleKey','savedReportStyles','reportPresentation','sameReportPresentation',
+  'saveReportStyles','visualLibraryCurrent',
   'download','readReportHTML','exportReport']
   .map(name=>functionSource(source,name)).join('\n');
 const printBridge=source.slice(source.indexOf('function currentPrintFrame('),source.indexOf('function openReportCorrections('));
+const visualListenerStart=source.lastIndexOf("window.addEventListener('message',async event=>{",
+  source.indexOf('rh:visual-library-close'));
+const visualListener=source.slice(visualListenerStart,source.indexOf('function printReport()',visualListenerStart));
 const digest='a'.repeat(64);
 const modules=['research-data','desk-report','artifact-export'].map(name=>
   readFileSync(path.join(__dirname,'../frontend/ui/'+name+'.js'),'utf8')).join('\n');
@@ -22,29 +26,33 @@ function htmlFile(html){
 }
 
 function harness(extra={}){
-  const files=new Map(),button={disabled:false,setAttribute(){},removeAttribute(){}};
+  const files=new Map(),listeners=new Map(),button={disabled:false,setAttribute(){},removeAttribute(){}};
   const context={apiMode:true,selected:{id:'a',version:2,delivery:{version:1,digest},synthetic:false},historical:null,
     taskSelectionGeneration:1,leaving:false,draft:{},reportChoices:new Map(),selectingTaskId:'',
+    reportStyleRevision:0,visualLibraryBinding:null,location:{origin:'http://127.0.0.1:43123'},
     artifactsOpen:true,stage:3,canUseDesk:()=>true,reportReader:{isReady:()=>false},reportVersionBusy:()=>false,actions:()=>'',
-    window:{addEventListener(){}},document:{querySelectorAll:()=>[button],createElement:()=>({click(){
+    window:{addEventListener(name,callback){listeners.set(name,callback)}},document:{querySelectorAll:()=>[button],createElement:()=>({click(){
       context.downloads.push({name:this.download,blob:files.get(this.href)});
     }})},Blob,TextDecoder,Uint8Array,AbortController,atob,setTimeout,clearTimeout,crypto:webcrypto,
     URL:{createObjectURL(blob){const id='blob:test-'+files.size;files.set(id,blob);return id},revokeObjectURL(id){files.delete(id)}},
     esc:value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
     downloads:[],requests:[],notices:[],controls:{'#report-frame':{}},flushWorkspaceDraft:async()=>true,prepareServiceRecovery:()=>true,
     taskActionLabels:{'retry-save':'重试保存'},pendingTaskActions:new Set(),
-    leaveWorkspace(){context.leaving=true},...extra};
+    leaveWorkspace(){context.leaving=true},remember(){},...extra};
   context.$=selector=>context.controls[selector]??null;
   context.api=async(url,body)=>{context.requests.push({url,body});return {
     task_id:body.task_id,version:body.version,profile:body.profile,report_digest:digest,
     filename:'研究报告_v'+body.version+'.'+body.format,
-    visual_profile:body.visual_profile,...htmlFile('<html>saved version</html>')};};
+    default_visual_theme:'red_blue',visual_profile:body.visual_profile||{theme:'red_blue',schemes:{}},
+    ...htmlFile('<html>saved version</html>')};};
   context.fetch=async url=>{context.requests.push(url);return new Response('<html>saved version</html>',{
     headers:{'Content-Type':'text/html; charset=utf-8'},status:200
   });};
   vm.createContext(context);vm.runInContext(modules,context);
-  context.artifactExport=context.window.RHArtifactExport.create({notify:message=>context.notices.push(message)});
-  vm.runInContext(reportCode+'\n'+printBridge,context);
+  context.notice=message=>context.notices.push(message);
+  context.artifactExport=context.window.RHArtifactExport.create({notify:context.notice});
+  vm.runInContext([reportCode,printBridge,visualListener].join('\n'),context);
+  context.visualMessage=listeners.get('message');
   context.exportButton=button;
   return context;
 }
@@ -72,10 +80,40 @@ test('Unsaved content has no report frame or export and cannot be downloaded',as
 test('API export requests the saved version through the shared export endpoint',async()=>{
   const h=harness();await h.exportReport();
   assert.deepEqual(JSON.parse(JSON.stringify(h.requests)),[{url:'/api/export',body:{task_id:'a',version:1,
-    profile:'standard',format:'html',visual_profile:{theme:'research',schemes:{}}}}]);
+    profile:'standard',format:'html'}}]);
   assert.equal(h.downloads[0].name,'研究报告_v1.html');
   assert.equal(await h.downloads[0].blob.text(),'<html>saved version</html>');
   assert.equal(h.exportButton.disabled,false);
+});
+test('Switching to detailed and exporting before or after the frame loads keeps the frozen theme',async()=>{
+  const h=harness({draft:{reportProfiles:{'a:1':'detailed'}}});
+  await h.exportReport();
+  h.controls['#report-frame']={contentWindow:{RHVisuals:{profile:()=>({theme:'red_blue',schemes:{}})}}};
+  h.reportReader.isReady=()=>true;
+  await h.exportReport();
+  assert.equal(h.downloads.length,2);
+  for(const {body} of h.requests){
+    assert.equal(body.profile,'detailed');
+    assert.equal(Object.hasOwn(body,'visual_profile'),false);
+  }
+  const original=h.api;
+  h.api=async(...args)=>({...await original(...args),visual_profile:{theme:'research',schemes:{}}});
+  await assert.rejects(h.exportReport(),/图表方案不一致/);
+  assert.equal(h.downloads.length,2);
+});
+test('Demo keeps the exact original file until a user explicitly applies another scheme',async()=>{
+  const h=harness({apiMode:false});
+  h.selected.report_html='<html>frozen palette</html>';
+  let theme='red_blue';
+  h.controls['#report-frame']={contentWindow:{RHVisuals:{
+    profile:()=>({theme,schemes:{}}),styleExport:(text,style)=>text+style.theme
+  }}};
+  h.reportReader.isReady=()=>true;
+  await h.exportReport();
+  assert.equal(await h.downloads[0].blob.text(),h.selected.report_html);
+  theme='research';h.draft.reportStyles={'a:1':{theme,schemes:{}}};
+  await h.exportReport();
+  assert.equal(await h.downloads[1].blob.text(),h.selected.report_html+'research');
 });
 test('Late export cannot download another selected research',async()=>{
   const h=harness();let release,entered;
@@ -136,13 +174,23 @@ test('Changing profile during export requires a new explicit export',async()=>{
 test('A chart change during export cannot save the earlier presentation',async()=>{
   const h=harness();let release,entered;
   const ready=new Promise(resolve=>entered=resolve);
-  const presentation={theme:'research',schemes:{returns:'line'}};
-  h.controls['#report-frame']={contentWindow:{RHVisuals:{profile:()=>presentation}}};
+  let presentation={theme:'research',schemes:{returns:'line'}};
+  h.controls['#report-frame']={contentWindow:{RHVisuals:{
+    profile:()=>presentation,applyProfile:profile=>{presentation=profile;return profile}
+  }}};
   h.reportReader.isReady=()=>true;
+  const panel={contentWindow:{}},edition=h.shownReport(h.selected);
+  h.controls['#visual-library-frame']=panel;
+  h.controls['#dialog']={open:true};
+  h.visualLibraryBinding={panel,edition,profile:'standard',selection:h.taskSelectionGeneration};
   h.api=async()=>new Promise(resolve=>{release=resolve;entered()});
-  const pending=h.exportReport();await ready;presentation.schemes.returns='grouped_bar';
+  const pending=h.exportReport();await ready;
+  await h.visualMessage({origin:h.location.origin,source:panel.contentWindow,
+    data:{type:'rh:visual-library-apply',profile:{theme:'research',schemes:{returns:'grouped_bar'}}}});
   release({task_id:'a',version:1,filename:'saved.html',content_base64:'eA=='});
-  await assert.rejects(pending,/选择已变化/);
+  await pending;
+  assert.equal(h.reportStyleRevision,1);
+  assert.ok(h.notices.includes('报告或图表方案已切换，导出已取消'));
   assert.equal(h.downloads.length,0);assert.equal(h.exportButton.disabled,false);
 });
 test('Export rejects a different presentation for the correct version',async()=>{
@@ -190,7 +238,7 @@ test('Duplicate export remains one in-flight save operation',async()=>{
   const pending=h.exportReport();await ready;assert.equal(h.exportButton.disabled,true);
   await h.exportReport();assert.equal(h.notices.at(-1),'正在导出，请稍候');
   release({task_id:'a',version:1,profile:'standard',report_digest:digest,filename:'saved.html',
-    visual_profile:{theme:'research',schemes:{}},...htmlFile('<html>saved version</html>')});await pending;
+    default_visual_theme:'research',visual_profile:{theme:'research',schemes:{}},...htmlFile('<html>saved version</html>')});await pending;
   assert.equal(h.downloads.length,1);assert.equal(h.exportButton.disabled,false);
 });
 

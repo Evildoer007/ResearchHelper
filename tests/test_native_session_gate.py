@@ -1,5 +1,6 @@
 """Native acceptance checks the current console, including omitted unlocked flags."""
 import copy
+import subprocess
 import unittest
 import json
 import tempfile
@@ -52,13 +53,62 @@ class NativeWorkspaceReadinessTests(unittest.TestCase):
         app.login()
         app.control.assert_called_once_with('snapshot')
 
-    def test_login_is_sent_once_and_pressed_modes_are_not_plain_ax_buttons(self):
-        app=InstalledApp(Path('.'),{},None)
-        snapshots=iter([dict(items=[dict(title='登录',description='')]),self.navigation()])
-        app.control=Mock(side_effect=lambda command,*args:next(snapshots) if command=='snapshot' else {})
-        app.login()
-        self.assertEqual(sum(call.args==('press','登录') for call in app.control.call_args_list),1)
+    def form(self):
+        return dict(items=[
+            dict(role='AXButton', title='登录', description='', actions=['AXPress']),
+            dict(role='AXTextField', title='账号', description='', actions=[]),
+            dict(role='AXTextField', title='', description='密码', actions=[]),
+        ])
 
+    @patch('tests.accept_native_app_report_flow.time.sleep')
+    def test_login_waits_for_both_fields_and_submits_once(self, _sleep):
+        app = InstalledApp(Path('.'), {}, None)
+        partial, disabled = self.form(), self.form()
+        partial['items'].pop()
+        disabled['items'][1]['enabled'] = False
+        snapshots = iter([partial, disabled, self.form(), self.form(), self.navigation()])
+        app.control = Mock(side_effect=lambda command, *args: next(snapshots) if command == 'snapshot' else {})
+        app.login()
+        self.assertEqual([call.args[0] for call in app.control.call_args_list],
+                         ['snapshot'] * 3 + ['set', 'set', 'press', 'snapshot', 'snapshot'])
+
+    @patch('tests.accept_native_app_report_flow.time.sleep')
+    def test_form_replacement_resolves_before_login_without_resubmission(self, _sleep):
+        app = InstalledApp(Path('.'), {}, None)
+        app.control = Mock(side_effect=[self.form(), RuntimeError('native control: input unavailable: 账号'),
+                                        self.form(), {}, {}, {}, self.navigation()])
+        app.login()
+        self.assertEqual(sum(call.args == ('press', '登录') for call in app.control.call_args_list), 1)
+
+    @patch('tests.accept_native_app_report_flow.time.sleep')
+    def test_slow_snapshot_does_not_repeat_login(self, _sleep):
+        app = InstalledApp(Path('.'), {}, None)
+        app.process = Mock()
+        app.process.poll.return_value = None
+        slow = subprocess.TimeoutExpired('snapshot', 15)
+        app.control = Mock(side_effect=[slow, self.form(), {}, {}, {}, slow, self.navigation()])
+        self.assertEqual(app.login(), self.navigation())
+        self.assertEqual(sum(c.args == ('press', '登录') for c in app.control.call_args_list), 1)
+
+    def test_stop_waiting_when_native_process_has_exited(self):
+        app = InstalledApp(Path('.'), {}, None)
+        app.process = Mock()
+        app.process.poll.return_value = 1
+        app.control = Mock(side_effect=subprocess.TimeoutExpired('snapshot', 15))
+        with self.assertRaisesRegex(RuntimeError, 'exited before workspace'):
+            app.login()
+        app.control.assert_called_once_with('snapshot')
+
+    def test_restored_report_matches_task_and_version_not_sidebar_text(self):
+        app = InstalledApp(Path('.'), {}, None)
+        task = dict(id='archived', delivery=dict(version=2, title='更新后的标题'))
+        app.press = Mock()
+        link = dict(role='AXLink', enabled=True, actions=['AXPress'])
+        for path in ('/api/tasks/other/report/2', '/api/tasks/archived/report/1',
+                     '/api/tasks/archived/report/2'):
+            app.control = Mock(return_value={'items':[dict(link, report_path=path)]})
+            app.select_report_thread(task)
+        self.assertEqual([call.args for call in app.press.call_args_list], [('~更新后的标题',)] * 2)
 
 
 class NativeCandidateIdentityTests(unittest.TestCase):

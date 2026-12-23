@@ -11,10 +11,12 @@ views.overview=function(task,ctx){
  const fact=(label,value)=>'<div><dt>'+label+'</dt><dd>'+value+'</dd></div>';
  const facts='<dl class="facts desk-overview-facts">'+(objects.length?fact('研究对象',text(objects.join('、'))):observed.length?fact('已取数对象',text(observed.join('、'))):'')+fact('研究意图',text(task.intent||'尚未登记'))+(task.cutoff?fact('截止时点','<time datetime="'+text(task.cutoff)+'" title="北京时间">'+text(cutoffLabel(task.cutoff))+'</time>'):'')+'</dl>';
  const pending=D.reportCheckpoint(task)?D.taskStatus(task).label:'尚未保存报告';
- const report=edition?'版本'+edition.version+'已保存'+(edition.version===task.version?'':'，本版'+pending):pending;
+ const outline=edition?.version===task.version&&D.marketOutline(task);
+ const report=edition?'版本'+edition.version+(outline?'提纲已保存':'已保存')+(edition.version===task.version?'':'，本版'+pending):pending;
+ const quotes=D.dailyQuoteReview(task);
  const stages=[
-  {stage:1,title:'数据来源',value:summary.observations.length?summary.observations.length+'条记录':summary.sources?'已取得'+summary.sources+'份来源':'尚未取得数据'},
-  {stage:2,title:'研究底稿',value:summary.logics?summary.logics+'条逻辑':summary.answers?summary.answers+'项分析':'尚未形成分析'},
+  {stage:1,title:'数据来源',value:quotes?.summary||(summary.observations.length?summary.observations.length+'条记录':summary.sources?'已取得'+summary.sources+'份来源':'尚未取得数据')},
+  {stage:2,title:'研究底稿',value:outline?'分析方法':quotes?.analysis||(summary.logics?summary.logics+(D.paper(task)?.organization==='fact'?'项读数':'条逻辑'):summary.answers?summary.answers+'项分析':'尚未形成分析')},
   {stage:3,title:'研究报告',value:report},
  ];
  const pipeline='<nav class="desk-pipeline" aria-label="研究产物进度">'+stages.map(item=>'<button type="button" class="desk-flow-step" data-stage="'+item.stage+'" aria-label="查看'+item.title+'，'+text(item.value)+'"><span><strong>'+item.title+'</strong><span>'+text(item.value)+'</span></span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg></button>').join('')+'</nav>';

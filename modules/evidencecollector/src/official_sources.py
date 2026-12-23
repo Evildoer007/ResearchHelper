@@ -37,7 +37,7 @@ ENGLISH_MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July'
                   'August', 'September', 'October', 'November', 'December')
 FED_HEADER_DATE = re.compile(r'('+'|'.join(ENGLISH_MONTHS)+r') ([0-9]{1,2}), ([0-9]{4})', re.I)
 FED_RATE_NUMBER = r'(?:\d{1,3}[- ](?:1/4|1/2|3/4)|(?:1/4|1/2|3/4)|\d{1,3}(?:\.\d{1,4})?)'
-FED_MIXED_NUMBER_HYPHENS = str.maketrans({'‐': '-', '‑': '-'})
+FED_DECISION_TYPOGRAPHY = str.maketrans({'‐': '-', '‑': '-', '\u00a0': ' ', '\u2007': ' ', '\u2009': ' ', '\u202f': ' '})
 FED_RATE_DECISION = re.compile(
     r'(?:\A\s*|(?<=[.!?])\s+)(?P<decision>(?:In (?:support of|light of) [a-z][a-z -]{0,119},\s+)?'
     r'The Committee decided to (?:maintain|raise|lower) the target range for the federal funds rate '
@@ -437,7 +437,8 @@ def fomc_rate_statement(record, parts):
         text = part.get('text') if isinstance(part, dict) else None
         if not isinstance(text, str):
             continue
-        for match in FED_RATE_DECISION.finditer(text.translate(FED_MIXED_NUMBER_HYPHENS)):
+        # Normalize one character at a time so evidence offsets still address the retained original.
+        for match in FED_RATE_DECISION.finditer(text.translate(FED_DECISION_TYPOGRAPHY)):
             rates = []
             for value in (match['lower'], match['upper']):
                 whole, *fraction = re.split(r'[- ]', value)
@@ -1042,6 +1043,8 @@ def validate_original(task,record):
 
 def download_html(value,timeout):
     """One pinned public HTTPS GET, with a shared read deadline and byte cap."""
+    from .transport import TransportFailure
+
     registered_policy = any(value == profile['root'] for profile in POLICY_CHANNELS.values())
     miit_directory = miit_releases.is_catalogue_address(value)
     if not (_is_catalogue_address(value) or value == FED_CALENDAR_URL or registered_policy or miit_directory):
@@ -1064,6 +1067,11 @@ def download_html(value,timeout):
         if parsed.netloc == miit_releases.HOST:
             headers['User-Agent'] = 'ResearchHelper/0.1'
         connection.request('GET', target, headers=headers)
+        remaining = deadline-time.monotonic()
+        if remaining <= 0:
+            raise TransportFailure('response_deadline_exceeded', '官方原文连接超过本次时限')
+        if connection.sock is not None:
+            connection.sock.settimeout(remaining)
         response=connection.getresponse()
         if response.status!=200:
             raise urllib.error.HTTPError(value,response.status,'官方站点未返回成功原文',response.headers,None)
@@ -1076,15 +1084,15 @@ def download_html(value,timeout):
         chunks=[];size=0
         while True:
             remaining=deadline-time.monotonic()
-            if remaining<=0:raise ContractError('官方原文读取超过本次时限')
+            if remaining<=0:raise TransportFailure('response_deadline_exceeded', '官方原文读取超过本次时限')
             if connection.sock is not None:connection.sock.settimeout(remaining)
             data=response.read1(min(65536,MAX_BYTES+1-size))
             if not data:break
             size+=len(data)
             if size>MAX_BYTES:raise ContractError('官方原文超出4MB')
             chunks.append(data)
-        if declared is not None and size!=int(declared):raise ContractError('官方原文未完整接收')
-        if time.monotonic()>=deadline:raise ContractError('官方原文读取超过本次时限')
+        if declared is not None and size!=int(declared):raise TransportFailure('response_incomplete', '官方原文未完整接收')
+        if time.monotonic()>=deadline:raise TransportFailure('response_deadline_exceeded', '官方原文读取超过本次时限')
         payload=b''.join(chunks);payload.decode('utf-8-sig')
         return payload
     finally:connection.close()

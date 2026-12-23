@@ -1,5 +1,5 @@
-import unicodedata
 """Shared broker-paper template, data-bound figure panels and real conversions."""
+import unicodedata
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from copy import deepcopy
@@ -8,6 +8,7 @@ import csv,hashlib,io,json,socket,sys,unittest,zipfile,importlib.util
 from lxml import html
 from pypdf import PdfReader
 from tests import ROOT
+from tests.report_visual_fixture import financial_report
 from researchhelper.report_designer import design
 from researchhelper.draft_visuals import logic_figure_plan
 from researchhelper.visual_selection import report_chart_supported
@@ -17,8 +18,10 @@ from researchhelper.contracts import canonical,ContractError
 class StrategyPaperTemplateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.content=json.loads((ROOT/'result/acceptance/one-sentence-research-vgjkyxq9/report.json').read_text())
-        cls.reference=ROOT/'result/reports/broker-2026-07/券商板块策略报告.html';cls.reference_hash=hashlib.sha256(cls.reference.read_bytes()).hexdigest()
+        cls.content = financial_report()
+        cls.reference = ROOT / 'tests/fixtures/broker-visual-inputs.json'
+        cls.reference_hash = 'f9e8c0777e188a0485a57862e54322f7f9f2ac2f9b77381fba78eb682c098d81'
+
     def test_real_html_template_is_a_bundled_build_input(self):
         source=ROOT/'modules/visualrenderer/assets/report.html'
         self.assertTrue(source.is_file());self.assertTrue('data-paper-slot="logics"' in source.read_text())
@@ -26,7 +29,8 @@ class StrategyPaperTemplateTests(unittest.TestCase):
         self.assertIn(str(source.relative_to(ROOT)),registered);self.assertIn('modules/visualrenderer/assets/evidence-charts.js',registered)
     def test_reference_case_keeps_six_figures_in_readable_paper_groups(self):
         spec=importlib.util.spec_from_file_location('broker_reference',ROOT/'modules/reportcomposer/examples/broker_report.py');module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-        data=json.loads((self.reference.parent/'report-data.json').read_text())
+        data = json.loads(self.reference.read_text())
+        original = canonical(data)
         for profile in ('standard','detailed'):
             with self.subTest(profile=profile):
                 tree=html.document_fromstring(module.render(data,profile=profile))
@@ -41,7 +45,8 @@ class StrategyPaperTemplateTests(unittest.TestCase):
                 for row in rows:
                     self.assertEqual(int(row.get('data-columns')),len(row.findall('figure')))
                     self.assertLessEqual(int(row.get('data-columns')),2 if profile=='detailed' else 3)
-        self.assertEqual(hashlib.sha256(self.reference.read_bytes()).hexdigest(),self.reference_hash)
+        self.assertEqual(canonical(data), original)
+        self.assertEqual(hashlib.sha256(self.reference.read_bytes()).hexdigest(), self.reference_hash)
     def test_app_and_skill_default_design_contains_bound_figures_and_sparse_tables(self):
         result=design(self.content,ROOT);tree=html.document_fromstring(result['html'])
         self.assertEqual(result['document']['template'],dict(id='report-standard',version=1))
@@ -53,6 +58,8 @@ class StrategyPaperTemplateTests(unittest.TestCase):
         for spec in result['document']['visual_sources'].values():
             index=int(spec['paper_logic'].split('-')[-1])-1
             self.assertTrue(set(spec['data_refs'])<=set(self.content['draft']['logics'][index]['data_refs']))
+            self.assertTrue(set(spec.get('calculation_refs', [])) <=
+                            set(self.content['draft']['logics'][index]['calculation_refs']))
             self.assertTrue(report_chart_supported(spec))
         self.assertEqual(result['document']['figure_coverage']['logic-3']['status'],'numeric_table')
     def test_client_and_internal_preserve_the_same_complete_research(self):

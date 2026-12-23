@@ -21,8 +21,6 @@ from researchhelper.contracts import ContractError, budget
 from researchhelper.engine import ResearchAgent
 from researchhelper.source_transport import IsolatedEvidenceCollector, _source_worker
 
-ROOT = Path(__file__).resolve().parents[2]
-
 
 class Frame:
     def __init__(self, rows):
@@ -79,9 +77,9 @@ class FixtureCollector(IsolatedEvidenceCollector):
 
 class SDKWireBudgetTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="sdk-wire-", dir=ROOT / "result/acceptance")
+        temporary = tempfile.TemporaryDirectory(prefix="researchhelper-sdk-wire-")
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.calls, self.journals = [], []
         self.mode, self.release = "cdn", threading.Event()
         owner = self

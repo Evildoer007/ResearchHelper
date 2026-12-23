@@ -233,24 +233,31 @@
   window.addEventListener('resize', syncRail);
   mobile.addEventListener('change', () => { stopDrag?.(); closeAccountMenu(); syncRail(); });
   compactReport.addEventListener('change',syncRail);
-  // Port OH's measured module indicator, retaining RH's five research views.
+  // Track the actual module button at every workspace zoom.
   const viewTabs = shell.querySelector('.views');
   const viewIndicator = viewTabs.querySelector('.desk-module-tabs__indicator');
   let indicatorFrame = 0;
   const coordinateScale = () => Number.parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+  const placeViewIndicator = animate => {
+    const active = viewTabs.querySelector('[aria-selected="true"]');
+    const bounds = viewTabs.getBoundingClientRect(), selected = active?.getBoundingClientRect();
+    if (!selected?.width || !bounds.width) return;
+    const scale = coordinateScale();
+    viewIndicator.style.transition = animate ? '' : 'none';
+    viewIndicator.style.width = selected.width / scale + 'px';
+    viewIndicator.style.transform = 'translate3d(' + ((selected.left - bounds.left) / scale + viewTabs.scrollLeft) + 'px,0,0)';
+    viewIndicator.dataset.ready = 'true';
+  };
   const syncViewIndicator = (animate = true) => {
     cancelAnimationFrame(indicatorFrame);
-    indicatorFrame = requestAnimationFrame(() => {
-      const active = viewTabs.querySelector('[aria-selected="true"]');
-      const bounds = viewTabs.getBoundingClientRect(), selected = active?.getBoundingClientRect();
-      if (!selected?.width || !bounds.width) return;
-      const scale = coordinateScale();
-      if (!animate) viewIndicator.style.transition = 'none';
-      viewIndicator.style.width = selected.width / scale + 'px';
-      viewIndicator.style.transform = 'translate3d(' + ((selected.left - bounds.left) / scale + viewTabs.scrollLeft) + 'px,0,0)';
-      viewIndicator.dataset.ready = 'true';
-      if (!animate) { void viewIndicator.offsetWidth; viewIndicator.style.removeProperty('transition'); }
-    });
+    if (viewTabs.hidden || shell.dataset.mode !== 'desk') return;
+    // WebKit can suspend a pending animation frame while discarding the report
+    // iframe. Commit the marker with the selected tab in the native shell.
+    if (document.documentElement.dataset.nativeShell === 'macos') {
+      placeViewIndicator(false);
+      return;
+    }
+    indicatorFrame = requestAnimationFrame(() => placeViewIndicator(animate));
   };
   new ResizeObserver(() => syncViewIndicator(false)).observe(viewTabs);
   viewTabs.addEventListener('scroll', () => syncViewIndicator(false), {passive:true});

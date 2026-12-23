@@ -32,6 +32,8 @@ from .cases import catalog
 from .contracts import (ContractError, DuplicateJSONField, ENTRIES, ExecutionTimeExhausted, FollowupParentChanged, INTENTS, LocalStateError,
                         browser_json_values, context, fingerprint, recovery_time_block, unique_json_object)
 from .engine import ResearchAgent
+from .draft_version import report_logic_evidence
+from .stock_names import pending_market_prompt
 from .evidence import active_source_capabilities, FIELD_REGISTRY, FILING_REQUEST_REGISTRY, identity_resolutions
 from .source_catalogue import source_catalogue
 from .financial_sources import FINANCIAL_REQUEST_REGISTRY
@@ -80,7 +82,9 @@ def workspace_task_view(task):
             if key not in ('pending_content', 'pending_html', 'pending_html_binding', 'previous_delivery',
                            'draft_composition_binding', 'recovery_block', 'can_finish_from_data',
                            'chat_submission_hash', 'legacy_backup', 'legacy_backup_text', 'verified_workbook_cells',
-                           'verified_stock_quote_hashes', 'verified_hkex_quote_hashes')}
+                           'verified_stock_quote_hashes', 'verified_hkex_quote_hashes', 'market_selection_prompt')}
+    if selection := pending_market_prompt(task):
+        view['market_selection_prompt'] = selection
     pending = bool(task.get('pending_content'))
     retained = False
     if not pending and task.get('status') in ('失败','已取消'):
@@ -109,7 +113,9 @@ def workspace_task_view(task):
         if ident in originals:
             duplicates.add(ident)
         originals[ident] = record
-    from .workspace_views import verified_exchange_quote_hashes, verified_workbook_cells
+    from .workspace_views import archived_quote_review, verified_exchange_quote_hashes, verified_workbook_cells
+    if not duplicates and (review := archived_quote_review(task)):
+        view['draft_report'] = dict(task['draft_report'], daily_quote_review=review)
     if workbooks := verified_workbook_cells(task, originals, duplicates):
         view['verified_workbook_cells'] = workbooks
     view.update(verified_exchange_quote_hashes(task, originals, duplicates))
@@ -573,10 +579,9 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
                     owner = identity["account"] if identity else None
                     self.send(dict(account=owner, **agent.archive.workspace_draft(owner or "")))
                     return
-                if route == "/api/bootstrap":
-                    historical = json.loads((resource_directory(resources, 'data') / 'report_catalog.json').read_text())
+                if route in ("/api/bootstrap", "/api/task-index"):
                     identity = self.authenticated()
-                    summary_view = self.headers.get('X-ResearchHelper-View') == 'workspace-v2'
+                    summary_view = route == "/api/task-index" or self.headers.get('X-ResearchHelper-View') == 'workspace-v2'
                     manager = not account or identity["role"] == "admin"
                     unreadable = {}
                     summaries = agent.archive.list_workspace(unreadable=unreadable)
@@ -602,6 +607,13 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
                     saved_versions = {t['id']: index[t['id']] for t in visible_tasks
                                       if type(index.get(t['id'])) is int and type(t.get('version')) is int
                                       and 0 < index[t['id']] <= t['version']}
+                    if route == "/api/task-index":
+                        self.send(dict(account=identity["account"] if identity else None,
+                                       role=identity["role"] if identity else None, tasks=visible_tasks,
+                                       task_presentations=agent.archive.presentations(visible_tasks),
+                                       saved_report_versions=saved_versions))
+                        return
+                    historical = json.loads((resource_directory(resources, 'data') / 'report_catalog.json').read_text())
                     workspace = {}
                     if summary_view:
                         try:
@@ -758,17 +770,7 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
                         review = {key: frozen[key] for key in fields if key in frozen}
                         draft = frozen.get('draft_report')
                         if isinstance(draft, dict):
-                            # Keep the strategy's actual evidence without sending the full
-                            # draft, raw observations or analysis through the version dialog.
-                            logics = draft.get('logics', [])
-                            review['draft_logic_evidence'] = [
-                                {'position': index, 'title': logic['title'], 'evidence': logic['argument']['evidence']}
-                                for index, logic in enumerate(logics if isinstance(logics, list) else [], 1)
-                                if isinstance(logic, dict) and isinstance(logic.get('title'), str)
-                                and isinstance(logic.get('argument'), dict)
-                                and isinstance(logic['argument'].get('evidence'), str)
-                                and logic['argument']['evidence'].strip()
-                            ]
+                            review['draft_logic_evidence'] = report_logic_evidence(frozen)
                         self.send(dict(review, delivery=edition, draft_report=bool(draft)))
                     elif action == "versions":
                         versions = ([item['version'] for item in reversed(self.saved_report_history(task))]
@@ -979,6 +981,7 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
                     self.check_report_profile(profile)
                     report=self.read_saved_report(task, version)
                     from .artifact_exporter import export_report
+                    from .visual_catalog import default_report_theme
                     # The desktop save panel or browser owns the destination.
                     # Keep the HTML-first conversion private and temporary.
                     with TemporaryDirectory(prefix='rh-app-export-') as directory:
@@ -987,6 +990,7 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
                             theme=payload.get('theme'),visual_profile=payload.get('visual_profile'))
                         encoded=base64.b64encode(Path(receipt['path']).read_bytes()).decode('ascii')
                     self.send(dict(task_id=task['id'],version=version,report_digest=receipt['content_hash'],
+                        default_visual_theme=default_report_theme(report['content']),
                         profile=receipt['profile'],visual_profile=receipt['visual_profile'],format=receipt['format'],filename=receipt['filename'],
                         mime=receipt['mime'],sha256=receipt['sha256'],content_base64=encoded))
                     return

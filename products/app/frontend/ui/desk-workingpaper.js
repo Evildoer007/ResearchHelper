@@ -64,8 +64,18 @@ global.RHDeskViews.workingpaper=function(task,ctx){
    const analysis=ordered.filter(question=>question.status==='已回答'&&question.answer&&(thesis||question.id!==entry.id)).map(question=>'<div data-desk-question="'+esc(question.id)+'">'+(thesis?'<h4>'+esc(question.question)+'</h4>':'')+p(ctx.displayAnswer(task,question))+'</div>').join('');
    entries.push({kind:thesis?'thesis':'answer',entry,index:entries.length,title:thesis?entry.title:entry.question,judgment:thesis?entry.investment_meaning:ctx.displayAnswer(task,entry),analysis,theory,risk:entry.limitation,rules:thesis?tracking.filter(rule=>rule.thesis_id===entry.id&&typeof rule.condition==='string'&&rule.condition.trim()):[],items:D.observations(facts,'evidence'),calculations,missing,support:list(entry.support),counter:list(entry.counter)});
   }
+  // Some answers mirror the report conclusion. They are not another thesis,
+  // but any independent evidence, method or limitation still belongs here.
+  function repeatsConclusion(q){
+   return entries.some(entry=>entry.kind==='draft')&&q.group==='main'&&q.answer===paper?.conclusion&&
+    task.version!=null&&task.delivery?.version===task.version&&!q.limitation&&
+    ![q.dependencies,q.refs,q.calculation_refs,q.method_needs,q.evidence_needs].some(values=>list(values).length)&&
+    !list(task.knowledge?.entries).some(row=>list(task.knowledge.selection_reasons?.[row.id]?.question_ids).includes(q.id));
+  }
   scoped(task.theses).forEach(entry=>add(entry,true));
-  scoped(task.questions).filter(item=>!usedQuestions.has(item.id)&&item.status==='已回答'&&item.answer).forEach(entry=>add(entry,false));
+  for(const question of questions.values()){
+   if(!usedQuestions.has(question.id)&&question.status==='已回答'&&question.answer&&!repeatsConclusion(question))add(question,false);
+  }
  }
  const mixedKinds=new Set(entries.map(entry=>entry.kind)).size>1;
  const nav=entries.length>1?'<nav class="paper-navigation" aria-label="底稿内容">'+entries.map((entry,index)=>'<button type="button" data-paper-target="paper-logic-'+index+'" title="'+esc(entry.title)+'"><span>'+String(index+1)+'</span><span class="paper-navigation-title">'+esc(entry.title)+'</span></button>').join('')+'</nav>':'';
@@ -102,8 +112,16 @@ global.RHDeskViews.workingpaper=function(task,ctx){
  const notice=notices.length?'<details class="paper-supplement desk-disclosure"><summary>底稿备注</summary>'+notices.map(p).join('')+'</details>':'';
  const corrections=list(task.report_corrections).filter(item=>item.task_id===task.id&&item.version===(task.delivery?.version??task.version)&&typeof item.reason==='string'&&item.reason.trim());
  const correctionNotes=corrections.length?'<section class="paper-corrections" aria-label="报告更正"><h3>报告更正</h3><ol>'+corrections.map(item=>'<li>'+p(item.reason)+'</li>').join('')+'</ol></section>':'';
- const empty=!entries.length&&!remaining.length&&!otherCalculations.length?'<div class="empty"><h2>底稿尚未形成</h2><p>研究形成后，在这里对照判断与依据。</p></div>':'';
- const summary=[task.version>1?'版本'+esc(task.version):'',entries.length?entries.length+'条判断':''].filter(Boolean).join('，');
+ const outline=D.marketOutline(task);
+ const empty=outline?'<section class="desk-block"><h3>分析方法</h3>'+list(outline.methods).map(p).join('')+p(outline.detail)+
+  '</section><section class="desk-block"><h3>所需行情</h3>'+list(paper.readout_gaps).map(p).join('')+'</section>':
+  !entries.length&&!remaining.length&&!otherCalculations.length?'<div class="empty"><h2>底稿尚未形成</h2><p>研究形成后，在这里对照判断与依据。</p></div>':'';
+ const coverage=outline?paper.conclusion:D.dailyQuoteReview(task)?.detail;
+ const coverageNote=coverage?'<p class="muted" data-daily-coverage>'+esc(coverage)+'</p>':'';
+ const answers=entries.filter(entry=>entry.kind==='answer').length,argumentsCount=entries.length-answers;
+ const summary=[task.version>1?'版本'+esc(task.version):'',
+  argumentsCount?argumentsCount+(paper?.organization==='fact'?'项读数':'条判断'):'',
+  answers?answers+'项回答':''].filter(Boolean).join('，');
  const selection=task.research_methods;
  const binding=selection?.binding;
  const methods=binding&&task.id&&binding.id===task.id&&binding.version===task.version&&binding.input_hash===task.input_hash
@@ -113,6 +131,6 @@ global.RHDeskViews.workingpaper=function(task,ctx){
   +'</ul></details>':'';
  const missingConditions=entries.some(entry=>(entry.kind==='thesis'||entry.kind==='draft'&&paper.report_scope==='research')&&!entry.premise&&!entry.rules.length&&!entry.payoffs?.length);
  const conditionAction=missingConditions?'<button type="button" class="button-quiet" data-action="tracking-input">补充失效条件</button>':'';
- return '<section class="desk-view desk-workingpaper desk-workingpaper--notebook" aria-label="研究底稿"><header class="desk-view-heading paper-notebook-heading"><h2>研究底稿</h2>'+(summary?'<span class="desk-view-meta">'+summary+'</span>':'')+conditionAction+'</header>'+usedMethods+correctionNotes+nav+articles+extra+calculationSupplement+unadopted+notice+empty+'</section>';
+ return '<section class="desk-view desk-workingpaper desk-workingpaper--notebook" aria-label="研究底稿"><header class="desk-view-heading paper-notebook-heading"><h2>研究底稿</h2>'+(summary?'<span class="desk-view-meta">'+summary+'</span>':'')+conditionAction+'</header>'+coverageNote+usedMethods+correctionNotes+nav+articles+extra+calculationSupplement+unadopted+notice+empty+'</section>';
 };
 })(window);

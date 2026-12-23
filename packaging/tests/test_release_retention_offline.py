@@ -153,6 +153,60 @@ class ReleaseRetentionTests(unittest.TestCase):
         self.assertTrue(record.is_file())
         self.assertFalse(demo.exists())
 
+    def test_cloud_only_receipt_does_not_block_local_demo_inventory(self):
+        cloud = self.record.parent.parent / 'cloud/candidate.json'
+        cloud.parent.mkdir()
+        cloud.write_text('{}')
+        local = self.record.parent.parent / 'local/candidate.json'
+        demo = local.parent / 'demo'
+        demo.mkdir(parents=True)
+        (demo / 'manifest.json').write_text('{}')
+        local.write_text(json.dumps({'directory_artifacts': {'demo': directory_record(demo)}}))
+        read_text = Path.read_text
+
+        def read_local(path, *args, **kwargs):
+            self.assertNotEqual(path, cloud, 'a cloud-only receipt must never trigger a content read')
+            return read_text(path, *args, **kwargs)
+
+        with (patch.object(retention, '_is_cloud_placeholder', side_effect=lambda path: path == cloud),
+              patch.object(Path, 'read_text', read_local)):
+            plan = self.inventory(include_old_demos=True)
+        self.assertIn(str(demo), {item['path'] for item in plan['targets']})
+        self.assertIn(str(cloud), {item['path'] for item in plan['skipped']})
+        self.assertTrue(cloud.is_file())
+
+    def test_numbered_archive_authority_skips_cloud_only_history(self):
+        from reconcile_delivery import _archive_authority
+
+        value = retention.digest(self.old)
+        artifact = dict(path=str(self.old), sha256=value, bytes=self.old.stat().st_size)
+        records = self.record.parent.parent
+        local = records / 'older-local/candidate.json'
+        local.parent.mkdir()
+        manifest = local.with_name('release-manifest.json')
+        manifest.write_text(json.dumps({'artifacts': {'dmg': artifact}}))
+        local.write_text(json.dumps({'schema': 'researchhelper.current-build.v1',
+            'manifest_sha256': retention.digest(manifest), 'artifacts': {'dmg': artifact}}))
+        cloud = records / 'z-cloud-receipt/candidate.json'
+        cloud.parent.mkdir()
+        cloud.write_text(local.read_text())
+        newer = records / 'y-cloud-manifest/candidate.json'
+        newer.parent.mkdir()
+        newer.write_text(local.read_text())
+        cloud_manifest = newer.with_name('release-manifest.json')
+        cloud_manifest.write_text(manifest.read_text())
+        unavailable = {cloud, cloud_manifest}
+        original_open = Path.open
+
+        def open_local(path, *args, **kwargs):
+            self.assertNotIn(path, unavailable, 'historical lookup would block on a cloud-only file')
+            return original_open(path, *args, **kwargs)
+
+        with (patch.object(retention, '_is_cloud_placeholder', side_effect=unavailable.__contains__),
+              patch.object(Path, 'open', open_local)):
+            authority = _archive_authority(self.old, self.old.name, self.root, value)
+        self.assertEqual(authority, str(local))
+
     def test_routine_retirement_binds_both_archives_without_reading_unrelated_candidates(self):
         record = self.record.parent.parent / 'previous/candidate.json'
         demo = record.parent / 'demo'

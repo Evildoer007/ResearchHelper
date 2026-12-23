@@ -44,6 +44,12 @@ assertAxes(signed);
 assert.equal(signed.series[0].markLine.lineStyle.type,'solid');
 assert.ok(signed.yAxis.min<-12,'Negative labels need room above the month names');
 assert.equal(signed.series[0].data[3].value,'-','Missing observations must not become zero');
+context.figure=catalog.broker.charts[1];
+const horizontal=vm.runInContext('exampleOption(figure,360,148)',context);
+assertAxes(horizontal);
+assert.equal(horizontal.xAxis.name,undefined,'Axis names must stay clear of the final tick');
+assert.equal(horizontal.graphic[0].style.text,context.figure.unit);
+assert.ok(horizontal.graphic[0].top+11<horizontal.grid.top);
 context.figure={presentation:'intervals',unit:'倍',categories:['样本一','样本二'],
   series:[{data:[20.5,14.3]},{data:[55.8,19.9]}]};
 const intervals=vm.runInContext('exampleOption(figure,360,86)',context);

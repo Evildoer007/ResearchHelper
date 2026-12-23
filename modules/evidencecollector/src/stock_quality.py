@@ -5,6 +5,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import re
 
 from .announcement_sources import ISSUER_NAME, _NO_OFFICIAL
+from . import annual_cash_flow
 from .contracts import ContractError, market_date
 from .financial_data import NUMBER, UNIT_FACTORS, compact, half_year_filing_title, monetary_cell
 from .financial_sources import PEER_ADJUSTED_PROFIT, PEER_CASH_COMPONENTS, financial_reporting_currency_choices
@@ -33,7 +34,9 @@ LABELS = {REVENUE: '营业收入', PROFIT: '归母净利润', ADJUSTED: '扣非�
           CASH: '经营现金流净额', RECEIPTS: '销售商品、提供劳务收到的现金',
           COST: '营业成本', CASH_IN: '经营现金流入', CASH_OUT: '经营现金流出',
           ASSET_LOSS: '资产减值损失', PRETAX: '利润总额', INCOME_TAX: '所得税费用',
-          MINORITY_PROFIT: '少数股东损益', PURCHASE_PAYMENTS: '购买商品、接受劳务支付的现金'}
+          MINORITY_PROFIT: '少数股东损益', PURCHASE_PAYMENTS: '购买商品、接受劳务支付的现金',
+          **dict(annual_cash_flow.REVENUE_COMPONENTS.values()),
+          **{field: label for field, (label, _) in annual_cash_flow.CASH_LINES.items()}}
 CORE_FIELDS = (REVENUE, PROFIT, ADJUSTED, CASH)
 _MATCH = re.compile(rf'^(?:请(?:问)?|帮我)?\s*(?:研究|分析|核对|看看|看一下|验证)(?:一下)?\s*'
                     rf'(?P<name>{ISSUER_NAME}?)(?:的)?\s*(?P<year>20\d{{2}}年|今年)\s*'
@@ -149,6 +152,8 @@ def study_scope(task):
     from .evidence import declared_security_codes
     from .planning import question_driven_arguments
 
+    if scope := annual_cash_flow.study_scope(task):
+        return scope
     version = task.get(POLICY)
     if (type(version) is not int or version not in (1, QUALITY_BRIDGE_VERSION) or task.get('draft_first_version') != 1
             or task.get('research_mode') != 'current' or task.get('entry') not in ('个股', '混合')
@@ -239,6 +244,11 @@ def _open_company_scope(task, question_id, text, filing_allowed, standard_column
 
 
 def catalogue_request(task, scope):
+    if scope.get('annual_cash'):
+        return dict(id='annual_cash_catalogue', source='official', operation='release_catalog',
+                    parameters=dict(channel='cninfo', code=scope['code'], start_date=scope['start'],
+                                    end_date=scope['end'], page='1', keyword=f'{scope["year"]}年年度报告'),
+                    question_ids=[scope['question_id']], selection_reason='定位两期可比的完整年度报告。')
     return dict(id='stock_quality_catalogue', source='official', operation='release_catalog',
                 parameters=dict(channel='cninfo', name=scope['name'], start_date=scope['start'],
                                 end_date=scope['end'], page='1', keyword='半年度报告'),
@@ -252,6 +262,16 @@ def selected_releases(task, scope):
         return []
     expected = catalogue_request(task, scope)['parameters']
     catalogues = {row['id'] for row in task['source_records'] if row.get('parameters') == expected}
+    if scope.get('annual_cash'):
+        snapshots = [data for row in task['source_records'] if row['id'] in catalogues
+                     and (data := verified_catalogue(task, row))]
+        if len(snapshots) != 1 or snapshots[0]['coverage']['has_more']:
+            return []
+        rows = [row for row in release_choices(task, with_details=True)
+                if row['catalog_id'] in catalogues and row.get('issuer_code') == scope['code']]
+        if any(_FILING_CORRECTION.search(row['title']) and '摘要' not in row['title'] for row in rows):
+            return []
+        return [row for row in rows if annual_cash_flow.filing_title(row['title'], scope['year'])]
     rows = [row for row in release_choices(task, with_details=True)
             if row['catalog_id'] in catalogues and row.get('issuer_name') == scope['name']]
     if scope.get('latest_report'):
@@ -634,6 +654,8 @@ def filing_cells(task, record, scope):
 
 
 def _material_cells(snapshot, scope):
+    if scope.get('annual_cash'):
+        return annual_cash_flow.material_cells(snapshot, scope, LABELS)
     origin = snapshot['official_origin']
     material = snapshot.get('material', snapshot)
     if material.get('status') != '已解析':
@@ -693,12 +715,17 @@ def frozen_locations(content, facts):
                 or origin.get('format') != 'pdf'):
             continue
         dates = sorted({row['period'] for row in rows if isinstance(row.get('period'), str)})
-        if len(dates) != 2 or not all(re.fullmatch(r'\d{4}-06-30', day) for day in dates):
+        if len(dates) != 2 or dates[0][4:] != dates[1][4:]:
             continue
         year = int(dates[-1][:4])
-        if str(year - 1) != dates[0][:4] or not half_year_filing_title(origin.get('title'), dates[-1]):
+        attribution_version = content.get(annual_cash_flow.POLICY)
+        annual = (attribution_version in annual_cash_flow.SUPPORTED_VERSIONS and dates[-1].endswith('-12-31')
+                  and annual_cash_flow.filing_title(origin.get('title'), year))
+        interim = dates[-1].endswith('-06-30') and half_year_filing_title(origin.get('title'), dates[-1])
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', dates[-1]) or str(year - 1) != dates[0][:4] or not (annual or interim):
             continue
-        cells = _material_cells(snapshot, dict(year=year, periods=dates,
+        cells = _material_cells(snapshot, dict(year=year, periods=dates, annual_cash=annual,
+            attribution_version=attribution_version,
             standard_columns=content.get(OPEN_COMPANY_POLICY) == COMPANY_SCOPE_VERSION,
             strategy_evidence=content.get(STRATEGY_POLICY) == 1))
         by_address = {(cell['code'], cell['field'], cell['period']): cell for cell in cells}
@@ -716,7 +743,8 @@ def selected_pairs(task, facts):
     scope = study_scope(task)
     if not scope or not (scope := resolved_study_scope(task, scope)):
         return {}
-    return _comparable_pairs((row for row in facts if row.get('object_label') == scope['name']), scope['periods'])
+    return _comparable_pairs((row for row in facts if (row['code'] == scope['code'] if scope.get('annual_cash')
+                             else row.get('object_label') == scope['name'])), scope['periods'])
 
 
 def frozen_pairs(content, facts):

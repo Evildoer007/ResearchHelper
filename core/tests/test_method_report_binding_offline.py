@@ -46,7 +46,10 @@ class MethodReportBindingTests(unittest.TestCase):
                 self.assertIn("锁定版本" + str(calculation["method_binding"]["knowledge_version"]), record.text_content())
                 self.assertIn("实现版本" + str(calculation["implementation_version"]), record.text_content())
                 self.assertIn("适用限制", record.text_content())
-                self.assertIn(f"计算值{calculation['output']['value']:.4f}%", record.text_content())
+                raw_value = calculation['output']['value']
+                places = 4 if method == 'etf_nav_premium_v1' else 2
+                self.assertIn(f"计算值{raw_value:.{places}f}%", record.text_content())
+                self.assertEqual(record.xpath('.//@data-raw-value'), [str(raw_value)])
 
     def test_method_binding_or_implementation_tampering_rejected_even_rehashed(self):
         task = self.task()

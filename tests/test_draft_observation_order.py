@@ -1,18 +1,15 @@
 """Stable raw references through provider key order and Store serialization."""
 import copy
 from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
-import hashlib
 import json
 import socket
 import unittest
 from unittest.mock import patch
-from tests import ROOT
 from researchhelper.contracts import canonical,fingerprint
 from researchhelper.draft_sources import observations
 from researchhelper.draft_analysis import analyze,current_analysis
 
-ORIGINAL=ROOT/'result/acceptance/one-sentence-research-vgjkyxq9/task.json'
-HK=ROOT/'result/acceptance/one-sentence-research-_kw2k9ap/task.json'
+from tests.report_visual_fixture import frozen_financial_task, frozen_quote_task
 
 
 def assert_calculation_meaning(self, results, frozen):
@@ -54,22 +51,27 @@ def assert_calculation_meaning(self, results, frozen):
 class DraftObservationOrderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original_hash=hashlib.sha256(ORIGINAL.read_bytes()).hexdigest()
-        cls.task=json.loads(ORIGINAL.read_text());cls.hk=json.loads(HK.read_text())
+        cls.task = frozen_financial_task(legacy=True)
+        cls.hk = frozen_quote_task()
+        cls.original = canonical([cls.task, cls.hk])
 
     @classmethod
     def tearDownClass(cls):
-        assert hashlib.sha256(ORIGINAL.read_bytes()).hexdigest()==cls.original_hash
+        assert canonical([cls.task, cls.hk]) == cls.original
 
     def setUp(self):
         guard=patch.object(socket.socket,'connect',side_effect=AssertionError('Offline ordering test'))
         guard.start();self.addCleanup(guard.stop)
 
-    def test_actual_saved_report_reconstructs_the_same_ten_fact_identifiers(self):
+    def test_frozen_report_reconstructs_the_same_ten_fact_identifiers(self):
+        self.assertEqual(fingerprint(self.task['draft_report']['facts']),
+                         '9c5fadd39cbf1089d92f902b7470cbfc7320e103d95e98ee83aee574bf87d6c9')
         self.assertEqual(observations(self.task),self.task['draft_report']['facts'])
 
-    def test_actual_saved_inputs_keep_eleven_calculations_and_the_frozen_report(self):
+    def test_frozen_inputs_keep_eleven_calculations_and_the_frozen_report(self):
         before = canonical(self.task)
+        self.assertEqual(fingerprint(self.task['draft_report']['calculations']),
+                         '041f5742b838a29224bd6ff1a378176659a4dffb9bc962ebdc3b3b30f7f34eee')
         results = analyze(self.task, observations(self.task))['results']
         assert_calculation_meaning(self, results, self.task['draft_report']['calculations'])
         self.assertEqual(canonical(self.task), before)

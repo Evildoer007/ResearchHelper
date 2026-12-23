@@ -17,18 +17,19 @@ from researchhelper.evidence import data_request_contract
 from researchhelper.knowledge import ResearchKnowledge
 from researchhelper.planning import input_fingerprint
 from researchhelper.reports import compose, check_content
+from tests.market_observation_fixtures import CPI_ARCHIVE, retained_cpi_run
 
 ROOT = Path(__file__).resolve().parents[1]
 MIXED = ROOT/'result/acceptance/one-sentence-research-vhbnrx7_/task.json'
-SERIES = ROOT/'result/acceptance/economic-discovery-live-20261023-v1/task.json'
 FLAG = 'economic_navigation_version'
 
 
 class EconomicNavigationTests(unittest.TestCase):
     def setUp(self):
-        self.originals = {p:p.read_bytes() for p in (MIXED,SERIES)}
+        self.originals = {p:p.read_bytes() for p in (MIXED, CPI_ARCHIVE)}
         self.task = json.loads(self.originals[MIXED]);self.task[FLAG]=1
-        self.series = json.loads(self.originals[SERIES]);self.series[FLAG]=1
+        self.series, _ = retained_cpi_run(self.originals[CPI_ARCHIVE])
+        self.series[FLAG] = 1
         guard=patch('socket.socket.connect',side_effect=AssertionError('Offline only'))
         guard.start();self.addCleanup(guard.stop)
 

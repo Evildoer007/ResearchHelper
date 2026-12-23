@@ -29,9 +29,10 @@ def official_record_label(record, records=()):
     from .event_market import (MAINLAND_OPERATION, OPERATION as MARKET_HISTORY, PUBLISHER,
                                close_history_url, mainland_endpoint)
     from .hkex_quotes import OPERATION as HKEX_DAY_CLOSE, PUBLISHER as HKEX_PUBLISHER, source_url as hkex_day_url
-    from .treasury_rates import OPERATION as H15_YIELDS, PUBLISHER as H15_PUBLISHER, source_url as h15_url
+    from .treasury_rates import OPERATION as H15_YIELDS, publisher as yield_publisher, source_url as h15_url
     from .lpr_rates import OPERATION as LPR_HISTORY, PUBLISHER as LPR_PUBLISHER, source_url as lpr_url
     from .nfra_bank_statistics import OPERATION as NFRA_STATISTICS, PUBLISHER as NFRA
+    from .sse_financial_overview import OPERATION as SSE_FINANCE, PUBLISHER as SSE_FINANCE_NAME, source_url as sse_finance_url
     from .index_sources import CSI_PROFILES, validate_csi_url
     from .official_sources import article_url
 
@@ -65,13 +66,15 @@ def official_record_label(record, records=()):
             url, _, exchange = mainland_endpoint(parameters.get('ts_code'))
             return exchange if snapshot.get('url') == url else ''
         if operation == HKEX_DAY_CLOSE:
-            return HKEX_PUBLISHER if snapshot.get('url') == hkex_day_url(parameters.get('day')) else ''
+            return HKEX_PUBLISHER if snapshot.get('url') == hkex_day_url(parameters.get('day'), parameters.get('edition')) else ''
         if operation == H15_YIELDS:
-            return H15_PUBLISHER if snapshot.get('url') == h15_url(parameters) else ''
+            return yield_publisher(parameters) if snapshot.get('url') == h15_url(parameters) else ''
         if operation == LPR_HISTORY:
             return LPR_PUBLISHER if snapshot.get('url') == lpr_url(parameters) else ''
         if operation == NFRA_STATISTICS:
             return NFRA
+        if operation == SSE_FINANCE:
+            return SSE_FINANCE_NAME if snapshot.get('url') == sse_finance_url(parameters) else ''
         if operation == 'etf_pcf':
             code = parameters.get('ts_code'); origin = snapshot.get('exchange_origin')
             rows = snapshot.get('data')
@@ -184,7 +187,12 @@ def source_catalogue(task=None):
     if official:
         from .etf_trading import DAILY, NAV_HISTORY, POLICY as ETF_TRADING_POLICY
         from .mainland_quotes import STOCK_DAILY, STOCK_LATEST_POLICY
+        from .sse_financial_overview import OPERATION as SSE_FINANCE, POLICY as SSE_FINANCE_POLICY, PUBLISHER as SSE_FINANCE_NAME
 
+        if task is None or task.get(SSE_FINANCE_POLICY) == 1:
+            families[1]['routes'].append(route('official', SSE_FINANCE_NAME, [SSE_FINANCE],
+                '按沪市A股代码和报告期核对经营现金流净额，保留公开概览精度。',
+                priority='按需备选', credential_required=False))
         if task is None or task.get(ETF_TRADING_POLICY) == 1:
             families[0]['routes'].append(route('official', '沪深交易所ETF交易数据', [DAILY, NAV_HISTORY],
                 '取未复权收盘价、成交额及已公布单位净值。可补齐明示区间收盘。净值与价格按估值日配对。',
@@ -222,7 +230,8 @@ def source_catalogue(task=None):
 
         if task is None or task.get(H15_POLICY) == 1:
             families[3]['routes'].append(route('official', H15_PUBLISHER, [H15_YIELDS],
-                '按美东议息日核对名义固定期限国债收益率', priority='官方发布数据', credential_required=False))
+                '按美东议息日核对名义固定期限国债收益率。FRED的读取不完整时，可核对美国财政部发布的同期限序列。',
+                priority='官方发布数据', credential_required=False))
         if task is None or task.get(LPR_POLICY) == 1:
             families[3]['routes'].append(route('official', LPR_PUBLISHER, [LPR_HISTORY],
                 '1年期及5年期以上LPR实际发布日期和报价', priority='官方发布数据', credential_required=False))

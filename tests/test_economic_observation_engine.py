@@ -19,6 +19,7 @@ from researchhelper.knowledge import ResearchKnowledge
 from researchhelper.model import ModelService, ModelSettings
 from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import extractable_source_views, validate_model_specs
+from tests import ROOT
 
 _prefix = __package__+'.' if __package__ else ''
 fixture = importlib.import_module(_prefix+'test_economic_observations')
@@ -39,7 +40,7 @@ class EconomicObservationEngineTests(unittest.TestCase):
         self.task['api_cell_selection_encoding'] = 1
         self.task['input_hash'] = input_fingerprint(self.task)
         self.source = helper.record
-        self.folder = tempfile.TemporaryDirectory(prefix='economic-protocol-', dir=fixture.ROOT/'result/acceptance')
+        self.folder = tempfile.TemporaryDirectory(prefix='economic-protocol-', dir=ROOT/'result/acceptance')
         self.addCleanup(self.folder.cleanup)
         settings = ModelSettings(Path(self.folder.name))
         settings.save(dict(endpoint='https://api.deepseek.com/beta/chat/completions', model='deepseek-flash',

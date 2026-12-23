@@ -52,16 +52,33 @@
   const names=series.map(row=>row.name);
   return {...legend(names),right:8,data:names.map(name=>({name,icon:'path://M0 4h16v2H0z'}))};
  }
- function lineLegendRows(series,width,font,displayLabel){
+ function legendRows(key,width,font){
   const family=font+'px Arial, PingFang SC, sans-serif';
   const available=width-28;
   let rows=1,used=0;
-  for(const item of series){
-   const length=textWidth(String(displayLabel(item.name)),family)+36;
+  for(const item of key.data){
+   const name=typeof item==='string'?item:item.name;
+   const label=typeof key.formatter==='function'?key.formatter(name):name;
+   const length=textWidth(String(label),family)+key.itemWidth+key.itemGap+6;
    if(used&&used+length>available){rows++;used=0}
    used+=length;
   }
   return rows;
+ }
+ // A top legend and the vertical axis title need separate rows even when
+ // the plot later shrinks to a half-page report column.
+ function fitChartLegend(option,{size,font}){
+  const key=option.legend;
+  if(!key?.data?.length||key.top!==0||!option.grid||Array.isArray(option.grid))return option;
+  const rows=legendRows(key,size.width,font);
+  const scroll=rows>2||(rows>1&&size.height&&size.height<150);
+  if(scroll){
+   option.legend={...key,type:'scroll',right:8,pageIconSize:10,
+    textStyle:{...key.textStyle,width:Math.max(48,size.width-112),overflow:'truncate'}};
+  }
+  const top=(scroll?1:rows)*(font+14)+font+12;
+  option.grid={...option.grid,top:Math.max(option.grid.top,top)};
+  return option;
  }
  function textWidth(value,font){
   return global.echarts?.format?.getTextRect(value,font).width??Array.from(value).reduce((width,char)=>
@@ -99,15 +116,16 @@
       const width=textWidth(text,family)+1,height=font+3;
       const x=Math.max(plot.x+2,Math.min(plot.x+plot.width-width-2,pointX-width/2));
       const adjacent=[{x,y:pointY-height-8},{x,y:pointY+8},{x:pointX+8,y:pointY-height/2},{x:pointX-width-8,y:pointY-height/2}];
+      const endY=Math.max(plot.y,Math.min(pointY-height/2,plot.y+plot.height-height));
       const candidates=index===last&&index===values.length-1?
-       [{x:plot.x+plot.width+5,y:pointY-height/2},...adjacent]:adjacent;
+       [{x:plot.x+plot.width+5,y:endY},...adjacent]:adjacent;
       const box=candidates.map(point=>({...point,width,height})).find(candidate=>
        candidate.x>=plot.x&&candidate.y>=plot.y&&candidate.x+width<=api.getWidth()-3
        &&candidate.y+height<=plot.y+plot.height
        &&(candidate.x>=plot.x+plot.width||candidate.x+width<=plot.x+plot.width)
        &&!placements.some(other=>overlaps(candidate,other))&&!segments.some(segment=>crosses(candidate,segment)));
       if(box){placements.push(box);add(text,box.x,box.y)}
-      else if(caption&&index===last)legend.push('期末 '+text);
+      else if(caption&&paths.length===1&&index===last)legend.push('期末 '+text);
      }
     }
     const note=[...new Set(legend)].join('　');
@@ -248,15 +266,22 @@
    symbol:(_value,point)=>isolated[point.dataIndex]?'rect':'none'}:{showSymbol:false};
  }
  function additionalOption(kind,d,p,h){
-  const {category,value,legend,color,size}=h,baseLine=(name,data,i=0)=>({name,type:'line',data,smooth:false,
+  const {category,value,legend,color,size,font,base}=h,baseLine=(name,data,i=0)=>({name,type:'line',data,smooth:false,
    connectNulls:false,...lineSymbols(data),lineStyle:{width:2.6,color:color(i)},itemStyle:{color:color(i)}});
+  const fontCSS=font+'px Arial, PingFang SC, sans-serif';
+  const percentageAxis=name=>({
+   grid:{...base.grid,bottom:font+22},
+   xAxis:value({name,nameLocation:'middle',nameGap:font+14,min:0,max:100,interval:25})
+  });
   if(['indexed_line','rolling','excess_return','drawdown'].includes(kind)){
    const series=(d.series||[{name:d.name||d.window||d.benchmark||'实际读数',values:d.values}]).map((row,i)=>baseLine(row.name,row.values,i));
    if(kind==='drawdown')series[0].areaStyle={color:p.ramp[1],opacity:.9};
-   if(kind==='indexed_line'||kind==='excess_return')series[0].markLine={silent:true,symbol:'none',
-    data:[{yAxis:kind==='indexed_line'?100:0}],label:{show:kind==='indexed_line',formatter:'基期100',fontSize:13,color:p.ink},
+   const grid={...base.grid},indexed=kind==='indexed_line',baseline='基期100';
+   if(indexed)grid.right=Math.max(grid.right,Math.ceil(textWidth(baseline,fontCSS))+14);
+   if(indexed||kind==='excess_return')series[0].markLine={silent:true,symbol:'none',
+    data:[{yAxis:indexed?100:0}],label:{show:indexed,formatter:baseline,fontSize:font,color:p.ink},
     lineStyle:{color:p.muted,type:'solid',width:1}};
-   return {legend:series.length>1?lineLegend(legend,series):undefined,xAxis:timeTicks(category(d.labels),size.width),yAxis:value(kind==='drawdown'?{max:0}:{scale:true}),series};
+   return {grid,legend:series.length>1?lineLegend(legend,series):undefined,xAxis:timeTicks(category(d.labels),size.width),yAxis:value(kind==='drawdown'?{max:0}:{scale:true}),series};
   }
   if(kind==='return_bars')return {xAxis:category(d.labels),yAxis:value(),series:[{type:'bar',data:d.values,barMaxWidth:30,itemStyle:{color:v=>v.value>=0?p.positive:p.negative}}]};
   if(['band','fan','valuation_band'].includes(kind)){
@@ -266,9 +291,24 @@
    if(d.center)series.push(baseLine(kind==='valuation_band'?'实际估值':'中心读数',d.center));
    return {xAxis:category(d.labels),yAxis:value({min:low-pad,max:high+pad}),series};
   }
-  if(kind==='percentile')return {xAxis:value({name:'历史分位%',min:0,max:100,interval:25}),yAxis:category([d.name||'当前分位']),series:[{type:'bar',data:[100],barWidth:8,itemStyle:{color:p.ramp[0]},silent:true},{type:'scatter',data:[[d.percentile,0]],symbolSize:16,itemStyle:{color:p.primary},label:{show:true,position:'top',fontSize:14,color:p.ink,formatter:number(d.percentile)+'%'}}]};
+  if(kind==='percentile'){
+   const reading=number(d.percentile)+'%';
+   return {...percentageAxis('历史分位%'),yAxis:category([d.name||'当前分位']),
+    tooltip:{trigger:'item',renderMode:'richText',formatter:()=>[d.name||'当前分位',reading,d.reference+'  '+d.sampleCount+'个样本'].join('\n')},
+    series:[{type:'bar',data:[100],barWidth:8,itemStyle:{color:p.ramp[0]},silent:true},
+     {type:'scatter',data:[[d.percentile,0]],symbolSize:16,itemStyle:{color:p.primary},label:{show:true,position:'top',fontSize:font,color:p.ink,formatter:reading}}]};
+  }
   if(kind==='bullet')return {xAxis:value({min:0,max:Math.max(d.ranges.at(-1),d.actual,d.target)*1.05}),yAxis:category([d.name||'当前值']),series:[...d.ranges.map((v,i)=>({type:'bar',data:[v],barWidth:28,barGap:'-100%',silent:true,z:d.ranges.length-i,itemStyle:{color:p.ramp[Math.min(i,p.ramp.length-1)]}})),{type:'bar',data:[d.actual],barWidth:10,barGap:'-100%',z:6,itemStyle:{color:p.primary}},{type:'scatter',symbol:'rect',symbolSize:[3,38],data:[[d.target,0]],z:7,itemStyle:{color:p.accent},label:{show:true,position:'top',fontSize:13,color:p.ink,formatter:'目标'+number(d.target)}}]};
-  if(kind==='benchmark_dot')return {xAxis:value({scale:true}),yAxis:category(d.labels,{inverse:true}),series:[{type:'scatter',data:d.values.map((v,i)=>[v,i]),symbolSize:9,itemStyle:{color:p.primary},markLine:{silent:true,symbol:'none',data:[{xAxis:d.reference}],label:{show:true,formatter:d.referenceName,fontSize:13,color:p.ink},lineStyle:{color:p.accent,type:'dashed',width:1}}}]};
+  if(kind==='benchmark_dot'){
+   const readings=[d.reference,...d.values.filter(finite)];
+   const domain=readableBounds(Math.min(...readings),Math.max(...readings),size.width<450?4:6,.04);
+   const reference=d.referenceName+' '+number(d.reference)+(d.unit||'');
+   return {xAxis:value({...domain,scale:true}),yAxis:category(d.labels,{inverse:true}),
+    title:{text:reference,right:8,top:0,textStyle:{fontSize:font,color:p.accent,fontWeight:500,width:size.width-24,overflow:'truncate'}},
+    tooltip:{trigger:'item',renderMode:'richText',formatter:item=>d.labels[item.value[1]]+' '+number(item.value[0])+(d.unit||'')+'\n'+reference},
+    series:[{type:'scatter',data:d.values.flatMap((v,i)=>finite(v)?[[v,i]]:[]),symbolSize:9,itemStyle:{color:p.primary},
+     markLine:{silent:true,symbol:'none',data:[{xAxis:d.reference}],label:{show:false},lineStyle:{color:p.accent,type:'solid',width:1}}}]};
+  }
   if(kind==='slope')return {legend:legend(d.labels),xAxis:category(d.periods,{boundaryGap:true}),yAxis:value({scale:true}),series:d.pairs.map((pair,i)=>baseLine(d.labels[i],pair,i))};
   if(kind==='butterfly')return {legend:legend([d.leftName||'左组',d.rightName||'右组']),xAxis:value({axisLabel:{fontSize:13,color:p.ink,formatter:v=>number(Math.abs(v))}}),yAxis:category(d.labels,{inverse:true}),series:[{name:d.leftName||'左组',type:'bar',stack:'pair',data:d.left.map(v=>-v),barMaxWidth:18,itemStyle:{color:p.primary}},{name:d.rightName||'右组',type:'bar',stack:'pair',data:d.right,barMaxWidth:18,itemStyle:{color:p.accent}}]};
   if(kind==='bubble_matrix'){
@@ -286,9 +326,40 @@
     series};
   }
   if(kind==='mosaic'){
-   const totals=d.labels.map((_,x)=>d.matrix.reduce((sum,row)=>sum+row[x],0)),total=totals.reduce((a,b)=>a+b,0);let start=0;const rects=[];
-   totals.forEach((amount,x)=>{let bottom=0;d.rows.forEach((name,y)=>{const height=amount?d.matrix[y][x]/amount*100:0;rects.push([start,start+amount/total*100,bottom,bottom+height,y,x]);bottom+=height});start+=amount/total*100});
-   return {xAxis:value({name:'总体份额%',min:0,max:100}),yAxis:value({name:'组内份额%',min:0,max:100}),series:[{type:'custom',data:rects,encode:{x:[0,1],y:[2,3]},renderItem:(_params,api)=>{const a=api.coord([api.value(0),api.value(2)]),b=api.coord([api.value(1),api.value(3)]);return {type:'rect',shape:{x:a[0],y:b[1],width:b[0]-a[0],height:a[1]-b[1]},style:{fill:color(api.value(4)),stroke:p.paper,lineWidth:2}}}}]};
+   const totals=d.labels.map((_,x)=>d.matrix.reduce((sum,row)=>sum+row[x],0));
+   const total=totals.reduce((a,b)=>a+b,0),cells=d.rows.map(()=>[]);
+   let start=0;
+   totals.forEach((amount,x)=>{
+    if(!amount)return;
+    const end=start+amount/total*100;
+    const largest=d.matrix.reduce((best,row,y)=>row[x]>d.matrix[best][x]?y:best,0);
+    let bottom=0;
+    d.rows.forEach((_,y)=>{
+     if(!d.matrix[y][x])return;
+     const top=bottom+d.matrix[y][x]/amount*100;
+     cells[y].push([start,end,bottom,top,x,y===largest?1:0]);
+     bottom=top;
+    });
+    start=end;
+   });
+   const series=d.rows.map((name,y)=>({
+    name,type:'custom',data:cells[y],encode:{x:[0,1],y:[2,3]},itemStyle:{color:color(y)},
+    renderItem:(_params,api)=>{
+     const a=api.coord([api.value(0),api.value(2)]),b=api.coord([api.value(1),api.value(3)]);
+     const width=b[0]-a[0],height=a[1]-b[1],fill=color(y),label=String(d.labels[api.value(4)]);
+     const children=[{type:'rect',shape:{x:a[0],y:b[1],width,height},style:{fill,stroke:p.paper,lineWidth:2}}];
+     if(!size.thumbnail&&api.value(5)&&height>=font+10&&width>=textWidth(label,fontCSS)+12){
+      children.push({type:'text',style:{x:a[0]+width/2,y:b[1]+height/2,text:label,font:fontCSS,
+       align:'center',verticalAlign:'middle',fill:readableLabel(fill)}});
+     }
+     return {type:'group',children};
+    }
+   }));
+   return {...percentageAxis('总体份额%'),yAxis:value({name:'组内份额%',min:0,max:100}),
+    legend:legend(d.rows),series,tooltip:{trigger:'item',renderMode:'richText',formatter:item=>{
+     const x=item.value[4],y=item.seriesIndex,raw=d.matrix[y][x];
+     return [d.labels[x]+'  '+d.rows[y],number(raw)+(d.unit||''),'组内份额 '+number(raw/totals[x]*100)+'%'].join('\n');
+    }}};
   }
   if(kind==='sunburst')return {tooltip:{trigger:'item',renderMode:'richText'},series:[{type:'sunburst',data:d.tree,radius:['10%','86%'],nodeClick:false,label:{fontSize:13,color:p.ink},itemStyle:{borderColor:p.paper,borderWidth:3},color:p.colors}]};
   if(kind==='sankey')return {tooltip:{trigger:'item',renderMode:'richText'},series:[{type:'sankey',data:d.nodes,links:d.links,left:16,right:90,top:24,bottom:24,label:{fontSize:13,color:p.ink},nodeWidth:14,nodeGap:20,lineStyle:{color:'source',opacity:.4},itemStyle:{borderWidth:0},emphasis:{focus:'adjacency'}}]};
@@ -456,6 +527,60 @@
       fontSize:font,color:p.ink,formatter:'期末 '+text(d.latest)}}]};
  }
 
+ function relationDiagram(d,p,{positions,labels,box,nodeHeight,labelFont,thumbnail}){
+   const staged=!d.qualitative;
+   const byID=new Map(d.nodes.map((node,index)=>[node.id,positions[index]]));
+   // Layout indices are canvas positions, never economic values or weights.
+   // Native custom series also give rectangular nodes exact edge contacts.
+   return {tooltip:{trigger:'item',renderMode:'richText',formatter:point=>point.data.name},series:[{
+    id:'rh-mechanism-links',type:'custom',coordinateSystem:'none',silent:true,z:1,
+    dimensions:['layout_index'],data:d.links.map((link,index)=>({...link,value:index})),
+    renderItem:params=>{const edge=d.links[params.dataIndex],a=byID.get(edge.source),b=byID.get(edge.target);
+     const dx=b.x-a.x,dy=b.y-a.y,length=Math.hypot(dx,dy);
+     if(!length)return {type:'group',children:[]};
+     if(staged&&dx){
+      const direction=Math.sign(dx),head=thumbnail?3:6;
+      const x1=a.x+direction*(box/2+1),x2=b.x-direction*(box/2+2);
+      const end=x2-direction*head,mid=(x1+end)/2;
+      const incoming=d.links.filter(link=>link.target===edge.target);
+      const offset=(incoming.indexOf(edge)-(incoming.length-1)/2)*Math.min(7,nodeHeight/incoming.length);
+      const y=b.y+offset;
+      return {type:'group',children:[
+       {type:'bezierCurve',shape:{x1,y1:a.y,x2:end,y2:y,cpx1:mid,cpy1:a.y,cpx2:mid,cpy2:y},
+        style:{stroke:p.muted,lineWidth:1.2,fill:null}},
+       {type:'polygon',shape:{points:[[x2,y],[end,y-head/2],[end,y+head/2]]},style:{fill:p.muted}}
+      ]};
+     }
+     const ux=dx/length,uy=dy/length;
+     const boundary=Math.min(ux?box/2/Math.abs(ux):Infinity,uy?nodeHeight/2/Math.abs(uy):Infinity)+3;
+     const x1=a.x+ux*boundary,y1=a.y+uy*boundary,x2=b.x-ux*boundary,y2=b.y-uy*boundary;
+     const baseX=x2-ux*7,baseY=y2-uy*7;
+     return {type:'group',children:[
+      {type:'line',shape:{x1,y1,x2:baseX,y2:baseY},style:{stroke:p.muted,lineWidth:1.2}},
+      {type:'polygon',shape:{points:[[x2,y2],[baseX-uy*3,baseY+ux*3],[baseX+uy*3,baseY-ux*3]]},style:{fill:p.muted}}
+     ]};
+    }
+   },{
+    id:'rh-mechanism-nodes',type:'custom',coordinateSystem:'none',z:2,
+    dimensions:['layout_index'],data:d.nodes.map((node,index)=>({name:node.name,value:index})),
+    renderItem:params=>{const node=d.nodes[params.dataIndex],position=positions[params.dataIndex];
+     if(staged){
+      const fill=position.fill;
+      const children=[{type:'rect',shape:{x:position.x-box/2,y:position.y-nodeHeight/2,width:box,height:nodeHeight,r:5},style:{fill}}];
+      if(!thumbnail)children.push({type:'text',style:{x:position.x,y:position.y,text:node.name,font:labelFont,
+       width:box-8,overflow:'truncate',align:'center',verticalAlign:'middle',fill:readableLabel(fill)}});
+      return {type:'group',children};
+     }
+     return {type:'group',children:[
+      {type:'rect',shape:{x:position.x-box/2,y:position.y-nodeHeight/2,width:box,height:nodeHeight,r:12},
+       style:{fill:p.paper,stroke:node.kind==='condition'?p.primary:p.accent,lineWidth:1.2}},
+      {type:'text',style:{x:position.x,y:position.y,text:labels[params.dataIndex].join('\n'),font:labelFont,
+       lineHeight:15,align:'center',verticalAlign:'middle',fill:p.ink}}
+     ]};
+    }
+   }]};
+ }
+
  function option(kind,data,themeID='research',size={width:800}){
   const d=checked(kind,data),p=theme(themeID),colors=p.colors,font=size.width<=430?11:12;
   if(kind==='interval_dot'){
@@ -478,7 +603,9 @@
   const exponent=d.unit&&!['%','倍','个百分点'].includes(d.unit)&&magnitude>=1e6?3*Math.floor(Math.log10(magnitude)/3):0;
   const divisor=10**exponent,sup=value=>String(value).split('').map(c=>'⁰¹²³⁴⁵⁶⁷⁸⁹'[Number(c)]).join('');
   const plotUnit=(d.unit||'')+(exponent?'×10'+sup(exponent):'');
-  const labelNumber=v=>finite(v)?readingNumber(v/divisor,d.numberDigits):number(v);
+  const prices=new Map((d.priceLabels||[]).map((label,index)=>[d.values[index],label]));
+  const observedNumber=v=>prices.get(v)??(finite(v)&&Number.isInteger(d.numberDigits)?readingNumber(v,d.numberDigits):number(v));
+  const labelNumber=v=>finite(v)?(!exponent&&prices.has(v)?prices.get(v):readingNumber(v/divisor,d.numberDigits)):number(v);
   // Tick spacing belongs to the scale, not the precision of observations.
   // Whole-number observations can still produce half-unit ticks.
   const axisNumber=v=>finite(v)?readingNumber(v/divisor,12):number(v);
@@ -496,14 +623,17 @@
   };
   const value=(extra={})=>({type:'value',name:plotUnit.length<=12?plotUnit:'',nameGap:8,...axisFrame(p),axisLabel:{fontSize:font,color:p.ink,hideOverlap:true,formatter:axisNumber},nameTextStyle:{fontSize:font,color:p.muted},...extra});
   const base={animation:false,color:colors,textStyle:{fontFamily:'Arial, PingFang SC, sans-serif',fontSize:14,color:p.ink},
-   tooltip:{trigger:'axis',renderMode:'richText',axisPointer:{type:'none'},valueFormatter:v=>Array.isArray(v)?v.map(number).join('，'):number(v)},
+   tooltip:{trigger:'axis',renderMode:'richText',axisPointer:{type:'none'},valueFormatter:v=>Array.isArray(v)?v.map(observedNumber).join('，'):observedNumber(v)},
    grid:{left:denseDates?38:14,right:denseDates?42:26,top:34,bottom:22,containLabel:true}};
   const legend=names=>({data:names,formatter:d.dateLabels?displayLabel:undefined,top:0,left:8,selectedMode:false,itemWidth:12,itemHeight:10,textStyle:{fontSize:font,color:p.ink},itemGap:18});
   const coordinates={category,value,legend,size,font,base,displayLabel,labelNumber,labelUnit,color};
   if(kind==='small_multiples')return {...base,...smallMultiples(d,p,coordinates)};
   if(kind==='window_change')return {...base,...windowChanges(d,p,coordinates)};
   if(kind==='sample_range')return {...base,...sampleRange(d,p,coordinates)};
-  if(extraKinds.has(kind))return {...base,...additionalOption(kind,d,p,{category:denseDates?dateCategory:category,value,legend,color,size})};
+  if(extraKinds.has(kind)){
+   const extra=additionalOption(kind,d,p,{...coordinates,category:denseDates?dateCategory:category});
+   return fitChartLegend({...base,...extra},coordinates);
+  }
   let o={};
   if(['line','area','multi_line'].includes(kind)){
    const series=kind==='multi_line'?d.series:[{name:d.name||'',values:d.values}];
@@ -517,16 +647,8 @@
     return textWidth(finite(last)?labelNumber(last)+labelUnit:'',font+'px Arial, PingFang SC, sans-serif')+12;
    }));
    const right=d.endAnnotation===false?base.grid.right:Math.min(desiredRight,Math.max(32,Math.round(size.width*.27)));
-   const legendRows=series.length>1?lineLegendRows(series,size.width,font,displayLabel):0;
-   const singleRow=legendRows>2||(legendRows>1&&size.height&&size.height<180);
-   let lineKey=legendRows?lineLegend(legend,series):undefined;
-   if(singleRow){
-    lineKey={...lineKey,type:'scroll',pageIconSize:10,
-     textStyle:{...lineKey.textStyle,width:Math.max(48,size.width-112),overflow:'truncate'}};
-   }
-   const top=Math.max(base.grid.top,(singleRow?1:legendRows)*(font+14)+font+12);
-   o={grid:{...base.grid,right,top,bottom:base.grid.bottom+font},
-    legend:lineKey,
+   o={grid:{...base.grid,right,bottom:base.grid.bottom+font},
+    legend:series.length>1?lineLegend(legend,series):undefined,
     xAxis:timeTicks(category(d.labels),size.width),
     yAxis:value({scale:kind!=='area',splitNumber:4,boundaryGap:kind==='area'?[0,.1]:[.08,.12]}),
     series:d.endAnnotation===false?plots:[...plots,lineAnnotations(series.map(row=>row.values),p,font,labelNumber,labelUnit,{keyExtrema:d.keyExtrema})]};
@@ -579,6 +701,16 @@
    }
   }else if(['grouped_bar','stacked_bar'].includes(kind)){
    o={grid:{...base.grid,top:exponent?52:base.grid.top},legend:legend(d.series.map(s=>s.name)),xAxis:denseDates?dateCategory():category(d.labels),yAxis:value(kind==='stacked_bar'?{min:0}:{}),series:d.series.map((s,i)=>({name:s.name,type:'bar',data:s.values,stack:kind==='stacked_bar'?'total':undefined,barMaxWidth:24,labelLayout:{hideOverlap:true},itemStyle:{color:color(i),borderColor:p.ink,borderWidth:denseDates?0:.3},label:{show:d.labels.length<=6&&kind!=='stacked_bar',position:'top',fontSize:font,color:p.ink,formatter:v=>labelNumber(v.value)+labelUnit}}))};
+   if(kind==='grouped_bar'&&d.series.length===1&&Number.isInteger(d.highlightFrom)&&d.highlightFrom>0&&d.highlightFrom<d.labels.length){
+    const split=d.highlightFrom;
+    if(d.compactDates)o.xAxis.axisLabel.formatter=category(d.labels).axisLabel.formatter;
+    o.legend=legend(['前期','近'+(d.labels.length-split)+'个交易日']);
+    o.series=o.legend.data.map((name,i)=>({...o.series[0],name,barGap:'-100%',
+     data:d.series[0].values.map((v,j)=>(j<split)===(i===0)?v:null),
+     itemStyle:{...o.series[0].itemStyle,color:i===0?p.primary:p.accent}}));
+    o.tooltip={...base.tooltip,formatter:params=>params.filter(row=>finite(row.value)).map(row=>
+     row.name+'  '+labelNumber(row.value)+labelUnit).join('')};
+   }
    if(kind==='grouped_bar'&&d.unitOnAxis&&plotUnit){
     o.grid.top=Math.max(o.grid.top,2*font+24);
     o.series.forEach(series=>{
@@ -693,41 +825,30 @@
     return {x:columns===1?width/2:insetX+(row%2?columns-1-column:column)*(width-2*insetX)/(columns-1),
      y:rows===1?height/2:insetY+row*(height-2*insetY)/(rows-1)};
    });
-   const byID=new Map(d.nodes.map((node,index)=>[node.id,positions[index]]));
-   // Layout indices are canvas positions, never economic values or weights.
-   // Native custom series also give rectangular nodes exact edge contacts.
-   o={tooltip:{trigger:'item',renderMode:'richText',formatter:point=>point.data.name},series:[{
-    id:'rh-mechanism-links',type:'custom',coordinateSystem:'none',silent:true,z:1,
-    dimensions:['layout_index'],data:d.links.map((link,index)=>({...link,value:index})),
-    renderItem:params=>{const edge=d.links[params.dataIndex],a=byID.get(edge.source),b=byID.get(edge.target);
-     const dx=b.x-a.x,dy=b.y-a.y,length=Math.hypot(dx,dy);
-     if(!length)return {type:'group',children:[]};
-     const ux=dx/length,uy=dy/length;
-     const boundary=Math.min(ux?box/2/Math.abs(ux):Infinity,uy?nodeHeight/2/Math.abs(uy):Infinity)+3;
-     const x1=a.x+ux*boundary,y1=a.y+uy*boundary,x2=b.x-ux*boundary,y2=b.y-uy*boundary;
-     const baseX=x2-ux*7,baseY=y2-uy*7;
-     return {type:'group',children:[
-      {type:'line',shape:{x1,y1,x2:baseX,y2:baseY},style:{stroke:p.muted,lineWidth:1.2}},
-      {type:'polygon',shape:{points:[[x2,y2],[baseX-uy*3,baseY+ux*3],[baseX+uy*3,baseY-ux*3]]},style:{fill:p.muted}}
-     ]};
-    }
-   },{
-    id:'rh-mechanism-nodes',type:'custom',coordinateSystem:'none',z:2,
-    dimensions:['layout_index'],data:d.nodes.map((node,index)=>({name:node.name,value:index})),
-    renderItem:params=>{const node=d.nodes[params.dataIndex],position=positions[params.dataIndex];
-     return {type:'group',children:[
-      {type:'rect',shape:{x:position.x-box/2,y:position.y-nodeHeight/2,width:box,height:nodeHeight,r:12},
-       style:{fill:p.paper,stroke:node.kind==='condition'?p.primary:p.accent,lineWidth:1.2}},
-      {type:'text',style:{x:position.x,y:position.y,text:labels[params.dataIndex].join('\n'),font:labelFont,
-       lineHeight:15,align:'center',verticalAlign:'middle',fill:p.ink}}
-     ]};
-    }
-   }]};
+   o=relationDiagram(d,p,{positions,labels,box,nodeHeight,labelFont});
   }else if(kind==='evidence'){
-   const levels=new Map();d.nodes.forEach(node=>{const level=node.level??0;if(!levels.has(level))levels.set(level,[]);levels.get(level).push(node.id)});
-   o={tooltip:{trigger:'item',renderMode:'richText',formatter:v=>v.data.name||'引用关系'},series:[{type:'graph',layout:'none',roam:false,edgeSymbol:['none','arrow'],edgeSymbolSize:7,label:{show:true,color:p.ink,fontSize:font,position:'bottom'},data:d.nodes.map((node,i)=>{const group=levels.get(node.level??0);return {id:node.id,name:node.name,x:(node.level??0)*180,y:group.indexOf(node.id)*90,symbolSize:28,itemStyle:{color:color(node.level??0),borderColor:p.paper,borderWidth:2}}}),links:d.links,lineStyle:{color:p.muted,width:1.5,curveness:.08}}]};
+   const levels=new Map();
+   for(const node of d.nodes){
+    const level=node.level??0;
+    if(!levels.has(level))levels.set(level,[]);
+    levels.get(level).push(node.id);
+   }
+   const columns=Array.from(levels.keys()).sort((a,b)=>a-b);
+   const height=size.height||240,rows=Math.max(1,...Array.from(levels.values(),group=>group.length));
+   const widest=Math.max(...d.nodes.map(node=>textWidth(node.name,font+'px Arial, PingFang SC, sans-serif')));
+   const nodeWidth=size.thumbnail?12:Math.max(18,Math.min(Math.ceil(widest)+18,(size.width-12)/levels.size-16));
+   const nodeHeight=size.thumbnail?12:Math.max(font+6,Math.min(30,Math.floor(height/rows)-12));
+   const side=nodeWidth/2+4,inset=nodeHeight/2+4;
+   const dx=(size.width-2*side)/Math.max(1,levels.size-1),dy=(height-2*inset)/Math.max(1,rows-1);
+   const positions=d.nodes.map(node=>{
+    const level=node.level??0,column=columns.indexOf(level);
+    return {x:levels.size===1?size.width/2:side+column*dx,
+     y:rows===1?height/2:inset+levels.get(level).indexOf(node.id)*dy,fill:color(column)};
+   });
+   o=relationDiagram(d,p,{positions,box:nodeWidth,nodeHeight,thumbnail:size.thumbnail,
+    labelFont:font+'px Arial, PingFang SC, sans-serif'});
   }
-  const result={...base,...o};
+  const result=fitChartLegend({...base,...o},coordinates);
   if(d.dateLabels&&Object.values(d.dateLabels).some(value=>typeof value==='string')&&!result.tooltip.formatter&&['line','area','multi_line','grouped_bar','slope','lollipop','ranked_bar'].includes(kind)){
    // Format tooltip text, retaining raw category/series identities used by
    // ECharts, source navigation and report-style conversions.

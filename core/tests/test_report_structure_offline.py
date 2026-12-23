@@ -102,7 +102,9 @@ class ReportStructureTests(unittest.TestCase):
         for calculation in content['calculations']:
             record = tree.xpath('//*[@id=$ident]', ident=calculation['id'])
             self.assertEqual(len(record), 1)
-            self.assertIn(f"{calculation['output']['value']:.4f}", record[0].text_content())
+            output = calculation['output']
+            self.assertIn(f"计算值{output['value']:.2f}{output['unit']}", record[0].text_content())
+            self.assertEqual(record[0].xpath('.//@data-raw-value'), [str(output['value'])])
             self.assertTrue(record[0].xpath('.//table'))
         main = tree.find('.//main')
         plot, = main.xpath('.//figure[@data-calculation-ref]//*[@role="img" and @aria-details]')

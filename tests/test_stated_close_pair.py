@@ -100,7 +100,7 @@ class StatedClosePairTests(unittest.TestCase):
             with self.subTest(profile=profile):
                 paper = html.document_fromstring(render_html(content, ROOT, profile=profile))
                 summary = paper.get_element_by_id('summary')
-                self.assertIn('下降3.18%', summary.text_content())
+                self.assertIn(f'收盘价区间下跌{abs(calculation["value"]):.2f}%', summary.text_content())
                 self.assertNotIn('上一交易日', summary.text_content())
                 self.assertNotIn('研究判断', summary.text_content())
                 links = summary.xpath('.//a[@class="quantity-link"]')

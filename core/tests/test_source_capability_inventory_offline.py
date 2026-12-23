@@ -14,7 +14,7 @@ from researchhelper.reasoning import source_views
 TASK_BOUND_FIELD_TOOLS = {'official.index_file', 'official.etf_pcf', 'official.mainland_index_close_history',
                           'official.hkex_mainboard_day_close',
                           'official.hsi_close_history', 'official.fed_h15_treasury_yields',
-                          'official.lpr_history', 'official.nfra_bank_statistics'}
+                          'official.lpr_history', 'official.nfra_bank_statistics', 'official.sse_financial_overview'}
 
 
 def registered_operations():

@@ -26,6 +26,29 @@ class NativeShellContractTests(unittest.TestCase):
         self.assertIn('errors.fileHandleForReading.readabilityHandler', SOURCE)
         self.assertIn('withTimeInterval: 25', SOURCE)
 
+    def test_quit_waits_for_an_explicit_draft_receipt_or_discard(self):
+        save = SOURCE.split('func saveDraftBeforeQuit(', 1)[1].split('func applicationShouldTerminate(', 1)[0]
+        self.assertIn('flushWorkspaceDraft?.()) === true', save)
+        self.assertIn('self.draftQuitDeadline === deadline', save)
+        self.assertIn('guard case .success(let saved as Bool) = result, saved else', save)
+        self.assertIn('quitTimer(after: 9) { [weak self] in self?.confirmQuitWithoutSaving() }', save)
+        self.assertNotIn('stopBackend()', save)
+        prompt = SOURCE.split('func confirmQuitWithoutSaving()', 1)[1].split('func saveDraftBeforeQuit(', 1)[0]
+        self.assertLess(prompt.index('draftQuitDeadline = nil'), prompt.index('alert.beginSheetModal'))
+        self.assertIn('if response == .alertSecondButtonReturn', prompt)
+        self.assertIn('self.quitting = false', prompt)
+        self.assertIn('NSApp.reply(toApplicationShouldTerminate: false)', prompt)
+
+    def test_quit_distinguishes_disconnection_from_startup_and_login(self):
+        shutdown = SOURCE.split('func applicationShouldTerminate(', 1)[1].split('func applicationWillTerminate(', 1)[0]
+        self.assertIn('if quitting { return .terminateLater }', shutdown)
+        self.assertIn('if workspaceControlsReady, let view = webView', shutdown)
+        self.assertIn('allowed(url), url.path == "/"', shutdown)
+        self.assertIn('if workspaceControlsReady { interruptedWorkspace = true }', SOURCE)
+        self.assertIn('else if interruptedWorkspace', shutdown)
+        self.assertIn('return requestBackendQuit()', shutdown)
+        self.assertNotIn('backendQuitDeadline =', shutdown)
+
     def test_print_and_export_follow_initiating_window(self):
         self.assertIn('printFrom(sourceView)', SOURCE)
         self.assertIn('reportWindows[$0]', SOURCE)

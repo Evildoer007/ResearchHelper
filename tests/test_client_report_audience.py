@@ -58,6 +58,85 @@ class ClientReportAudienceTests(unittest.TestCase):
         guard.start();self.addCleanup(guard.stop)
         self.task,self.content=fixture()
 
+    def test_financial_table_pairs_dates_without_losing_individual_input_links(self):
+        from tests.test_draft_financial_period import sample, FIELDS, add_record
+        from researchhelper.draft_sources import observations
+
+        task = sample()
+        task.update(source_records=[], questions=[], evidence=[], calculations=[])
+        for day, values in [('20260930', (160, 22, 13, 95)), ('20260331', (125, 15, 14, 72))]:
+            add_record(task, day, values, fields=(*FIELDS, 'ths_operating_cost_stock'))
+        facts = observations(task)
+        task['draft_analysis'] = analyze(task, facts)
+        results = task['draft_analysis']['results']
+        proposal = dict(title='利润和现金转化', conclusion='利润率与回款表现分化。',
+                        logics=[dict(title='现金转化放缓', analysis='经营现金流未随利润同步改善。',
+                                     data_refs=[x['id'] for x in facts],
+                                     calculation_refs=[x['id'] for x in results])])
+        report = normalize_report(proposal, task, facts)
+        task['draft_report'] = dict(report, facts=facts, calculations=results, source_binding=source_binding(task))
+        paper = html.document_fromstring(design(compose(task), ROOT, profile='standard')['html'])
+        table, = paper.xpath('//main//table[contains(@class,"calculation-results-table")]')
+        self.assertEqual(table.xpath('./thead/tr/th/text()'), ['600519.SH', '2026-03-31', '2026-09-30'])
+        self.assertEqual(len(table.xpath('./tbody/tr')), 3)
+        self.assertNotIn('原值比', table.text_content())
+        for profile in ('standard', 'detailed'):
+            risk = html.document_fromstring(design(compose(task), ROOT, profile=profile)['html']).get_element_by_id('risk')
+            self.assertIn('若报表项目的计量单位不同，财务比率可能失真。', risk.text_content())
+            self.assertNotIn('同比', risk.text_content())
+        self.assertEqual(len(table.xpath('.//td[@data-calculation-ref]')), 6)
+        for row in results:
+            cell, = table.xpath('.//td[@data-calculation-ref=$ref]', ref=row['id'])
+            self.assertEqual(cell.get('data-calculation-inputs').split(), row['data_refs'])
+            link, = cell.xpath('./a')
+            self.assertEqual(link.get('data-inspection-observation').split(), row['data_refs'])
+            self.assertEqual(link.text_content(), row['display'] + row['unit'])
+            self.assertEqual(link.get('aria-describedby'), 'risk')
+            self.assertNotIn('原值比', link.get('aria-label'))
+        task['draft_report']['reader_format_version'] = 1
+        archived = html.document_fromstring(design(compose(task), ROOT, profile='standard')['html'])
+        self.assertEqual(len(archived.xpath('//main//tr[@data-calculation-ref]')), 6)
+
+    def test_unpaired_ambiguous_and_different_basis_ratios_keep_separate_rows(self):
+        from researchhelper.publication_content import financial_ratio_columns
+
+        def cell(method, period):
+            raw = dict(code='600519.SH', period=period, source='ifind', series_basis='consolidated', unit='元')
+            return dict(method=method, period=period, code=raw['code'], rows=[raw, raw.copy()], unit='%')
+
+        rows = [cell(method, day) for day in ('20260930','20260630')
+                for method in ('raw_margin_v1', 'raw_percent_v1')]
+        self.assertEqual(financial_ratio_columns(rows)[0], ['2026-06-30', '2026-09-30'])
+        self.assertIsNone(financial_ratio_columns(rows + [rows[0]]))
+        self.assertIsNone(financial_ratio_columns(rows + [cell('raw_margin_v1','20260331')]))
+        for key, value in [('code','000001.SZ'), ('period','20250930'), ('source','filing'),
+                           ('series_basis','parent_only'), ('unit','万元'), ('currency','USD')]:
+            other = deepcopy(rows)
+            other[0]['rows'][0][key] = value
+            with self.subTest(changed=key):
+                self.assertIsNone(financial_ratio_columns(other))
+
+    def test_appendix_keeps_only_unrepresented_displayed_rows_without_a_full_data_link(self):
+        from researchhelper.report_designer import _compact_internal_data
+
+        facts = [dict(id='D1'),dict(id='D2'),dict(id='buffer',previous_close_for='2026-10-30')]
+        binding = {'logic-1': {'table_data_refs': ['D1']}}
+        projection = {'logic_blocks': {}}
+        for has_link, rows, expected in (
+                (False, ('D1', 'D2'), ['D2']), (False, ('D1',), []),
+                (True, ('D1', 'D2'), ['D1','D2'])):
+            with self.subTest(explicit_appendix_link=has_link, rows=rows):
+                anchor = '<a href="#data">完整数据</a>' if has_link else ''
+                readings = ''.join(f'<tr data-observation-id="{ident}"><td>{ident}</td></tr>' for ident in rows)
+                page = html.fromstring(f'<main>{anchor}<section id="data"><h2>关键数据</h2>'
+                    '<div aria-label="完整原始数据，可横向滚动">'
+                    f'<table><tbody>{readings}</tbody></table></div></section></main>')
+                content = {'draft': {'facts': facts}}
+                _compact_internal_data(page,content,binding,projection)
+                self.assertEqual(page.xpath('.//section[@id="data"]//tr/@data-observation-id'),expected)
+                self.assertEqual(bool(page.xpath('.//section[@id="data"]')),bool(expected))
+                self.assertEqual([row['id'] for row in content['draft']['facts']],['D1','D2','buffer'])
+
     def test_client_keeps_business_narrative_and_moves_records_out_of_paper(self):
         before=canonical(self.content);result=design(self.content,ROOT);tree=html.document_fromstring(result['html'])
         visible=''.join(tree.xpath('//main//text()'))
@@ -213,9 +292,16 @@ class ClientReportAudienceTests(unittest.TestCase):
                 self.assertIn(extra, tree.get_element_by_id('risk').text_content())
                 self.assertEqual(len(result['document']['dataset']['rows']), 12)
                 coverage = result['document']['figure_coverage']
-                expected = ('numeric_text' if profile == 'standard' else 'numeric_table', 'numeric_text', 'numeric')
+                expected = (('numeric_text', 'numeric_text', 'numeric') if profile == 'standard'
+                            else ('numeric_table', 'numeric_text', 'numeric'))
                 self.assertEqual(tuple(row['status'] for row in coverage.values()), expected)
                 self.assertEqual(set(coverage['logic-2']['data_refs']), {'D3', 'D6'})
+                if profile == 'detailed':
+                    second = tree.get_element_by_id('logic-2')
+                    linked = second.xpath('.//p[@data-exact-inputs]/span[@data-observation-id]/a')
+                    self.assertEqual([a.get('data-inspection-observation') for a in linked], ['D3', 'D6'])
+                    self.assertEqual([a.text_content() for a in linked], ['6000000000', '4000000000'])
+                    self.assertFalse(second.xpath('.//table//*[@data-observation-id]'))
                 self.assertEqual(canonical(content), before)
 
     def test_adverse_condition_moves_without_removing_the_opportunity_or_workpaper(self):
@@ -357,5 +443,53 @@ class ClientReportAudienceTests(unittest.TestCase):
             self.assertFalse(tree.xpath('//script[@src]|//link[@href]|//iframe'))
             self.assertTrue(tree.xpath('//aside[@class="report-toc"]//a'))
             self.assertEqual(tree.xpath('//body/@data-report-template'),['report-'+profile])
+
+    def test_example_notice_survives_both_layouts_without_relabeling_real_reports(self):
+        for profile in ('standard', 'detailed'):
+            sample = design(self.content, ROOT, profile=profile)
+            ordinary = design(compose(dict(self.task, synthetic=False)), ROOT, profile=profile)
+            self.assertEqual(sample['document']['dataset'], ordinary['document']['dataset'])
+            for page, simulated in ((sample, True), (ordinary, False)):
+                with self.subTest(profile=profile, simulated=simulated):
+                    tree = html.document_fromstring(page['html'])
+                    statuses = tree.xpath('//main/header//span[@class="report-status"]/text()')
+                    self.assertEqual(statuses, ['合成示例，非真实研究'] if simulated else [])
+                    self.assertEqual(tree.xpath('//header//p[@class="report-head__brand"]/text()'),
+                                     ['光大证券 金融创新业务总部'])
+                    self.assertEqual(page['document'].get('synthetic', False), simulated)
+                    self.assertEqual('示例来源：' in tree.find('.//main').text_content(), simulated)
+
+    def test_saved_example_is_identifiable_in_every_conversion(self):
+        import csv
+        import hashlib
+        import io
+        from pathlib import Path
+        from zipfile import ZipFile
+        from openpyxl import load_workbook
+        from pypdf import PdfReader
+        from tests.native_pdf_text import pdf_text_key
+        from researchhelper.artifact_exporter import convert_saved_html
+
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / 'case.html'
+            for profile in ('standard', 'detailed'):
+                source.write_text(design(self.content, ROOT, profile=profile)['html'], encoding='utf-8')
+                digest = hashlib.sha256(source.read_bytes()).hexdigest()
+                for format in ('pdf', 'docx', 'xlsx', 'csv'):
+                    with self.subTest(profile=profile, format=format):
+                        data, _ = convert_saved_html(source, format, expected_sha256=digest, resources=ROOT)
+                        if format == 'pdf':
+                            text = PdfReader(io.BytesIO(data)).pages[0].extract_text()
+                            self.assertIn('合成示例,非真实研究', pdf_text_key(text))
+                        elif format == 'docx':
+                            with ZipFile(io.BytesIO(data)) as doc:
+                                self.assertIn('合成示例，非真实研究', doc.read('word/document.xml').decode())
+                        elif format == 'xlsx':
+                            book = load_workbook(io.BytesIO(data), read_only=True)
+                            self.assertEqual(book['研究数据']['F1'].value, '来源（合成示例）')
+                            book.close()
+                        else:
+                            header = next(csv.reader(io.StringIO(data.decode('utf-8-sig'))))
+                            self.assertEqual(header[-1], '来源（合成示例）')
 
 if __name__=='__main__':unittest.main()

@@ -1,5 +1,6 @@
 """Sparse financial readouts retain both original observations and the calculation."""
 from copy import deepcopy
+from datetime import date
 import socket,unittest
 from unittest.mock import patch
 from lxml import html
@@ -56,9 +57,14 @@ class SingleFinancialChangeVisualTests(unittest.TestCase):
                     link, = result.xpath('./a')
                     record = tree.get_element_by_id(link.get('href').removeprefix('#'))
                     self.assertEqual(set(record.xpath('.//tr/@data-observation-id')), original_ids)
+                    headers = record.xpath('.//table/thead/tr/th/text()')
+                    self.assertEqual(headers, ['标的', '指标', '报告期', '原值'])
                     for fact in facts:
                         row, = record.xpath('.//tr[@data-observation-id=$ref]', ref=fact['id'])
-                        self.assertEqual(row.xpath('./td[last()-1]/text()'), [str(fact['value'])])
+                        cells = dict(zip(headers, row.xpath('./td/text()'), strict=True))
+                        self.assertEqual(cells['报告期'], date.fromisoformat(fact['period']).isoformat())
+                        self.assertEqual(cells['原值'], str(fact['value']))
+                        self.assertEqual(row.get('data-raw-unit'), '原始单位待核对')
                     self.assertNotIn('计量单位尚未核实',tree.find('.//main').text_content())
                     self.assertIn('若报表披露口径不同，同比和比率需重新计算。',risk)
                 else:
@@ -66,7 +72,10 @@ class SingleFinancialChangeVisualTests(unittest.TestCase):
                     for node in readings:
                         self.assertIn('原值为', node.text_content())
                         self.assertIn('（单位待核对）', node.text_content())
-                    self.assertIn('相关金额的计量单位尚未核实，跨期比较以单位一致为前提。',risk)
+                    self.assertEqual(risk.count('跨期比较以单位一致为前提。'), 1)
+                    self.assertNotIn('尚未核实', risk)
+                    self.assertEqual([node.find('a').text_content() for node in readings], ['10', '12'])
+                    self.assertEqual(len(logic.xpath('.//*[@data-observation-id]')), 2)
                 self.assertEqual([row[3] for row in output['document']['dataset']['rows']],[10,12])
                 self.assertEqual([row[4] for row in output['document']['dataset']['rows']],['原始单位待核对']*2)
 

@@ -25,7 +25,7 @@ VALUES = {'management_a': .15, 'custody_a': .05, 'management_b': .5, 'custody_b'
 
 class ManagementCustodyFeeTests(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(prefix='fee-comparison-', dir=ROOT / 'result/acceptance')
+        folder = tempfile.TemporaryDirectory(prefix='researchhelper-fee-comparison-')
         self.addCleanup(folder.cleanup)
         self.agent = ResearchAgent(ResearchArchive(folder.name), ROOT, offline=True)
         network = patch('socket.socket.connect', side_effect=AssertionError('No network in fee comparison'))

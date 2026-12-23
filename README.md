@@ -20,7 +20,7 @@
 |core/|任务、工具契约、预算、知识、档案和服务|
 |modules/|取证、分析、论点、报告、设计与导出|
 |products/app/|ResChat、ResDesk、后端和两端原生壳|
-|references/|Skill运行、证据、知识、交付四份指南|
+|references/|Skill运行、证据、知识、交付等指南|
 |blueprint/|产品与视觉规范|
 |packaging/|唯一构建流程、依赖锁和资源清单|
 |maintenance/|现用维护工具|
@@ -47,12 +47,12 @@ iFinD固定API优先，行情与财务字段复用，不默认下载PDF，不使
 
 |交付|位置|
 |---|---|
-|macOS安装包|[dist/ResearchHelper-0.1.0-arm64.dmg](dist/ResearchHelper-0.1.0-arm64.dmg)|
-|Skill安装包|[dist/ResearchHelper-Skill-0.1.0.zip](dist/ResearchHelper-Skill-0.1.0.zip)|
+|macOS安装包|`dist/ResearchHelper-0.1.0-arm64.dmg`|
+|Skill安装包|`dist/ResearchHelper-Skill-0.1.0.zip`|
 |项目级Skill安装|.skills/researchhelper/|
 |已安装App|/Applications/ResearchHelper.app|
-|主项目demo|[demo/index.html](demo/index.html)|
-|桌面demo|/Users/haoranxu/Desktop/demo/ResearchHelper demo/|
+|主项目demo|`demo/index.html`|
+|桌面demo|`~/Desktop/demo/ResearchHelper demo/`|
 
 表中安装包、项目级Skill和demo均为本地生成物，不随源码提交。下载原件、模型和数据源凭据、研究库及验收临时目录也不进入Git；完整本地验收中的留存真实数据案例需要原研究资料，不能视为新clone即可重放的公开测试数据。
 

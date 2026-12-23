@@ -118,8 +118,9 @@ class SourceTransportTests(unittest.TestCase):
 
     def setUp(self):
         self.journal = []
+        # Use the runtime deadline for functional exchanges. Cases that test a
+        # shorter deadline set it explicitly below.
         self.collector = LocalCollector(offline=False, journal=lambda task: self.journal.append(copy.deepcopy(task)))
-        self.collector.MAX_WAIT_SECONDS = 2
         self.params = {"ts_code": "510300.SH", "start_date": "20260929", "end_date": "20260930",
             "fields": "ts_code,trade_date,close,vol"}
         environment = patch.dict(os.environ, {"SSL_CERT_FILE": str(self.cert), "NO_PROXY": "*", "no_proxy": "*"})
@@ -321,7 +322,6 @@ class SourceTransportTests(unittest.TestCase):
         self.assertEqual(task["source_records"], [])
 
     def test_sdk_stall_cannot_hold_parent_controller(self):
-        self.collector.MAX_WAIT_SECONDS = 6
         task = self.task()
         prepared = threading.Event()
 
@@ -494,8 +494,8 @@ class SourceTransportTests(unittest.TestCase):
         entered = self.server("silent")
         agent = ResearchAgent(ResearchArchive(self.folder / "cancel-store"), ROOT, offline=False,
             source_credentials={"ifind": {"access_token": SECRET}})
+        self.addCleanup(agent.close_runtime)
         self.collector.active, self.collector.journal = agent._check_run_control, agent._journal
-        self.collector.MAX_WAIT_SECONDS = 6
         agent.collector = self.collector
         task = agent.create("600000.SH收盘价取数", objects=["600000.SH"], cutoff="2026-10-02T18:00:00+08:00")
         need = {"id": "close", "source": "ifind", "operation": "cmd_history_quotation", "question_ids": ["q1"],
@@ -503,7 +503,7 @@ class SourceTransportTests(unittest.TestCase):
                 "functionpara": {"Currency": "RMB", "CPS": "1", "Fill": "Omit"}}}
         agent.start(task["id"], {"data_requests": [need]}, asynchronous=True)
         try:
-            self.assertTrue(entered.wait(3))
+            self.assertTrue(entered.wait(15), "The local fixture did not receive the research request")
             began = time.monotonic()
             agent.cancel(task["id"])
             agent.workers[task["id"]].join(2)

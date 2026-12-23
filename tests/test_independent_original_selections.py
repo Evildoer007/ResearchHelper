@@ -136,7 +136,7 @@ class IndependentOriginalSelectionsTests(unittest.TestCase):
 
     def test_model_phase_retains_fixed_diagnostic_without_new_output_authority(self):
         decoded=self.decode()
-        with tempfile.TemporaryDirectory(prefix='independent-original-',dir=ROOT/'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory(prefix='researchhelper-independent-original-') as folder:
             settings=ModelSettings(folder)
             settings.save(dict(endpoint='https://api.deepseek.com/responses',model='deepseek-flash',api_key='SYNTHETIC_OFFLINE'))
             service=ModelService(settings,offline=False)
@@ -152,7 +152,7 @@ class IndependentOriginalSelectionsTests(unittest.TestCase):
         response=dict(object='response',status='completed',error=None,incomplete_details=None,
             output=[dict(type='message',role='assistant',status='completed',
                 content=[dict(type='output_text',text=json.dumps(self.selections()))])],usage={})
-        with tempfile.TemporaryDirectory(prefix='independent-response-',dir=ROOT/'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory(prefix='researchhelper-independent-response-') as folder:
             settings=ModelSettings(folder)
             settings.save(dict(endpoint='https://api.deepseek.com/responses',model='deepseek-flash',api_key='SYNTHETIC_OFFLINE_RESPONSE'))
             service=ModelService(settings,offline=False)
@@ -206,7 +206,7 @@ class IndependentOriginalSelectionsTests(unittest.TestCase):
         before=input_fingerprint(self.task)
         # A new input hash must not inherit an old reading approval.
         with self.assertRaises(ContractError):compose(self.task)
-        with tempfile.TemporaryDirectory(prefix='independent-new-task-',dir=ROOT/'result/acceptance') as folder:
+        with tempfile.TemporaryDirectory(prefix='researchhelper-independent-new-task-') as folder:
             agent=ResearchAgent(ResearchArchive(folder),ROOT,offline=True,require_argument_support=True)
             self.addCleanup(agent.close_runtime)
             fresh=agent.create('解释独立依据和辅助材料的研究边界',research_mode='current')

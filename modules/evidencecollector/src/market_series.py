@@ -6,6 +6,7 @@ vintages remain separate acceptance gates.
 """
 from __future__ import annotations
 
+from calendar import monthrange
 import copy
 import math
 from datetime import date, timedelta, timezone
@@ -33,9 +34,17 @@ SERIES_LABELS = {"ths_pe_ttm_stock": "PE(TTM)", "ths_pb_mrq_stock": "PB(MRQ)",
     "ths_market_value_stock": "总市值", "ths_turnover_ratio_stock": "换手率",
     "ths_pe_index": "指数PE", "ths_pb_index": "指数PB", "ths_ps_index": "指数PS",
     NAV_INDICATOR: "单位净值", "ths_fund_shares_fund": "基金份额"}
+STOCK_VALUATION_DOCUMENTATION = 'https://quant.10jqka.com.cn/view/dataplatform/detail/345'
+# Bind the unit to the supplier's named ratio and the observed iFinD parameter
+# echo. The publisher's formula defines the unit, not the availability date.
+STOCK_MULTIPLE_PARAMETERS = {
+    PE_TTM_INDICATOR: {'THSCODE': '', 'FTRADEDATE': '', 'TTMBD': '100', 'FDIR': ''},
+    PB_MRQ_INDICATOR: {'THSCODE': '', 'FD0': '', 'FDIR': ''},
+}
 SERIES_ROUTING_VERSION = 2
 MAX_SERIES_WINDOW_DAYS = 365
 DRAFT_SERIES_WINDOW_POLICY = 'draft_series_window_version'
+DRAFT_SERIES_WINDOW_VERSION = 3
 BATCH_POLICY = 'series_batch_version'
 BATCH_MAX_CODES = 20
 BATCH_MAX_CELLS = 50000
@@ -100,6 +109,38 @@ def series_family(code):
         return None
     return next((family for family, pattern in SERIES_NAMESPACES.items()
                  if re.fullmatch(pattern, code)), None)
+
+
+def stock_valuation_unit_reference(record, field, code):
+    """Resolve the unit for an already bound A-share Date Sequence cell."""
+    expected = STOCK_MULTIPLE_PARAMETERS.get(field)
+    if (expected is None or series_family(code) != '个股'
+            or (record.get('source'), record.get('operation')) != ('ifind', 'date_sequence')):
+        return None
+    params, snapshot = record.get('parameters'), record.get('snapshot')
+    if not isinstance(params, dict) or not isinstance(snapshot, dict):
+        return None
+    codes, bindings = params.get('codes'), params.get('indipara')
+    if (not isinstance(codes, str) or code not in codes.split(',')
+            or params.get('functionpara') != {'Fill': 'Blank'} or not isinstance(bindings, list)):
+        return None
+    requested = [item.get('indiparams') for item in bindings
+                 if isinstance(item, dict) and item.get('indicator') == field]
+    if requested != [SERIES_FAMILIES['个股'][field]]:
+        return None
+    inputs = snapshot.get('inputParams')
+    echoes = inputs.get('params') if isinstance(inputs, dict) else None
+    if not isinstance(echoes, list):
+        return None
+    matches = [item.get('params') for item in echoes if isinstance(item, dict) and item.get('function') == field]
+    if len(matches) != 1 or not isinstance(values := matches[0], list):
+        return None
+    if (len(values) != len(expected) or not all(isinstance(item, dict) and isinstance(item.get('name'), str)
+             for item in values) or {item['name']: item.get('value') for item in values} != expected):
+        return None
+    definition = dict(field=field, family='stock_multiple', unit='倍', source=STOCK_VALUATION_DOCUMENTATION)
+    return dict(definition, kind='registered_field', registry='ifind.date_sequence',
+                definition_hash=fingerprint(dict(definition, indicator_parameters=requested[0], response_parameters=expected)))
 
 
 def series_codes(task, family=None):
@@ -315,9 +356,19 @@ def validate_series_request(task, operation, params, *, require_identity=True):
     return dates
 
 
+def _series_slices(start, end):
+    """Split an inclusive interval, newest first, avoiding one-day anniversary tails."""
+    days = (end - start).days + 1
+    count = (days + MAX_SERIES_WINDOW_DAYS - 1) // MAX_SERIES_WINDOW_DAYS
+    width = (days + count - 1) // count
+    for offset in range(0, days, width):
+        last = end - timedelta(days=offset)
+        yield max(start, last - timedelta(days=width - 1)), last
+
+
 def draft_series_windows(task, request):
     # Split long single-security windows without changing their date coverage.
-    if (task.get(DRAFT_SERIES_WINDOW_POLICY) != 1 or not isinstance(request, dict)
+    if (task.get(DRAFT_SERIES_WINDOW_POLICY) not in (1, 2, DRAFT_SERIES_WINDOW_VERSION) or not isinstance(request, dict)
             or (request.get('source'), request.get('operation')) != ('ifind', 'date_sequence')):
         return [request]
     params = request.get('parameters')
@@ -337,15 +388,8 @@ def draft_series_windows(task, request):
     ledger = task['ledger']
     if slices > ledger['limits']['data_requests'] - ledger['used']['data_requests']:
         return [request]
-    width = (days + slices - 1) // slices
-    windows = []
-    # Comparable window sizes prevent an anniversary date becoming a
-    # one-day query with no sessions. Bring back the most recent slice first.
-    for offset in range(0, days, width):
-        last = end - timedelta(days=offset)
-        first = end - timedelta(days=min(offset + width, days) - 1)
-        windows.append(dict(request, parameters=dict(params, startdate=first.isoformat(), enddate=last.isoformat())))
-    return windows
+    return [dict(request, parameters=dict(params, startdate=first.isoformat(), enddate=last.isoformat()))
+            for first, last in _series_slices(start, end)]
 
 
 def series_request_shapes(task):
@@ -547,7 +591,7 @@ _MARKET_INPUT_PLURAL = re.compile(r'^(?:两者|二者|它们|这两(?:只|家)|�
 _MARKET_INPUT_HYPOTHETICAL = re.compile(r'如果|假如|假设|暂不|不要|别|不考虑|忽略|不使用|不看')
 _IFIND_ONLY = re.compile(
     r'(?:^|[，,。；;！？!?\n])\s*(?:(?:请|帮我)\s*)?(?:(?:并|统一)\s*)?'
-    r'(?:仅|只)(?:用|使用)\s*iFinD(?:\s*数据(?:源)?)?(?:\s*(?:取数|查询))?\s*'
+    r'(?:(?:本次|本轮)\s*)?(?:仅|只)(?:用|使用)\s*iFinD(?:\s*数据(?:源)?)?(?:\s*(?:取数|查询))?\s*'
     r'(?=$|[，,。；;！？!?\n]|核对|查|找全|列出|列一下|获取|对比|比较|分析|统计|计算)', re.I)
 _SSE_PCF_ONLY = re.compile(r'(?:仅|只)\s*(?:使用|用)\s*' + _SSE_PCF, re.I)
 LOCAL_PCF_QUERY = re.compile(
@@ -701,6 +745,12 @@ def stated_latest_request(task):
     """Read a direct request for one latest metric."""
     scopes = stated_direct_latest_scopes(task)
     return scopes[0] if len(scopes) == 1 else None
+
+
+def stated_latest_close_readouts(task, *, for_report=False):
+    """Keep explicit listed closes from direct and compound questions."""
+    scopes = stated_direct_latest_scopes(task, for_report=for_report) or stated_mixed_latest_scopes(task)
+    return [scope for scope in scopes if scope['indicator'] == 'close' and scope.get('codes') and not scope.get('name')]
 
 
 def valuation_exclusion_scope(task, text=None):
@@ -1182,8 +1232,10 @@ def exact_session_nav(scope):
 
 
 VALUATION_HISTORY_POLICY = 'draft_valuation_history_version'
-VALUATION_HISTORY_VERSION = 2
-VALUATION_HISTORY_VERSIONS = (1, VALUATION_HISTORY_VERSION)
+VALUATION_HISTORY_VERSION = 4
+ANNUAL_VALUATION_VERSIONS = (3, VALUATION_HISTORY_VERSION)
+VALUATION_SCENARIO_VERSIONS = (2, *ANNUAL_VALUATION_VERSIONS)
+VALUATION_HISTORY_VERSIONS = (1, *VALUATION_SCENARIO_VERSIONS)
 VALUATION_ATTRIBUTION_POLICY = 'draft_valuation_attribution_version'
 VALUATION_ATTRIBUTION_VERSION = 1
 VALUATION_HISTORY_MONTHS = 12
@@ -1201,10 +1253,79 @@ _VALUATION_SPECIFIED_BASIS = re.compile(
 _VALUATION_SPECIFIED_WINDOW = re.compile(
     r'(?:19|20)[0-9]{2}\s*(?:年|[-/.])'
     r'|(?:近|过去|最近|前)\s*(?:[0-9]+|[一二两三四五六七八九十]+)\s*(?:个)?(?:月|年|季|周|日)')
+_TRAILING_YEAR = r'(?:最近|近|过去)(?:的)?\s*(?:[一1]\s*年|(?:十二|12)\s*个?月)'
+_PE_METRIC = r'(?:估值|(?:滚动)?市盈率|(?<![A-Za-z])PE(?:\s*[(（]TTM[)）])?(?![A-Za-z]))'
+_ANNUAL_VALUATION = re.compile(
+    rf'{_TRAILING_YEAR}\s*(?:的|内的?)?\s*(?:历史)?{_PE_METRIC}'
+    rf'|{_PE_METRIC}\s*(?:的?历史分位|的?历史位置|在|的|回看|取)?\s*{_TRAILING_YEAR}', re.I)
+_OTHER_HISTORY_BASIS = re.compile(
+    r'市净率|市销率|股息率|同行|同业|可比公司|DCF|(?<![A-Za-z])(?:PB|PS|PEG)(?![A-Za-z])'
+    r'|(?:静态|动态|预测|预期|远期|前瞻)\s*(?:市盈率|估值|PE)|PE\s*(?:[(（]?(?:FY|Forward|静态|动态))'
+    r'|(?:日度|每日|日频|按日|周频|周度|按周|季度|季频|按季).{0,5}分位'
+    r'|(?:截至|截止|回到|站在)\s*(?:19|20)\d{2}', re.I)
+
+
+def _annual_valuation_requested(text):
+    if _OTHER_HISTORY_BASIS.search(text):
+        return False
+    # Keep the period next to its metric. A price or earnings lookback in
+    # the same question does not specify the basis for a PE comparison.
+    found = False
+    for part in re.split(r'[，,。；;！？!?\n]', text):
+        if not re.search(_PE_METRIC, part, re.I):
+            continue
+        if _LATEST_NEGATED_HEAD.match(part):
+            return False
+        if _ANNUAL_VALUATION.search(part):
+            # Keep an explicitly different valuation horizon with the planner.
+            remainder = _ANNUAL_VALUATION.sub('', part)
+            if re.search(_PE_METRIC, remainder, re.I) and _VALUATION_SPECIFIED_WINDOW.search(remainder):
+                return False
+            found = True
+        elif _VALUATION_SPECIFIED_WINDOW.search(part):
+            return False
+    return found
+
+
+def _anniversary(day):
+    return day.replace(year=day.year - 1, day=min(day.day, monthrange(day.year - 1, day.month)[1]))
+
+
+def _annual_window_start(task, cutoff):
+    """Include the first comparison month's last possible close, even across closures."""
+    from .mainland_schedule import latest_possible_session
+
+    if task.get(VALUATION_HISTORY_POLICY) != VALUATION_HISTORY_VERSION:
+        return _anniversary(cutoff)
+    recent = latest_possible_session(task, cutoff - timedelta(days=29), cutoff) or cutoff
+    first = _anniversary(recent)
+    end = _month_start(first, 1) - timedelta(days=1)
+    # This only sets the request boundary. An actual, positive PE cell is
+    # still required for every month, including months with suspensions.
+    return min(first, latest_possible_session(task, first.replace(day=1), end) or first)
+
+
+def _valuation_clauses(text, codes):
+    """Keep the issuer's multiple separate from index returns and peer results."""
+    from .event_market import stated_index_mentions
+
+    parts = []
+    benchmarks = set()
+    for part in re.split(r'[，,、。；;！？!?\n]', text):
+        indexes = {code for _, code in stated_index_mentions(part) if series_family(code) == '指数'}
+        if indexes and re.search(_PE_METRIC, part, re.I):
+            return '', set()  # The multiple may belong to the benchmark.
+        if indexes and re.search(r'同期|同窗|相对|对照|基准|表现|涨跌|[涨跌]幅|走势|收盘|跑[赢输]', part):
+            benchmarks.update(indexes)
+        if (re.search(r'同行|同业|可比公司', part) and re.search(r'业绩|营收|利润|财报|现金流', part)
+                and not re.search(_PE_METRIC, part, re.I)):
+            continue
+        parts.append(part)
+    return '，'.join(parts), codes - benchmarks
 
 
 def valuation_history_scope(task):
-    """Choose a default same-company benchmark for an actual valuation judgment."""
+    """Use the requested trailing year, or a default benchmark for a valuation judgment."""
     if task.get(VALUATION_HISTORY_POLICY) not in VALUATION_HISTORY_VERSIONS or not (question := _latest_question(task)):
         return None
     from .draft_sources import _unquoted_local_scope, local_scope_text, stated_source_text
@@ -1217,14 +1338,21 @@ def valuation_history_scope(task):
         return None
     # A selected peer, model, period or other valuation basis stays with the
     # user's plan. The default history must not silently substitute for it.
+    codes = set(declared_security_codes(task))
+    if task[VALUATION_HISTORY_POLICY] == VALUATION_HISTORY_VERSION:
+        text, codes = _valuation_clauses(text, codes)
+    if task.get(DRAFT_SERIES_WINDOW_POLICY) == DRAFT_SERIES_WINDOW_VERSION:
+        text = re.sub(rf'({_TRAILING_YEAR})\s*的?月(?:度|末)(?={_PE_METRIC})', r'\1', text, flags=re.I)
     clauses = [part.strip() for clause in _latest_clauses(text, valuation=True)
                for part in _MARKET_INPUT_BOUNDARY.split(clause) if part.strip()]
-    if (not any(_VALUATION_JUDGMENT.search(clause) and not _LATEST_NEGATED_HEAD.match(clause) for clause in clauses)
+    annual = task[VALUATION_HISTORY_POLICY] in ANNUAL_VALUATION_VERSIONS and _ANNUAL_VALUATION.search(text)
+    if annual and not _annual_valuation_requested(text):
+        return None
+    if not annual and (not any(_VALUATION_JUDGMENT.search(clause) and not _LATEST_NEGATED_HEAD.match(clause) for clause in clauses)
             or _VALUATION_SPECIFIED_BASIS.search(text)
             or any(_VALUATION_SPECIFIED_WINDOW.search(clause)
                    for clause in clauses if _VALUATION_JUDGMENT.search(clause))):
         return None
-    codes = set(declared_security_codes(task))
     if not codes:
         codes = {code for item in identity_candidates(task) if item['business_lookup_authorized']
                  and item['query'] in text for code in item['exact_lookup_codes']}
@@ -1233,12 +1361,311 @@ def valuation_history_scope(task):
     code, = codes
     if series_family(code) != '个股':
         return None
-    return dict(code=code, question_id=question['id'], cutoff=stated_latest_cutoff(task, code, PE_TTM_INDICATOR))
+    scope = dict(code=code, question_id=question['id'], cutoff=stated_latest_cutoff(task, code, PE_TTM_INDICATOR))
+    if annual:
+        scope['start'] = _annual_window_start(task, date.fromisoformat(scope['cutoff'])).isoformat()
+    return scope
+
+
+def direct_annual_valuation(task, scope):
+    """Only a standalone history lookup can bypass planning and writing."""
+    if not scope.get('start') or task.get('materials') or task.get('pending_materials'):
+        return False
+    question = task['question'].replace(scope['code'], '')
+    rest, count = _ANNUAL_VALUATION.subn('', question)
+    return count == 1 and bool(re.fullmatch(
+        r'(?:\s|[，,。?？]|请问|请|仅|只|查询|查一下|查|核对|计算|看一下|看看|给我|用|iFinD|的|中|'
+        r'历史|当前|最新|分位数?|位置|处于|是|多少|什么水平|如何|高低|在哪|生成报告)*', rest, re.I))
 
 
 def _month_start(day, offset=0):
     year, month = divmod(day.year*12 + day.month - 1 + offset, 12)
     return date(year, month + 1, 1)
+
+
+# Named groups use the registered field names so parsing, batching and
+# presentation cannot silently switch the basis of a requested multiple.
+_STOCK_METRIC = re.compile(
+    r'(?P<ths_pe_ttm_stock>滚动市盈率|(?:市盈率|PE)(?:[(（]TTM[)）])?)|'
+    r'(?P<ths_pb_mrq_stock>(?:市净率|PB)(?:[(（]MRQ[)）])?)|'
+    r'(?P<ths_dividend_yield_ttm_ex_sd_stock>股息率(?:[(（]TTM[)）])?)|'
+    r'(?P<ths_market_value_stock>总市值)|(?P<ths_total_shares_stock>总股本)|'
+    r'(?P<ths_turnover_ratio_stock>换手率)', re.I)
+_QUOTE_FIELDS = ('close', 'volume', 'amount')
+_DAILY_STOCK_METRIC = re.compile(
+    _STOCK_METRIC.pattern +
+    r'|(?P<price_volume>(?:日线)?量价)|(?P<close>收盘价?|股价|价格走势)'
+    r'|(?P<volume>成交量)|(?P<amount>成交金额|成交额)', re.I)
+_METRIC_JOIN = re.compile(r'(?:[、，,]?(?:以及|及|和|与)|[、，,])')
+_PANEL_EXCLUSION = re.compile(r'(?:不(?:要|用|必|需要|再)?|禁止|无需|别|排除)(?:查(?:询|看)?|取|看|比较|核对)?')
+_PANEL_RESTRICTED_BASIS = re.compile(
+    r'截至|截止|回到|站在|盘中|实时|预测|静态|动态|远期|预期|同业|同行|可比公司|按周|按月|月均'
+    r'|(?:仅|只|限)(?:限|看|用|使用|按|依据|选用)?(?:财报|公告|年报|原件|季报|财务报告|交易所|公司披露)')
+_PANEL_READOUT = re.compile(r'(?:请|请问|帮我|查询|查一下|查|看看|看一下|核对|给我|列出|显示|获取|取|仅|只|用|使用|iFinD|的)*', re.I)
+_PANEL_REQUEST = 'draft_stock_panel_'
+
+
+def _stock_metric_list(text, start, pattern):
+    fields = []
+    end = start
+    while match := pattern.match(text, start):
+        end = match.end()
+        if re.match(r'[A-Za-z0-9_（(]|预测|静态|动态|不(?:要|用|必|查|取|看)|除外', text[end:]):
+            return (), end
+        if match.lastgroup == 'price_volume':
+            fields.extend(('close', 'volume'))
+        else:
+            fields.append(match.lastgroup)
+        separator = _METRIC_JOIN.match(text, end)
+        if not separator:
+            break
+        start = separator.end()
+    return tuple(dict.fromkeys(fields)), end
+
+
+def _metric_period(task, code, when, fields):
+    from .event_market import _trend_bounds
+    from .mainland_schedule import latest_possible_session, scheduled_sessions
+
+    if when[0] == '最新':
+        last = date.fromisoformat(stated_latest_cutoff(task, code, fields[0]))
+        first = last - timedelta(days=29)
+        if any(field in _QUOTE_FIELDS for field in fields):
+            day = latest_possible_session(task, first, last)
+            return (day, day) if day else None
+        return first, last
+    bounds = _trend_bounds(task, when[0], hong_kong=False, anchor_mainland_session=True)
+    if not bounds:
+        return None
+    first, last = map(date.fromisoformat, bounds[:2])
+    if bounds[2]:
+        sessions = scheduled_sessions(task, first, last)
+        if not sessions or len(sessions) < bounds[2]:
+            return None
+        first = sessions[-bounds[2]]
+    elif when['unit'] in ('天', '日'):
+        first += timedelta(days=1)
+    return first, last
+
+
+def _stock_metric_windows(task, text, code):
+    """Bind a contiguous field list before splitting it between the two iFinD endpoints."""
+    from .event_market import _TRAILING_TREND
+    from .market_calendar import _DAILY_LIQUIDITY_BASIS, _OTHER_QUOTE_BASIS
+
+    joint = task.get(DRAFT_SERIES_WINDOW_POLICY) == DRAFT_SERIES_WINDOW_VERSION
+    pattern = _DAILY_STOCK_METRIC if joint else _STOCK_METRIC
+    excluded = set()
+    for negation in _PANEL_EXCLUSION.finditer(text):
+        excluded.update(_stock_metric_list(text, negation.end(), pattern)[0])
+    windows = []
+    for when in [*_TRAILING_TREND.finditer(text), *re.finditer('最新', text)]:
+        start = when.end() + len(re.match(r'(?:的|内的?)?(?:每日|日度|逐日|历史)?', text[when.end():])[0])
+        fields, end = _stock_metric_list(text, start, pattern)
+        if not set(fields).difference(_QUOTE_FIELDS) or text[end:].startswith(('或', '任选', '二选一')):
+            continue
+        before = re.split(r'[，,。；;、！？!?]', text[:when.start()])[-1]
+        if joint:
+            before = re.sub(r'(?:对比|比较)(?=[^，。]*' + re.escape(code) + ')', '', before, flags=re.I)
+        if (_PANEL_EXCLUSION.search(before) or re.search(r'指数|ETF|沪深300|中证|行业|板块|基金|基准', before, re.I)
+                or re.search(r'(?:同(?:期|窗)|相对|对比|比较).{0,10}$', before)):
+            return []
+        fields = tuple(field for field in fields if field not in excluded)
+        if not fields:
+            continue
+        if set(fields).intersection(_QUOTE_FIELDS) and (
+                _OTHER_QUOTE_BASIS.search(text) or _DAILY_LIQUIDITY_BASIS.search(text)
+                or not code.endswith(('.SH', '.SZ'))):
+            return []
+        if not (period := _metric_period(task, code, when, fields)):
+            return []
+        windows.append((when, fields, end, period))
+    return windows
+
+
+def joint_quote_periods(task, text, code):
+    """Safe during security declaration. Do not recursively resolve declared codes here."""
+    if (task.get(DRAFT_SERIES_WINDOW_POLICY) != DRAFT_SERIES_WINDOW_VERSION or not _STOCK_METRIC.search(text)
+            or _PANEL_RESTRICTED_BASIS.search(text) or not _latest_question(task)):
+        return {}
+    periods = {}
+    for when, fields, _, period in _stock_metric_windows(task, text, code):
+        if when[0] == '最新' or re.fullmatch(_LATEST_SESSION, when[0]):
+            continue
+        for field in fields:
+            if field in _QUOTE_FIELDS:
+                periods[field] = min(period, periods.get(field, period))
+    return periods
+
+
+def stock_panel_scope(task):
+    """Keep quote fields and valuation fields on their own registered data contracts."""
+    if (task.get(DRAFT_SERIES_WINDOW_POLICY) not in (2, DRAFT_SERIES_WINDOW_VERSION)
+            or not _STOCK_METRIC.search(task.get('question', '')) or not (question := _latest_question(task))):
+        return None
+    from .draft_sources import _unquoted_local_scope, stated_access_restricted, stated_source_text
+    from .evidence import declared_security_codes
+    from .subject_scope import scope_question, subject_allowed
+
+    original = task['question']
+    text = re.sub(r'\s+', '', _unquoted_local_scope(stated_source_text(task, scope_question(task))))
+    if stated_access_restricted(task, original, scoped_market=True) or _PANEL_RESTRICTED_BASIS.search(text):
+        return None
+    _, codes = _valuation_clauses(text, set(declared_security_codes(task)))
+    if len(codes) != 1:
+        return None
+    code, = codes
+    if series_family(code) != '个股' or code not in text.upper() or not subject_allowed(task, code):
+        return None
+    windows = _stock_metric_windows(task, text, code)
+    if not windows:
+        return None
+    when, fields, end, (first, last) = windows[0]
+    latest = when[0] == '最新' or bool(task.get(DRAFT_SERIES_WINDOW_POLICY) == DRAFT_SERIES_WINDOW_VERSION
+                                     and re.fullmatch(_LATEST_SESSION, when[0]))
+    starts = {}
+    for _, names, _, (begin, stop) in windows:
+        if stop != last:
+            return None
+        for field in names:
+            starts[field] = min(begin, starts.get(field, begin))
+    quotes = [field for field in starts if field in _QUOTE_FIELDS]
+    if len(quotes) == len(starts):
+        return None  # A quote-only lookup belongs to the daily market path.
+    if len(windows) > 1 and (not quotes or any(item[0][0] == '最新' for item in windows)):
+        return None
+    # Keep single annual PE and exact latest PE/PB on their specialised paths.
+    if latest:
+        direct = stated_direct_latest_scopes(task) or stated_mixed_latest_scopes(task)
+        served = {read['indicator'] for read in direct if code in read.get('codes', ())}
+        if (set(fields) <= LATEST_VALUATION_FIELDS and direct) or (quotes and set(fields) <= served):
+            return None
+    elif (len(windows) == 1 and fields == (PE_TTM_INDICATOR,) and re.fullmatch(_TRAILING_YEAR, when[0])
+          and valuation_history_scope(task)):
+        return None
+    prefix = text[:when.start()].upper().replace(code, '')
+    suffix = text[end:]
+    literal = bool(len(windows) == 1 and not task.get('materials') and not task.get('pending_materials')
+                   and _PANEL_READOUT.fullmatch(prefix) and (not suffix or _LATEST_QUERY_TAIL.fullmatch(suffix)))
+    first = min(starts.values())
+    scope = dict(code=code, question_id=question['id'], start=first.isoformat(), cutoff=last.isoformat(),
+                 fields=[field for field in starts if field not in quotes], latest=latest, literal=literal)
+    if quotes:
+        scope['quote_fields'] = quotes
+    if len(set(starts.values())) > 1:
+        scope['field_starts'] = {field: day.isoformat() for field, day in starts.items()}
+    return scope
+
+
+def stock_panel_requests(task, scope):
+    """Share a call only for identical gaps. Keep different fields' coverage separate."""
+    from .economic_sources import unqueried_date_windows
+
+    if not scope or scope != stock_panel_scope(task):
+        return []
+    ledger = task['ledger']
+    remaining = ledger['limits']['data_requests'] - ledger['used']['data_requests']
+    if remaining <= 0:
+        return []
+    last = date.fromisoformat(scope['cutoff'])
+    groups = {}
+    for field in scope['fields']:
+        first = date.fromisoformat(scope.get('field_starts', {}).get(field, scope['start']))
+        covered = sorted(_queried_series_windows(task, scope, field))
+        for a, b in unqueried_date_windows(first, last, covered):
+            if remaining == 1:
+                a = max(a, b - timedelta(days=MAX_SERIES_WINDOW_DAYS-1))
+            for span in _series_slices(a, b):
+                groups.setdefault(span, []).append(field)
+    ordered = sorted(groups, key=lambda span: (span[1], len(groups[span]), span[0]), reverse=True)
+    return [_stock_series_request(task, scope, a, b, groups[a, b]) for a, b in ordered[:remaining]]
+
+
+def stock_panel_basis(row):
+    """An exchange supplement and iFinD's unadjusted RMB close have the same economic unit."""
+    from .mainland_quotes import window_close_unit
+
+    if unit := window_close_unit(row):
+        return unit, 'unadjusted_close'
+    return row['unit'], row.get('series_basis')
+
+
+def stock_panel_rows(task, scope, facts):
+    """Only the requested stock, registered units of observation and in-window originals."""
+    from .draft_sources import _sequence_day
+    from .evidence import IFIND_QUOTE_FUNCTION, current_query_reference, current_snapshot_reference
+    from .mainland_quotes import STOCK_DAILY
+
+    permitted = set()
+    quotes = scope.get('quote_fields', ())
+    for record in task.get('source_records', ()):
+        if scope['question_id'] not in record.get('question_ids', ()):
+            continue
+        if (record.get('source'), record.get('operation')) == ('official', STOCK_DAILY):
+            if 'close' in quotes and current_query_reference(task, record):
+                permitted.add((record['id'], 'close'))
+            continue
+        if record.get('source') != 'ifind':
+            continue
+        params = record.get('parameters') or {}
+        if scope['code'] not in params.get('codes', '').split(','):
+            continue
+        if quotes and record.get('operation') == 'cmd_history_quotation':
+            if params.get('functionpara') == IFIND_QUOTE_FUNCTION and current_snapshot_reference(task, record):
+                for field in params['indicators'].split(','):
+                    if field in quotes:
+                        permitted.add((record['id'], field))
+            continue
+        if (record.get('operation') != 'date_sequence' or not current_query_reference(task, record)
+                or params.get('functionpara') != series_settings(task, scope['code'])):
+            continue
+        for field in scope['fields']:
+            if dict(indicator=field, indiparams=SERIES_FAMILIES['个股'][field]) in params['indipara']:
+                permitted.add((record['id'], field))
+    result = {field: {} for field in (*quotes, *scope['fields'])}
+    for row in facts:
+        if (row.get('code') != scope['code'] or (row.get('artifact_id'), row['field']) not in permitted
+                or row.get('previous_close_for') or type(row.get('value')) not in (float, int)
+                or not math.isfinite(row['value'])):
+            continue
+        day = _sequence_day(row['period'])
+        start = scope.get('field_starts', {}).get(row['field'], scope['start'])
+        if day and start <= day.isoformat() <= scope['cutoff']:
+            result[row['field']].setdefault(day, []).append(row)
+
+    def basis(cell):
+        value = cell['value'] if cell['field'] == 'close' else cell.get('raw_value', cell['value'])
+        return value, stock_panel_basis(cell)
+
+    return {field: [cells[0] for _, cells in sorted(days.items()) if len({basis(cell) for cell in cells}) == 1]
+            for field, days in result.items()}
+
+
+def _queried_series_windows(task, scope, indicator):
+    """Avoid re-querying an interval. Only original cells can satisfy the analysis."""
+    from .evidence import current_query_reference
+
+    code = scope['code']
+    settings = series_settings(task, code)
+    field = dict(indicator=indicator, indiparams=SERIES_FAMILIES['个股'][indicator])
+    binding = dict(task_id=task['id'], research_version=task['version'], input_hash=task.get('input_hash'))
+    originals = (record for record in task.get('source_records', ())
+                 if record.get('operation') == 'date_sequence' and current_query_reference(task, record)
+                 and not latest_observation_selected(task, record))
+    failures = (row.get('encoded') or {} for row in task.get('draft_source_attempts', ())
+                if row.get('binding') == binding and row.get('batch') == task['batch']
+                and row.get('status') == '未取得')
+    for requests in (originals, failures):
+        for request in requests:
+            params = request.get('parameters') or {}
+            if ((request.get('source'), request.get('operation')) != ('ifind', 'date_sequence')
+                    or scope['question_id'] not in request.get('question_ids', ()) or request.get('observation_scope')
+                    or code not in params.get('codes', '').split(',') or params.get('functionpara') != settings
+                    or field not in params.get('indipara', ())):
+                continue
+            first, last = (date.fromisoformat(params[key]) for key in ('startdate', 'enddate'))
+            if 0 <= (last-first).days < MAX_SERIES_WINDOW_DAYS:
+                yield first, last
 
 
 def valuation_history_requests(task, scope):
@@ -1248,6 +1675,21 @@ def valuation_history_requests(task, scope):
     if stated_access_restricted(task, task['question'], scoped_market=True):
         return []
     end = date.fromisoformat(scope['cutoff'])
+    if 'start' in scope:
+        from .economic_sources import unqueried_date_windows
+
+        if scope != valuation_history_scope(task):
+            return []
+        ledger = task['ledger']
+        remaining = ledger['limits']['data_requests'] - ledger['used']['data_requests']
+        covered = sorted(_queried_series_windows(task, scope, PE_TTM_INDICATOR))
+        missing = unqueried_date_windows(date.fromisoformat(scope['start']), end, covered)
+        spans = [span for first, last in reversed(missing) for span in _series_slices(first, last)]
+        # A single remaining call may fetch the latest year less its anniversary.
+        # A partial return does not establish a complete comparison sample.
+        if remaining == 1 and len(missing) == 1 and len(spans) > 1:
+            spans = [(end - timedelta(days=MAX_SERIES_WINDOW_DAYS-1), end)]
+        return [_valuation_history_request(task, scope, first, last) for first, last in spans[:max(0, remaining)]]
     recent_start = end-timedelta(days=MAX_SERIES_WINDOW_DAYS-1)
     history_start = _month_start(end, -VALUATION_HISTORY_MONTHS-1)
     return [_valuation_history_request(task, scope, start, stop) for start, stop in (
@@ -1255,14 +1697,20 @@ def valuation_history_requests(task, scope):
 
 
 def _valuation_history_request(task, scope, start, end):
+    return _stock_series_request(task, scope, start, end, [PE_TTM_INDICATOR], valuation=True)
+
+
+def _stock_series_request(task, scope, start, end, fields, *, valuation=False):
     code = scope['code']
     params = dict(codes=code, functionpara=series_settings(task, code),
-                  indipara=[dict(indicator=PE_TTM_INDICATOR, indiparams=SERIES_FAMILIES['个股'][PE_TTM_INDICATOR][:])],
+                  indipara=[dict(indicator=field, indiparams=SERIES_FAMILIES['个股'][field][:]) for field in fields],
                   startdate=start.isoformat(), enddate=end.isoformat())
     questions = [scope['question_id']]
-    return dict(id=VALUATION_HISTORY_REQUEST_PREFIX+fingerprint((questions, params))[:24],
-                source='ifind', operation='date_sequence', parameters=params, question_ids=questions,
-                selection_reason='取得同一标的历史PE(TTM)，比较当前读数在历史样本中的位置。')
+    prefix = VALUATION_HISTORY_REQUEST_PREFIX if valuation else _PANEL_REQUEST
+    reason = ('取得同一标的历史PE(TTM)，比较当前读数在历史样本中的位置。' if valuation else
+              '核对' + code + '的' + '、'.join(SERIES_LABELS[field] for field in fields) + '。')
+    return dict(id=prefix+fingerprint((questions, params))[:24], source='ifind', operation='date_sequence',
+                parameters=params, question_ids=questions, selection_reason=reason)
 
 
 def _positive_valuation_cell(rows):
@@ -1281,7 +1729,9 @@ def _valuation_history_cells(task, scope, facts, records):
     if series_family(code) != '个股' or scope['cutoff'] != stated_latest_cutoff(task, code, PE_TTM_INDICATOR):
         return None
     cutoff = date.fromisoformat(scope['cutoff'])
-    first = _month_start(cutoff, -VALUATION_HISTORY_MONTHS-1)
+    if 'start' in scope and scope['start'] != _annual_window_start(task, cutoff).isoformat():
+        return None
+    first = date.fromisoformat(scope['start']) if 'start' in scope else _month_start(cutoff, -VALUATION_HISTORY_MONTHS-1)
     permitted = {ident for ident, record in records.items()
                  if (record.get('source'), record.get('operation')) == ('ifind', 'date_sequence')
                  and scope['question_id'] in record.get('question_ids', ())
@@ -1308,23 +1758,32 @@ def _valuation_history_cells(task, scope, facts, records):
                      for offset in range(-VALUATION_HISTORY_MONTHS, 0)}
 
 
-def valuation_history_sample(task, scope, facts, records):
-    """Select one positive observation per prior month, using original, owned cells."""
+def valuation_history_panel(task, scope, facts, records):
+    """Keep month slots, including missing or incomparable month-end readings."""
     if not (cells := _valuation_history_cells(task, scope, facts, records)):
         return None
     current, months = cells
-    history = [_positive_valuation_cell(rows) for rows in months.values()]
-    if any(row is None or row['unit'] != current['unit'] or row.get('series_basis') != current.get('series_basis')
-           for row in history):
+    def comparable(rows):
+        row = _positive_valuation_cell(rows)
+        if row and row['unit'] == current['unit'] and row.get('series_basis') == current.get('series_basis'):
+            return row
         return None
-    return current, history
+    return current, [comparable(rows) for rows in months.values()]
+
+
+def valuation_history_sample(task, scope, facts, records):
+    """Only complete panels can enter the registered percentile calculation."""
+    panel = valuation_history_panel(task, scope, facts, records)
+    if not panel or not all(panel[1]):
+        return None
+    return panel
 
 
 def valuation_history_followup(task, scope, facts, records):
     """Fill the span actually missing from a short response, once and from iFinD."""
     from .draft_sources import stated_access_restricted
 
-    if (stated_access_restricted(task, task['question'], scoped_market=True)
+    if ('start' in scope or stated_access_restricted(task, task['question'], scoped_market=True)
             or not (cells := _valuation_history_cells(task, scope, facts, records))):
         return None
     missing = [month for month, rows in cells[1].items() if not rows]
@@ -1338,6 +1797,30 @@ def valuation_history_followup(task, scope, facts, records):
 
 def valuation_attribution_enabled(task):
     return task.get(VALUATION_ATTRIBUTION_POLICY) == VALUATION_ATTRIBUTION_VERSION
+
+
+def valuation_analysis_scope(task):
+    """Decompose the requested close/PE interval without ordering a separate PE benchmark."""
+    history = valuation_history_scope(task)
+    if (task.get(DRAFT_SERIES_WINDOW_POLICY) != DRAFT_SERIES_WINDOW_VERSION
+            or not valuation_attribution_enabled(task)):
+        return history
+    panel = stock_panel_scope(task)
+    if (not panel or panel['literal'] or panel['latest'] or 'close' not in panel.get('quote_fields', ())
+            or PE_TTM_INDICATOR not in panel['fields']):
+        return history
+    from .mainland_schedule import scheduled_sessions
+
+    starts = panel.get('field_starts', {})
+    start = starts.get('close', panel['start'])
+    if start != starts.get(PE_TTM_INDICATOR, panel['start']):
+        return history
+    days = scheduled_sessions(task, date.fromisoformat(start), date.fromisoformat(panel['cutoff']))
+    if not days or len(days) < 2:
+        return history
+    binding = history or dict(code=panel['code'], question_id=panel['question_id'], cutoff=panel['cutoff'],
+                              attribution_only=True)
+    return dict(binding, driver_window=[days[0].isoformat(), days[-1].isoformat()])
 
 
 def _valuation_recent_window(scope):
@@ -1372,8 +1855,10 @@ def valuation_attribution_points(task, scope, facts, records):
     from .evidence import IFIND_QUOTE_FUNCTION, current_query_reference, current_snapshot_reference
 
     code = scope['code']
-    first, cutoff = _valuation_recent_window(scope)
-    if scope['cutoff'] != stated_latest_cutoff(task, code, PE_TTM_INDICATOR):
+    window = scope.get('driver_window')
+    first, cutoff = window or _valuation_recent_window(scope)
+    as_of = stated_latest_cutoff(task, code, PE_TTM_INDICATOR)
+    if (not window and scope['cutoff'] != as_of) or (window and not first < cutoff <= as_of):
         return None
     sources = {}
     for ident, record in records.items():
@@ -1384,8 +1869,9 @@ def valuation_attribution_points(task, scope, facts, records):
         if not isinstance(codes, str) or code not in codes.split(','):
             continue
         if record.get('operation') == 'cmd_history_quotation':
-            if (params.get('functionpara') == IFIND_QUOTE_FUNCTION and params.get('enddate') == cutoff
-                    and isinstance(params.get('startdate'), str) and params['startdate'] <= first
+            if (params.get('functionpara') == IFIND_QUOTE_FUNCTION
+                    and (cutoff <= params.get('enddate', '') <= as_of if window else params.get('enddate') == cutoff)
+                    and isinstance(params.get('startdate'), str) and (window or params['startdate'] <= first)
                     and current_snapshot_reference(task, record) and not latest_observation_selected(task, record)):
                 sources[ident] = 'close'
         elif (record.get('operation') == 'date_sequence' and params.get('functionpara') == series_settings(task, code)
@@ -1405,12 +1891,15 @@ def valuation_attribution_points(task, scope, facts, records):
     if len(closes) < 2 or not valuations or max(closes) != max(valuations):
         return None
     start, end = min(closes), max(closes)
+    if window and (start.isoformat() != first or end.isoformat() != cutoff):
+        return None
 
     def comparable_pair(rows):
         pair = []
         for day in (start, end):
             readings = rows.get(day, ())
-            if not readings or len({(r['value'], r['unit'], r.get('series_basis')) for r in readings}) != 1:
+            if (not readings or window and any(not r.get('unit_reference') for r in readings)
+                    or len({(r['value'], r['unit'], r.get('series_basis')) for r in readings}) != 1):
                 return None
             pair.append(readings[0])
         left, right = pair
@@ -1424,11 +1913,13 @@ def valuation_attribution_points(task, scope, facts, records):
     return [*price, *multiples] if price and multiples else None
 
 
-def valuation_history_writing_rows(record, rows):
+def valuation_history_writing_rows(record, rows, history_refs=None):
     """Keep daily source cells in the workpaper and send monthly reads for automatic history."""
     needs = record.get('data_need_ids', ())
     if not needs or not all(ident.startswith(VALUATION_HISTORY_REQUEST_PREFIX) for ident in needs):
         return rows
+    if history_refs is not None:
+        return [row for row in rows if row['id'] in history_refs]
     from .draft_sources import _sequence_day
 
     by_month = {}
@@ -1531,7 +2022,7 @@ def _stated_observation_field(need):
 
 
 def _stated_metric_scope(task, field, codes, *, exact_session=False):
-    from .evidence import identity_candidates
+    from .stock_names import market_candidates
     from .subject_scope import subject_key
 
     requested = {subject_key(code) for code in codes.split(',')}
@@ -1542,13 +2033,9 @@ def _stated_metric_scope(task, field, codes, *, exact_session=False):
             continue
         candidates = {subject_key(code) for code in scope.get('codes', ())}
         if scope.get('name'):
-            rows = [row for row in identity_candidates(task)
-                    if row['query'] == scope['name'] and row['business_lookup_authorized']]
-            market = scope.get('market')
-            offered = {code for row in rows for code in row['codes']
-                       if market is None or code.endswith(('.SH', '.SZ') if market == 'A股' else '.HK')}
-            if len(offered) == 1:
-                candidates.update(subject_key(code) for row in rows for code in offered.intersection(row['exact_lookup_codes']))
+            _, _, selected = market_candidates(task, scope['name'], scope.get('market'))
+            if selected:
+                candidates.add(subject_key(selected))
         if requested <= candidates:
             return scope
     return None

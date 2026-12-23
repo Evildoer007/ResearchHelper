@@ -35,7 +35,10 @@ def _table(columns, rows):
     return dict(columns=columns, rows=rows)
 
 
-def _trend_table(labels, series, unit):
+def _trend_table(labels, series, unit, price_readings=None):
+    def shown(value):
+        return (price_readings or {}).get(value) or _shown(value)
+
     rows=[]
     for item in series:
         actual=[(index,value) for index,value in enumerate(item['values']) if _number(value)]
@@ -43,10 +46,27 @@ def _trend_table(labels, series, unit):
             continue
         low=min(value for _,value in actual);high=max(value for _,value in actual)
         rows.append(dict(label=item.get('name') or '观测值', cells=[
-            _shown(item['values'][0]), _shown(item['values'][-1]), _shown(low)+'至'+_shown(high)],
+            shown(item['values'][0]), shown(item['values'][-1]), shown(low)+'至'+shown(high)],
             values=[actual[0][1],actual[-1][1],low,high],
             observed_dates=[labels[actual[0][0]],labels[actual[-1][0]]]))
     return _table(['序列',str(labels[0]),str(labels[-1]),'区间'+unit],rows)
+
+
+def _series_price_readings(data, refs, facts):
+    """Use original price labels only when every point names its own reading."""
+    from .draft_visuals import cash_price_reading
+
+    values = data.get('values', ())
+    if not values or len(values) != len(refs):
+        return {}
+    readings = {}
+    for value, ref in zip(values, refs, strict=True):
+        row = facts.get(ref, {})
+        if not _number(value) or row.get('value') != value or (label := cash_price_reading(row)) is None:
+            return {}
+        if readings.setdefault(value, label) != label:
+            return {}
+    return readings
 
 
 def _raw(spec):
@@ -97,7 +117,10 @@ def _select(content,spec):
         labels=data['labels'];series=data.get('series',[dict(name=data.get('name',''),values=data.get('values',[]))])
         if not labels or any(len(row['values'])!=len(labels) for row in series):
             return spec
-        ledger=_trend_table(labels,series,unit);reason='actual_time_series'
+        quote_labels = _series_price_readings(data, refs, facts) if scheme == 'line' else {}
+        if quote_labels:
+            data['priceLabels'] = [quote_labels[value] for value in data['values']]
+        ledger=_trend_table(labels,series,unit,quote_labels);reason='actual_time_series'
         # Endpoints are not an observed path, even if a date looks plausible.
         if scheme=='line' and len(labels)<3:
             scheme='lollipop';reason='sparse_observations'

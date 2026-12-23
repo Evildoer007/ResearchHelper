@@ -208,6 +208,10 @@ def test_strategy_count_respects_a_preference_without_creating_arguments():
     assert requested_strategy_count('分析比亚迪，形成3条有数据支撑的投资逻辑') == 3
     assert requested_strategy_count('策略逻辑数量设为两条') == 2
     assert requested_strategy_count('给出4条相互独立的策略逻辑，生成报告') == 4
+    assert requested_strategy_count('研究价格走势，要求一条策略逻辑。') == 1
+    assert requested_strategy_count('要求给出两条投资逻辑') == 2
+    assert requested_strategy_count('不要求两条策略逻辑') is None
+    assert requested_strategy_count('要求两条策略逻辑，生成三条投资逻辑') is None
     assert requested_strategy_count('参考策略逻辑二，补充证据') is None
     assert requested_strategy_count('不要写三条策略逻辑') is None
     for preference, expected in (('只写2条策略逻辑', 2), ('生成50条策略逻辑', 3)):

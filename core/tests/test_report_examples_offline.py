@@ -33,7 +33,9 @@ class ReportExampleTests(unittest.TestCase):
                 main=tree.find('.//main')
                 self.assertIsNotNone(main)
                 figures=main.xpath('.//*[contains(concat(" ",normalize-space(@class)," ")," example-chart ")]')
-                self.assertEqual(len(figures),len(example_figures(key,self.catalog[key])))
+                expected = [figure for figure in example_figures(key,self.catalog[key])
+                            if figure.get('presentation') != 'readings']
+                self.assertEqual(len(figures),len(expected))
                 self.assertTrue(all(node.get('role')=='img' and node.get('aria-label') for node in figures))
                 self.assertIn('echarts.init',reading)
                 self.assertIn('历史案例，非实时研究',main.text_content())
@@ -42,6 +44,17 @@ class ReportExampleTests(unittest.TestCase):
                 self.assertTrue(main.xpath('.//a[@href="#history-source"]'))
                 self.assertFalse(main.xpath('.//*[@id="report-inspector"]'))
                 self.assertEqual(len(tree.xpath('//dialog[@id="report-inspector"]')),1)
+
+    def test_ai_revenue_keeps_two_disclosed_estimates_beside_their_argument(self):
+        tree = html.document_fromstring(render_example('semi', ROOT))
+        figure, = tree.xpath('//main//*[@data-argument="0"]//figure[.//a[@href="#example-data-1"]]')
+        self.assertEqual(figure.find('figcaption').text_content(), '2026E模型公司收入')
+        self.assertEqual([paragraph.text_content() for paragraph in figure.findall('.//p')],
+                         ['OpenAI30十亿美元', 'Anthropic9十亿美元'])
+        self.assertFalse(figure.xpath('.//*[@role="img"]|.//table'))
+        rows = tree.xpath('//*[@id="example-data-1"]//tbody/tr')
+        self.assertEqual([[cell.text_content() for cell in row] for row in rows],
+                         [['OpenAI', '30'], ['Anthropic', '9']])
 
     def test_directory_targets_are_unique_and_outside_customer_paper(self):
         for key, item in self.catalog.items():

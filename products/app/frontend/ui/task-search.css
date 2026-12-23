@@ -1,10 +1,33 @@
-/* Shared search styles are in theme-overrides.css. */
-.task-search-dialog{box-sizing:border-box;overscroll-behavior:contain}
-.task-search-dialog>p[role=status]{font-size:14px;margin:12px 0 0}
-.task-search-dialog :is(input,button):focus-visible{outline:2px solid var(--ink);outline-offset:2px}
-html[data-browser-scale] .task-search-dialog{width:min(540px,calc(var(--rh-viewport-width) - 40px));max-height:calc(var(--rh-viewport-height) * .7)}
-.task-rail .rail-section-label:has(.rail-task-search){display:flex;align-items:center;justify-content:space-between;gap:8px}
-@media(max-width:700px),(pointer:coarse){
-  .task-search-dialog :is(input,button){min-height:44px}
-  .task-rail .rail-task-search{width:44px;height:44px;flex:none}
+/* WebKit can omit backdrop blur while compositing a dialog over report text. */
+.task-search-dialog {
+  box-sizing: border-box;
+  background: var(--color-surface);
+  backdrop-filter: none;
+  overscroll-behavior: contain;
+}
+.task-search-dialog[open] { display: flex; flex-direction: column; }
+.task-search-dialog header { flex: none; }
+.task-search-dialog input,
+.task-search-dialog > div button:is(:hover, :focus-visible) { background: var(--color-ground); }
+.task-search-dialog > div {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.task-search-dialog > p[role=status] { flex: none; font-size: 14px; margin: 12px 0 0; }
+.task-search-dialog :is(input, button):focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.task-search-dialog > div button:focus-visible { outline-offset: -2px; }
+html[data-browser-scale] .task-search-dialog {
+  width: min(540px, calc(var(--rh-viewport-width) - 40px));
+  max-height: calc(var(--rh-viewport-height) * .7);
+}
+.task-rail .rail-section-label:has(.rail-task-search) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+@media (max-width: 700px), (pointer: coarse) {
+  .task-search-dialog :is(input, button) { min-height: 44px; }
+  .task-rail .rail-task-search { width: 44px; height: 44px; flex: none; }
 }

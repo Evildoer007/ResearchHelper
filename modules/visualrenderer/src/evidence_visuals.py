@@ -39,6 +39,36 @@ def etf_turnover_figure(calculations):
                 calculation_refs=[row['id'] for row in ratios])
 
 
+def stock_activity_figure(calculations):
+    """Show each day's activity relative to the same pre-period used in the text."""
+    from .draft_analysis import ACTIVITY_CHANGE, STOCK_ACTIVITY
+
+    changes = {calc['component']: calc for calc in calculations
+               if calc.get('comparison_kind') == STOCK_ACTIVITY and calc['method'] == ACTIVITY_CHANGE}
+    for field, label in (('volume', '成交量'), ('amount', '成交额')):
+        calc = changes.get(field)
+        if not calc:
+            continue
+        rows, prior = calc['rows'], calc['inputs']['prior']
+        base = sum(float(x) for x in prior) / len(prior)
+        if not isfinite(base) or base <= 0:
+            continue
+        values = [float(row['raw_value']) / base for row in rows]
+        if len(set(values)) < 3 or not plot_values_fit_browser(values):
+            continue
+        dates = [r['period'] for r in rows]
+        refs = calc['data_refs']
+        prior_refs = refs[:len(prior)]
+        name = label + '相对前期日均水平'
+        return dict(name=name, field=field, kind='stock_activity', type='bar', scheme='grouped_bar',
+                    horizontal=False, height=176, unit='倍', context=f'前{len(prior)}个交易日日均{label}为1倍',
+                    data=dict(labels=dates, series=[dict(name=label+'倍数', values=values)],
+                              unit='倍', numberDigits=2, compactDates=True, highlightFrom=len(prior)),
+                    data_refs=refs, calculation_refs=[calc['id']],
+                    point_refs=[list(dict.fromkeys([ref, *prior_refs])) for ref in refs])
+    return None
+
+
 def _sse_week_lines(record, links, cutoff):
     """Read the retained exchange summary only where each cell was cited."""
     from .draft_sources import disclosure_excerpt_hash
@@ -179,6 +209,7 @@ def _window_changes(calculations, original_rows, row_key, cutoff):
     names = {}
     for calculation in calculations:
         if (calculation['method'] != 'raw_percentage_points_v1' or calculation['unit'] != '个百分点'
+                or len(calculation['rows']) != 2
                 or not plot_values_fit_browser(calculation['value'])):
             continue
         before, after = calculation['rows']
@@ -453,14 +484,34 @@ def stock_growth_figure(calculations, facts):
     if by_field.keys() != set(CORE_FIELDS) or len({(row['code'], row['period']) for row in by_field.values()}) != 1:
         return None
     ordered = [by_field[field] for field in CORE_FIELDS]
+    return _growth_bars(ordered, [LABELS[field] for field in CORE_FIELDS],
+                        '营收、利润与经营现金流同比', ordered[0]['period'][:4]+'年上半年')
+
+
+def quarter_pace_figure(calculations, facts):
+    """Compare three quarterly flow rates only. Balance changes have a different denominator."""
+    from .draft_analysis import OPERATING_FLOWS, QUARTER_PACE
+
+    rows = [row for row in calculations if row['method'] == QUARTER_PACE and set(row['data_refs']) <= facts.keys()]
+    by_field = {row['component']: row for row in rows}
+    if (len(rows) != 3 or set(by_field) != set(OPERATING_FLOWS)
+            or len({(row['code'], row['period'], row['inputs']['n']) for row in rows}) != 1):
+        return None
+    n = rows[0]['inputs']['n']
+    basis = ('二季度较一季度', '三季度较上半年季度均值', '四季度较前三季度均值')[n-1]
+    return _growth_bars([by_field[field] for field in OPERATING_FLOWS], ['营业收入', '归母净利润', '经营现金流净额'],
+                        '单季经营表现', rows[0]['window_end'][:4]+'年'+basis)
+
+
+def _growth_bars(ordered, labels, title, context):
     values = [row['value'] for row in ordered]
     if len(set(values)) < 3 or not plot_values_fit_browser(values):
         return None
     point_refs = [row['data_refs'] for row in ordered]
-    return dict(name='营收、利润与经营现金流同比', kind='stock_growth', field='stock_growth', type='bar',
+    return dict(name=title, kind='stock_growth', field='stock_growth', type='bar',
         scheme='diverging_bar' if min(values) < 0 < max(values) else 'ranked_bar', horizontal=True,
-        full_width=True, height=162, unit='%', context=ordered[0]['period'][:4]+'年上半年',
-        data=dict(labels=[LABELS[field] for field in CORE_FIELDS], values=values, unit='%', numberDigits=1),
+        height=162, unit='%', context=context,
+        data=dict(labels=labels, values=values, unit='%', numberDigits=1),
         data_refs=[ref for pair in point_refs for ref in pair], point_refs=point_refs,
         calculation_refs=[row['id'] for row in ordered])
 
@@ -685,6 +736,36 @@ def stock_profit_figure(content, calculations, facts):
                 data=view, data_refs=bridge['data_refs'], point_refs=points,
                 calculation_refs=[row['id'] for row in calculations if row['method'] == 'raw_difference_v1'
                                   and set(row['data_refs']) <= refs])
+
+
+def annual_cash_figure(content, calculations, facts):
+    from .draft_analysis import annual_cash_attribution
+    from .financial_data import UNIT_FACTORS
+    from .stock_quality import CASH, frozen_pairs
+
+    pairs = frozen_pairs(content, facts.values())
+    bridge = annual_cash_attribution(pairs)
+    if not bridge:
+        return None
+    effects = [(name, row) for name, row in bridge['effects'].items() if row['value']]
+    if len(effects) < 3:
+        return None
+    scale = UNIT_FACTORS[bridge['unit'].removeprefix('人民币')] / UNIT_FACTORS['亿元']
+    names = {'客户存款及同业存放款项': '客户及同业存款', '存放央行及同业款项': '存放央行及同业'}
+    steps = [dict(name=names.get(name, name), value=float(row['value'] * scale)) for name, row in effects]
+    first, last = pairs[CASH]
+    points = [[first['id']], *[[point['id'] for field in row['fields'] for point in pairs[field]]
+                               for _, row in effects], [last['id']]]
+    refs = list(dict.fromkeys(ref for point in points for ref in point))
+    ref_set = set(refs)
+    return dict(name='经营现金流净额的变动来源', kind='annual_cash_bridge', field='annual_cash_bridge',
+                scheme='waterfall', type='bar', horizontal=False, full_width=True, unit='亿元', height=170,
+                data=dict(start=float(bridge['prior'] * scale), end=float(bridge['current'] * scale),
+                          startName=first['period'][:4]+'年', endName=last['period'][:4]+'年',
+                          steps=steps, unit='亿元', unitOnAxis=True, numberDigits=1),
+                data_refs=refs, point_refs=points,
+                calculation_refs=[row['id'] for row in calculations if row['method'] == 'raw_difference_v1'
+                                  and set(row['data_refs']) <= ref_set])
 
 
 def segment_revenue_figure(calculations, facts):

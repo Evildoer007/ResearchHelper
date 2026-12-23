@@ -354,7 +354,11 @@ class DraftQuantityPresentationTests(unittest.TestCase):
         row,=tree.xpath('//*[@id="logic-1"]//a[@data-observation-id="D12"]')
         self.assertIn('21.90',row.text_content())
         self.assertNotIn('21.896008878325',row.text_content())
-        self.assertIn('单位仍未明确',row.getparent().text_content());self.assertNotIn('倍',row.text_content())
+        # A no-wrap span may own the comma, but the qualification must follow
+        # the number in the same paragraph, never a separated footnote.
+        paragraph, = row.xpath('ancestor::p[1]')
+        self.assertIn('21.90，单位仍未明确，不换算。', paragraph.text_content())
+        self.assertNotIn('倍', row.text_content())
         target=tree.get_element_by_id(row.get('href')[1:])
         self.assertIn('21.896008878325',target.text_content())
         self.assertIn('原始单位待核对',target.text_content())
@@ -367,6 +371,19 @@ class DraftQuantityPresentationTests(unittest.TestCase):
         self.assertEqual(original.xpath('./td/text()')[-2:], ['21.896008878325','原始单位待核对'])
         self.assertEqual(detailed['document']['dataset'],dataset)
         self.assertEqual(canonical(content),before)
+
+    def test_inspection_pairs_original_value_with_original_unit_in_both_profiles(self):
+        content = self.content()
+        fact = next(row for row in content['draft']['facts'] if row['id'] == 'D12')
+        fact.update(raw_value='0.21896008878325', raw_unit='比值', unit='%')
+        content['content_hash'] = fingerprint({key:value for key,value in content.items() if key!='content_hash'})
+        before = canonical(content)
+        for profile in ('standard', 'detailed'):
+            tree = html.document_fromstring(design(content, ROOT, profile=profile)['html'])
+            panel = tree.get_element_by_id('draft-basis-1')
+            row, = panel.xpath('.//tr[@data-observation-id="D12"]')
+            self.assertEqual(row.xpath('./td/text()')[-2:], ['0.21896008878325', '比值'])
+        self.assertEqual(canonical(content), before)
 
     def test_legacy_report_does_not_adopt_the_new_table_or_date_labels(self):
         from researchhelper.draft_visuals import logic_figure_plan

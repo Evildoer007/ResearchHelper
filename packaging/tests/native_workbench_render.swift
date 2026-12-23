@@ -79,6 +79,32 @@ struct NativeWorkbenchRender {
       label + " never shows a native window",
       !owner.window.isVisible && NSApp.activationPolicy() == .prohibited)
   }
+  static func checkSearch(_ label: String, _ owner: ResearchHelperApp, _ output: URL) throws {
+    owner.searchTasks()
+    let view = owner.webView!
+    try wait { truth("!!document.querySelector('.task-search-dialog[open] [data-id]')", view) }
+    try check(label + " search isolates results from the underlying report", truth("""
+      (() => {
+        const dialog = document.querySelector('.task-search-dialog');
+        const field = dialog.querySelector('input');
+        const frame = dialog.getBoundingClientRect();
+        return document.activeElement === field && getComputedStyle(dialog).backgroundColor.startsWith('rgb(')
+          && getComputedStyle(dialog.querySelector('div')).overflowY === 'auto'
+          && frame.left >= 0 && frame.right <= innerWidth && frame.bottom <= innerHeight
+          && dialog.scrollWidth <= dialog.clientWidth + 1;
+      })()
+      """, view))
+    try capture(label, owner, output)
+    _ = try script("""
+      (() => {
+        const dialog = document.querySelector('.task-search-dialog');
+        dialog.querySelector('.close-control').click();
+        dialog.getAnimations().forEach(animation => animation.finish());
+        return true;
+      })()
+      """, view)
+    try wait { truth("!document.querySelector('dialog[open]')", view) }
+  }
   static func theme(_ name: String, _ owner: ResearchHelperApp) throws {
     owner.openSettings()
     let frame = "document.querySelector('.workspace-settings-dialog iframe')"
@@ -237,6 +263,7 @@ struct NativeWorkbenchRender {
         "chat-1440-" + name + " account Escape restores the trigger",
         truth("\(account)===document.activeElement&&document.querySelector('#account-menu').hidden", owner.webView))
       try capture("chat-1440-" + name, owner, output)
+      try checkSearch("search-1440-" + name, owner, output)
       _ = try script("document.querySelector('[data-mode=desk]').click();document.querySelector('#view-2').click();true", owner.webView)
       try wait { !owner.nativeControls[2].isHidden }
       try check(
@@ -273,15 +300,17 @@ struct NativeWorkbenchRender {
       owner.webView.layoutSubtreeIfNeeded()
       try wait { truth("Math.abs(innerWidth-\(width))<2", owner.webView) }
       if width < 700 {
-        owner.searchTasks()
-        try wait { truth("!document.querySelector('#tasks').inert", owner.webView) }
+        owner.toggleSidebar()
+        try wait { truth("!!document.querySelector('#tasks.visible')", owner.webView) }
       }
       _ = try script("document.querySelector('[data-mode=chat]').click();true", owner.webView)
+      try wait { truth("!document.querySelector('#tasks.visible, dialog[open]')", owner.webView) }
       try layout("chat-\(width)", owner, desk: false)
       try capture("chat-\(width)", owner, output)
       if width < 700 {
-        owner.searchTasks()
-        try wait { truth("!document.querySelector('#tasks').inert", owner.webView) }
+        try checkSearch("search-\(width)", owner, output)
+        owner.toggleSidebar()
+        try wait { truth("!!document.querySelector('#tasks.visible')", owner.webView) }
       }
       _ = try script(
         "document.querySelector('[data-mode=desk]').click();document.querySelector('#view-1').click();true",

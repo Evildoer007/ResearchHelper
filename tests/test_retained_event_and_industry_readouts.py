@@ -33,6 +33,13 @@ SEPTEMBER = '/newsevents/pressreleases/monetary20260916a.htm'
 NOVEMBER = '/newsevents/pressreleases/monetary20261104a.htm'
 FOMC = '核对美联储2026年9月16日FOMC联邦基金目标利率区间，比较前次声明的变化。'
 FOMC_RESEARCH = FOMC + '再分析对港股科技估值的影响，并参考2026年9月17日和2026年9月18日的行情。'
+FOMC_LISTED_RESEARCH = (
+    '研究2026年12月9日FOMC会议对中国平安A股601318.SH和港股02318.HK的影响。'
+    '对照前一次联邦基金目标利率区间，比较议息日2年期、10年期美债收益率和期限利差，'
+    '核对两地首个交易日未复权收盘涨跌幅，分析跨市场差异的机制、反证和后续验证条件。不下载PDF。')
+FOMC_LISTED_READOUT = (
+    '2026年12月9日美联储议息后，核对601318.SH和02318.HK首个当地交易日未复权收盘涨跌幅，'
+    '同时核对议息日2年期和10年期美债收益率与期限利差。')
 INDUSTRY = '核对证券行业2026年半年报营业收入及归母净利润的样本覆盖和完整名单。'
 PMI_MARKET = (
     '研究2026年10月31日国家统计局发布的10月制造业PMI对A股和港股的事件影响，核对官方原文的发布时间、制造业PMI、生产和新订单，'
@@ -336,6 +343,59 @@ def test_cross_market_event_first_close_across_long_holidays(session, release, c
                 assert not event_market.matched_sessions(old[market], rows, task=task)
 
 
+@pytest.mark.parametrize(('code', 'subject', 'market', 'unit', 'days'), [
+    ('000300.SH', '沪深300指数', 'mainland', '点', ('2025-01-27', '2025-02-05')),
+    ('510300.SH', '沪深300ETF510300.SH', 'mainland', '元/份', ('2025-01-27', '2025-02-05')),
+    ('HSI.HI', '恒生指数', 'hong_kong', '点', ('2025-01-28', '2025-02-03')),
+    ('00700.HK', '腾讯控股00700.HK', 'hong_kong_listed', '港元', ('2025-01-28', '2025-02-03')),
+])
+def test_published_event_schedule_resolves_the_actual_cash_sessions(session, code, subject, market, unit, days):
+    from researchhelper import event_market
+    from researchhelper.hkex_quotes import OPERATION as HKEX_CLOSE, available_requests
+    from researchhelper.market_calendar import calendar_market
+
+    task = session.create(f'核对美联储2025年1月29日议息后{subject}首个当地交易日收盘涨跌幅。',
+                          research_mode='current')
+    task['cutoff'] = '2025-02-06T18:00:00+08:00'
+    clock = datetime.fromisoformat('2025-01-30T03:00:00+08:00')
+    with patch.object(event_market, 'policy_release_time', return_value=clock):
+        scope = event_market.market_scopes(task)[market]
+        operation = HKEX_CLOSE if market == 'hong_kong_listed' else 'exchange_close'
+        rows = [dict(code=code, field='close', unit=unit, source='official', artifact_id=code,
+                     source_operation=operation, series_basis='cash', period=day, value=value, raw_value=str(value))
+                for day, value in zip(days, (100, 101), strict=True)]
+        assert event_market.matched_sessions(scope, rows, task=task)[code][:2] == days
+        assert event_market.event_schedule_proof(task, scope, code, *days, [])['notices']
+        assert not event_market.matched_sessions(scope, rows[:1], task=task)
+        older = dict(task, draft_event_reading_version=event_market.HK_LISTED_TREND_VERSION)
+        assert not event_market.matched_sessions(scope, rows, task=older)
+        restricted = dict(task, question=task['question']+'本次只用iFinD。')
+        assert not event_market.matched_sessions(scope, rows, task=restricted)
+
+        anchor = scope['session_day']
+        record = dict(parameters=dict(marketcode=calendar_market(code), startdate=anchor, enddate=days[1]))
+        matching = [(record, {'dates': [days[1]]})]
+        conflict = [(record, {'dates': [anchor, days[1]]})]
+        assert event_market.matched_sessions(scope, rows, task=task, calendars=matching)[code][:2] == days
+        assert not event_market.matched_sessions(scope, rows, task=task, calendars=conflict)
+        if market == 'hong_kong_listed':
+            assert available_requests(task) == [dict(codes=[code], day=day, currency='HKD') for day in days]
+
+
+@pytest.mark.parametrize(('before', 'after', 'expected'), [
+    ('2025-10-28', '2025-10-29', True),
+    ('2025-10-27', '2025-10-29', False),
+    ('2025-10-24', '2025-10-27', True),
+])
+def test_treasury_previous_session_requires_an_observation_on_that_date(before, after, expected):
+    from researchhelper.treasury_rates import requested_previous_session_matches
+
+    question = '核对恒指首日收盘表现。同时核对2年期和10年期美债收益率在议息日较前一交易日的变化及期限利差。'
+    assert requested_previous_session_matches({'question': question}, before, after) is expected
+    cash_only = '核对恒指首日收盘较前一交易日的表现。同时核对2年期美债收益率在议息日较前一公布日的变化。'
+    assert requested_previous_session_matches({'question': cash_only}, before, after)
+
+
 @pytest.mark.parametrize('levels', (False, True))
 def test_holiday_event_reports_local_windows_without_duplicate_quote_summary(tmp_path, levels):
     from researchhelper.market_calendar import MARKETS
@@ -447,7 +507,7 @@ def test_fomc_treasury_curve_reads_both_tenors_on_the_us_date_and_replays_exact_
     from researchhelper.draft_analysis import interpretation_context
     from researchhelper.draft_readout import verified_event_market_answer
     from researchhelper.evidence import validate_source_request
-    from researchhelper.treasury_rates import OPERATION, requested_series, source_url
+    from researchhelper.treasury_rates import OPERATION, TREASURY_FEED, requested_series, source_url
     from researchhelper.draft_visuals import _calculation_dependencies, logic_figure_plan
 
     question = '美联储最近一次议息后，两年期和十年期美债收益率怎么走？结合期限利差写一份研究报告'
@@ -470,6 +530,9 @@ def test_fomc_treasury_curve_reads_both_tenors_on_the_us_date_and_replays_exact_
         sent(event)
         calls.append(parameters)
         assert validate_source_request(task, 'official', OPERATION, parameters) == parameters
+        if parameters.get('feed') == TREASURY_FEED:
+            assert missing_short_yield
+            raise ContractError('该验收场景的两个官方渠道均缺少同窗短端读数')
         with pytest.raises(ContractError):
             validate_source_request(task, 'official', OPERATION, dict(parameters, end='2026-09-17'))
         return dict(url=source_url(parameters), original_text=csv, original_sha256=sha256(csv.encode()).hexdigest())
@@ -496,7 +559,9 @@ def test_fomc_treasury_curve_reads_both_tenors_on_the_us_date_and_replays_exact_
             else:
                 assert direct_readout(task)[0] == 'policy_context'
             result = agent.start(task['id'])
-        assert calls[-1] == dict(series=['DGS2', 'DGS10'], start='2026-09-12', end='2026-09-16')
+        primary = dict(series=['DGS2', 'DGS10'], start='2026-09-12', end='2026-09-16')
+        expected = [primary, dict(primary, feed=TREASURY_FEED)] if missing_short_yield else [primary]
+        assert [call for call in calls if isinstance(call, dict)] == expected
         assert result.get('delivery') and result['ledger']['used']['model_calls'] == (2 if with_model else 0)
         frozen = archive.report(task['id'], 1)['content']
         draft = result['draft_report']
@@ -516,6 +581,12 @@ def test_fomc_treasury_curve_reads_both_tenors_on_the_us_date_and_replays_exact_
         if missing_short_yield:
             assert result['status'] == '部分完成' and deltas == {'DGS10': 6.0}
             assert 'event_market_answer' not in result['questions'][0]
+            for profile in ('standard', 'detailed'):
+                tree = html.document_fromstring(design(frozen, ROOT, profile=profile)['html'])
+                risk = tree.get_element_by_id('risk').text_content()
+                assert '判断2年期美债收益率的议息日变动' in risk
+                assert '期限利差方向须用两个期限' in risk
+                assert '10年期美债收益率' in tree.get_element_by_id('summary').text_content()
             return
         assert result['status'] == '已完成', result.get('gaps')
         answer = verified_event_market_answer(result, draft)
@@ -713,6 +784,40 @@ def test_event_horizon_upgrade_preserves_v6_recorded_targets(session):
     assert requested_markets(prior) == {'mainland': ['513180.SH', '510300.SH']}
     assert requested_markets(task) == {'mainland': ['513180.SH']}
     assert input_fingerprint(prior) != task['input_hash'] == input_fingerprint(task)
+
+
+def test_event_first_session_inherits_the_two_explicit_listings(session):
+    from researchhelper.event_market import CASH_CLOSE_LEVEL_VERSION, HK_LISTED_MARKET, READING_POLICY, requested_markets
+    from researchhelper.planning import input_fingerprint
+    from researchhelper.treasury_rates import requested_series
+
+    task = session.create(FOMC_LISTED_RESEARCH, research_mode='current')
+    assert requested_markets(task) == {'mainland': ['601318.SH'], HK_LISTED_MARKET: ['02318.HK']}
+    assert requested_series(task) == ('DGS2', 'DGS10')
+    prior = dict(task, **{READING_POLICY: CASH_CLOSE_LEVEL_VERSION})
+    assert requested_markets(prior) == {}
+    assert input_fingerprint(prior) != task['input_hash'] == input_fingerprint(task)
+
+
+@pytest.mark.parametrize('extra', ('', '分析冲击的因果。', '并核对议息日10年期实际收益率。'))
+def test_cash_and_nominal_yield_readouts_compose_only_for_bounded_questions(session, extra):
+    task = session.create(FOMC_LISTED_READOUT+extra, research_mode='current')
+    resolved = direct_readout(task)
+    assert (resolved is not None and resolved[0] == 'policy_context') == (not extra)
+
+
+@pytest.mark.parametrize(('scope', 'expected'), (
+    ('核对600000.SH首个交易日收盘涨跌幅。', {'mainland': ['600000.SH']}),
+    ('核对两地首个交易日估值与盘中价格。', {}),
+    ('再看FOMC对600000.SH和00700.HK的影响。核对两地首个交易日未复权收盘涨跌幅。', {}),
+    ('排除02318.HK。核对两地首个交易日未复权收盘涨跌幅。', {}),
+    ('不查行情，只解释传导。核对两地首个交易日未复权收盘涨跌幅。', {}),
+))
+def test_event_first_session_does_not_guess_ambiguous_references(session, scope, expected):
+    from researchhelper.event_market import requested_markets
+
+    task = session.create('研究2026年12月9日FOMC对601318.SH和02318.HK的影响。'+scope, research_mode='current')
+    assert requested_markets(task) == expected
 
 
 def test_hong_kong_listings_require_exact_codes_and_keep_only_explicit_benchmarks(session):
@@ -1056,6 +1161,154 @@ MAIN BOARD AND TRADING ONLY STOCKS
                             CLOSING    BID     LOW      TURNOVER ($)
 '''
     return (head + '\n'.join(rows) + '\n<a name = "sales_all">SALES RECORDS FOR ALL STOCKS</a></pre></html>').encode()
+
+
+@pytest.mark.parametrize('routes', ('primary', 'partial', 'alternate', 'certificate_rejected'))
+def test_policy_event_uses_requested_listings_and_links_the_yield_counterevidence(tmp_path, monkeypatch, routes):
+    from researchhelper.event_market import CASH_CLOSE_LEVEL_VERSION, READING_POLICY
+    from researchhelper.hkex_quotes import SIMPLIFIED_SITE, snapshot_from_original, source_url as hkex_url
+    from researchhelper.mainland_quotes import parse_daily_snapshot
+    from researchhelper.treasury_rates import TREASURY_FEED, source_url
+
+    partial = routes in ('partial', 'certificate_rejected')
+    csv = 'observation_date,DGS2,DGS10\n2026-12-08,4.83,5.01\n2026-12-09,4.78,4.92\n'
+    xml = ('''<feed xmlns="http://www.w3.org/2005/Atom" xmlns:d="http://schemas.microsoft.com/ado/2007/08/dataservices"
+                     xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata">
+              <title>DailyTreasuryYieldCurveRateData</title>'''
+           + ''.join(f'<entry><content><m:properties><d:NEW_DATE>{day}T00:00:00</d:NEW_DATE>'
+                     f'<d:BC_2YEAR>{short}</d:BC_2YEAR><d:BC_10YEAR>{long}</d:BC_10YEAR></m:properties></content></entry>'
+                     for day, short, long in (('2026-12-08', '4.83', '5.01'), ('2026-12-09', '4.78', '4.92')))
+           + '</feed>')
+    dispatched = []
+    statements = {'monetary20261028a.htm': ('October 28', 'EDT', 'maintain', 'at 3-3/4 to 4'),
+                  'monetary20261209a.htm': ('December 09', 'EST', 'raise', 'by 1/4\u202fpercentage point to 4 to 4-1/4')}
+
+    def mark(event, route):
+        dispatched.append(route)
+        event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
+
+    def fed(task, url, started, timeout, event, **options):
+        if url == catalogue_url('0', channel='fed_fomc'):
+            mark(event, 'calendar')
+            return ''.join(f'<a href="/newsevents/pressreleases/{name}">Statement</a>' for name in statements).encode()
+        mark(event, 'statement')
+        meeting, zone, action, rates = statements[url.rsplit('/', 1)[1]]
+        return statement(f'{meeting}, 2026', f'For release at 2:00 p.m. {zone}</p><p>The Committee decided to {action} '
+                         f'the target range for the federal funds rate {rates} percent.')
+
+    def ylds(task, parameters, started, timeout, event, **options):
+        if parameters.get('feed') == TREASURY_FEED:
+            assert routes == 'alternate'
+            mark(event, 'treasury-xml')
+            return dict(url=source_url(parameters), original_text=xml, original_sha256=sha256(xml.encode()).hexdigest())
+        mark(event, 'treasuries')
+        if routes in ('alternate', 'certificate_rejected'):
+            event['failure_code'] = 'connection_interrupted' if routes == 'alternate' else 'tls_failure'
+            raise ContractError('验收夹具中的美债连接中断')
+        if partial:
+            raise ContractError('验收夹具中的美债连接中断')
+        return dict(url=source_url(parameters), original_text=csv, original_sha256=sha256(csv.encode()).hexdigest())
+
+    def sh(task, operation, code, started, timeout, event, **options):
+        mark(event, code)
+        raw = b'{"code":"601318","kline":[[20261209,56.02,10000],[20261210,55.12,12000]]}'
+        return parse_daily_snapshot(operation, code, raw)
+
+    def hk(task, parameters, started, timeout, event, **options):
+        assert parameters['codes'] == ['02318.HK']
+        day = parameters['day']
+        if parameters.get('edition') == SIMPLIFIED_SITE:
+            assert routes == 'alternate'
+            mark(event, 'hkex-alternate:'+day)
+        else:
+            mark(event, day)
+            if routes == 'alternate' or routes == 'certificate_rejected' and day.endswith('10'):
+                event['failure_code'] = 'connection_interrupted' if routes == 'alternate' else 'tls_failure'
+                raise ContractError('验收夹具中的港股连接中断')
+        if day not in ('2026-12-09', '2026-12-10'):
+            raise AssertionError(f'Unexpected Hong Kong session {day}')
+        if partial and day.endswith('10'):
+            raise ContractError('验收夹具中的港股连接中断')
+        close = '62' if day.endswith('09') else '62.5'
+        return snapshot_from_original(hkex_report_fixture(day, [
+            '2318 PING AN HKD 61.00 63.00 64.00 5,000', f'           {close} 62 60 310,000']), parameters)
+
+    for name, handler in (('official_html', fed), ('official_h15_treasury_yields', ylds),
+                          ('official_stock_trading', sh), ('official_hkex_day_close', hk)):
+        monkeypatch.setattr(f'researchhelper.source_transport.{name}', handler)
+    monkeypatch.setattr('researchhelper.engine.now', lambda: '2026-12-10T17:30:00+08:00')
+    with patch('socket.socket.connect', side_effect=AssertionError('No external requests')):
+        agent = ResearchAgent(ResearchArchive(tmp_path), ROOT, offline=False, draft_first=True, require_argument_support=True)
+        try:
+            question = FOMC_LISTED_READOUT if routes == 'alternate' else FOMC_LISTED_RESEARCH
+            task = agent.create(question, research_mode='current')
+            result = agent.start(task['id'])
+            assert result.get('delivery'), (dispatched, result['gaps'])
+            frozen = agent.archive.report(task['id'], 1)['content']
+        finally:
+            agent.close_runtime()
+    assert dispatched.count('statement') == 2
+    assert {'treasuries', '601318.SH', '2026-12-09', '2026-12-10'} <= set(dispatched), (
+        result['gaps'], [(record['operation'], record['status']) for record in result['source_records']],
+        frozen['draft']['conclusion'])
+    assert result['ledger']['used']['model_calls'] == 0
+    if routes == 'alternate':
+        assert result['status'] == '已完成' and result['questions'][0]['status'] == '已回答'
+        assert set(result['questions'][0]['event_market_answer']['windows']) == {'mainland', 'hong_kong_listed', 'us_treasury'}
+    else:
+        assert result['status'] == '部分完成' and result['questions'][0]['status'] != '已回答'
+    draft = frozen['draft']
+    delta = {item['code']: Decimal(item['exact']) for item in draft['calculations']
+             if item.get('comparison_kind') == 'treasury_event_move'}
+    assert delta == ({} if partial else {'DGS2': Decimal(-5), 'DGS10': Decimal(-9)})
+    assert '4%至4.25%' in draft['conclusion']
+    assert {item['code'] for item in draft['calculations'] if item.get('comparison_kind') == 'event_close_return'} == (
+        {'601318.SH'} if partial else {'601318.SH', '02318.HK'})
+    if routes == 'alternate':
+        assert {'treasury-xml', 'hkex-alternate:2026-12-09', 'hkex-alternate:2026-12-10'} <= set(dispatched)
+        assert not any('连接中断' in gap for gap in result['gaps'])
+        assert sum('连接中断' in row['message'] and bool(row['resolution']['source_refs'])
+                   for row in result['resolved_gap_records']) == 3
+    else:
+        assert all('alternate' not in name and name != 'treasury-xml' for name in dispatched)
+    if partial:
+        assert any('验收夹具中的港股连接中断' in gap for gap in result['gaps'])
+        assert any('验收夹具中的美债连接中断' in gap for gap in result['gaps'])
+        for profile in ('standard', 'detailed'):
+            page = html.document_fromstring(design(frozen, ROOT, profile=profile)['html'])
+            summary = page.get_element_by_id('summary').text_content()
+            risk = page.get_element_by_id('risk').text_content()
+            assert '601318.SH首日收跌' in summary and '02318.HK' not in summary
+            assert '比较02318.HK的首日涨跌仍需' in risk
+            assert '2年期美债收益率、10年期美债收益率的议息日变动' in risk
+            assert '期限利差方向须用两个期限' in risk
+            assert '港股上市标的首个收盘窗口' not in page.text_content()
+            assert '连接中断' not in page.text_content()
+            basis = page.get_element_by_id('draft-basis-1').text_content()
+            assert ('核对02318.HK时，香港上市证券采用同一币种' in basis) == (profile == 'detailed')
+            assert page.xpath('//main/section[@id][last()]/@id') == ['risk']
+        return
+    counter = next(logic for logic in draft['logics'] if '两端名义收益率却回落' in logic['analysis'])
+    assert len(counter['source_refs']) == len(counter['calculation_refs']) == 2
+    for profile in ('standard', 'detailed'):
+        page = html.document_fromstring(design(frozen, ROOT, profile=profile)['html'])
+        assert '两端名义收益率却回落' in page.get_element_by_id('logic-2').text_content()
+        assert page.xpath('//main/section[@id][last()]/@id') == ['risk']
+        if routes == 'alternate':
+            assert page.xpath('//a[text()="美国财政部"]/@href') == [source_url(dict(
+                series=['DGS2','DGS10'], start='2026-12-05', end='2026-12-09', feed=TREASURY_FEED))]
+            assert not page.xpath('//main//section[@id="data"]')
+            assert '北京时间12月10日03:00' in page.get_element_by_id('logic-1').text_content()
+            if profile == 'detailed':
+                assert page.xpath('//main//a[text()="查看美债收益率原值"]/@href') == ['#logic-2']
+                assert not page.xpath('//main//section[@id="logic-3"]//tr[@data-observation-id]')
+                assert page.xpath('//*[@id="complete-report-data"]//tr')
+            assert {record['snapshot']['url'] for record in frozen['source_records'] if record.get('parameters', {}).get('edition')} == {
+                hkex_url('2026-12-09', SIMPLIFIED_SITE), hkex_url('2026-12-10', SIMPLIFIED_SITE)}
+    retained = dict(result, **{READING_POLICY: CASH_CLOSE_LEVEL_VERSION})
+    event = fomc_readout(retained, retained_public_excerpts(retained, verify_text=True))
+    assert all('两端名义收益率却回落' not in logic['analysis'] for logic in
+               policy_transmission_sections(retained, event, draft['facts'], draft['calculations']))
 
 
 def test_hkex_daily_close_keeps_original_currency_and_rejects_non_traded_rows():
@@ -1406,7 +1659,8 @@ def test_event_fund_study_uses_its_exchange_closes_without_substituting_an_index
             assert ('ETF未明确到具体证券代码' in text) == (outcome == 'unresolved')
             assert ('恒生科技指数下跌1.00%' in text) == bool(benchmark)
             if outcome in ('wrong_code', 'missing_first_close'):
-                assert '513180.SH缺少该窗口可配对的收盘读数' in text
+                assert '比较513180.SH的首日涨跌仍需' in tree.get_element_by_id('risk').text_content()
+                assert '513180.SH缺少该窗口可配对的收盘读数' not in tree.get_element_by_id('summary').text_content()
             if mixed and outcome != 'mixed_wrong_code':
                 reading = ('513180.SH收盘下跌10.00%' if same_fund else f'510300.SH收盘上涨{(len(trade_dates)-1)/4:.2f}%')
                 assert reading in text
@@ -1553,7 +1807,8 @@ def test_natural_mixed_policy_study_keeps_local_market_benchmarks(tmp_path, miss
             assert 'offline-fixture-credential' not in json.dumps(final)
         scopes=market_scopes(final)
         assert {scope['session_day'] for scope in scopes.values()}=={'2026-09-17'}
-        page=html.document_fromstring(archive.report(final['id'],1)['html']).find('.//main').text_content()
+        paper = html.document_fromstring(archive.report(final['id'],1)['html'])
+        page = paper.find('.//main').text_content()
         assert 'HTTP状态401' not in page and 'provider-private-rejection' not in page
         assert '会前利率预期' in page
         receipt=final['questions'][0].get('event_market_answer')
@@ -1592,7 +1847,8 @@ def test_natural_mixed_policy_study_keeps_local_market_benchmarks(tmp_path, miss
             return
         if missing_sector:
             assert not receipt and final['status']=='部分完成'
-            assert '中证全指证券公司指数缺少该窗口可配对的收盘读数' in page
+            risk = paper.get_element_by_id('risk').text_content()
+            assert '比较中证全指证券公司指数的首日涨跌仍需' in risk
             assert '中证全指证券公司指数较沪深300指数低3.00个百分点' not in page
         else:
             assert '中证全指证券公司指数较沪深300指数低3.00个百分点' in page.replace(' ','')
@@ -1827,6 +2083,61 @@ def test_app_direct_request_acquires_only_bound_statements_and_does_not_call_mod
                 assert '上下限均上调' not in final['draft_report']['conclusion']
         finally:
             agent.close_runtime()
+
+
+@pytest.mark.parametrize(('failure', 'http_status', 'limits', 'outcome'), [
+    ('connection_interrupted', None, None, 'recovered'),
+    ('http_failure', 503, None, 'still_unavailable'),
+    ('tls_failure', None, None, 'stopped'),
+    ('permission_denied', 403, None, 'stopped'),
+    ('rate_limited', 429, None, 'stopped'),
+    ('transport_timeout', None, {'data_requests': 1}, 'stopped'),
+])
+def test_fomc_anonymous_html_reconnect_is_bounded_and_metered(tmp_path, failure, http_status, limits, outcome):
+    from researchhelper.transport import TransportFailure
+
+    calendar = catalogue_url('0', channel='fed_fomc')
+    host = 'https://www.federalreserve.gov'
+    target = host + SEPTEMBER
+    seen = []
+    available = fomc_transport()
+
+    def transport(task, url, started, timeout, event, **options):
+        seen.append(url)
+        assert 0 < timeout <= 12
+        event.update(network_request_started=True, transport_isolated=True, network_worker_reaped=True)
+        if url in (calendar, target) and (seen.count(url) == 1 or outcome == 'still_unavailable'):
+            event['failure_code'] = failure
+            if http_status is not None:
+                event['http_status'] = http_status
+            raise TransportFailure(failure, '离线夹具：官方响应中断', http_status)
+        return available(task, url)
+
+    with patch('researchhelper.source_transport.official_html', side_effect=transport):
+        agent = ResearchAgent(ResearchArchive(tmp_path), ROOT, offline=False, draft_first=True)
+        try:
+            options = dict(limits=limits) if limits else {}
+            task = agent.create(FOMC, research_mode='current', entry='事件', **options)
+            final = agent.start(task['id'])
+        finally:
+            agent.close_runtime()
+    expected = ([calendar, calendar, host + JULY, target, target] if outcome == 'recovered'
+                else [calendar, calendar] if outcome == 'still_unavailable' else [calendar])
+    assert seen == expected
+    events = [event for event in final['ledger']['dispatches'] if event['kind'] == 'data_requests']
+    assert len(events) == final['ledger']['used']['data_requests'] == len(seen)
+    assert final['ledger']['used']['model_calls'] == 0
+    assert final['status'] == ('已完成' if outcome == 'recovered' else '部分完成')
+    if outcome == 'recovered':
+        assert [event['attempt'] for event in events] == [1, 2, 1, 1, 2]
+        assert [event['status'] for event in events] == ['失败', '成功', '成功', '失败', '成功']
+        assert events[0]['fingerprint'] == events[1]['fingerprint']
+        assert events[3]['fingerprint'] == events[4]['fingerprint']
+        for record in final['source_records']:
+            if record['operation'] == 'release_original':
+                index = record['acquisition']['dispatch_index']
+                assert events[index]['status'] == '成功'
+                assert events[index]['response_snapshot_hash'] == record['snapshot_hash']
 
 
 @pytest.mark.parametrize('question', [

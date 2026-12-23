@@ -83,13 +83,15 @@ def test_two_panels_preserve_all_values_and_exact_change_links(profile):
     assert len(facts)==len(document['dataset']['rows'])==32
     basis_link = paper.get_element_by_id('logic-1').xpath('.//a[@href="#draft-basis-1"]')[0]
     basis = paper.get_element_by_id(basis_link.get('href')[1:])
-    original = {row.get('data-observation-id'):row.xpath('./td/text()')
+    assert basis.text_content().count('未披露金额单位') == 1
+    original = {row.get('data-observation-id'):row
                 for row in basis.xpath('.//tbody/tr[@data-observation-id]')}
     assert set(original)==set(facts)
     for ref, fact in facts.items():
-        cells = original[ref]
+        cells = original[ref].xpath('./td/text()')
         assert cells[0]==fact['code'] and cells[2].replace('-','')==fact['period'].replace('-','')
-        assert cells[3]==str(fact['raw_value']) and cells[4]=='原始单位待核对'
+        assert len(cells)==4 and cells[3]==str(fact['raw_value'])
+        assert original[ref].get('data-raw-unit')==fact['unit']=='原始单位待核对'
 
     if profile=='detailed':
         matrix, = tables_in(paper)

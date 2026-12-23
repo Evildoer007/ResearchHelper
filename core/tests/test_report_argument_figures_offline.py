@@ -22,7 +22,7 @@ class ArgumentFigures:
 
 class ArgumentFigureTests(unittest.TestCase):
     def test_each_figure_belongs_to_its_research_argument(self):
-        expected = {'semi': {0: [0, 1], 1: [2, 3], 2: [4]},
+        expected = {'semi': {0: [0], 1: [2, 3], 2: [4]},
                     'consumer': {0: [0], 1: [1]},
                     'internet': {0: [0], 1: [1]},
                     'medicine': {0: [0], 1: []},

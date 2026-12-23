@@ -15,11 +15,11 @@ import subprocess
 import sys
 import tempfile
 
-from tests import MACOS_APP_STORE as PRODUCTION, require_live_ifind_credentials
+from tests.browser_acceptance import NODE
+from tests import MACOS_APP_STORE as PRODUCTION, read_frozen_delivery, require_live_ifind_credentials
 
 ROOT = Path(__file__).resolve().parents[1]
 CANDIDATE = ROOT / 'result/build-candidates/20261015-205434-791827/candidate.json'
-NODE = Path('/Users/haoranxu/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node')
 CASE = 'one-sentence-financial-research-20261015-v1'
 QUESTION = '研究贵州茅台2026年半年报的盈利质量，计算净利润率及经营现金流对净利润的覆盖，生成一份带图表和数据来源的报告。'
 
@@ -111,7 +111,7 @@ class OneSentenceRuntime:
         policy = '(version 1)(allow default)'
         denied = [ROOT / name for name in ('core', 'modules', 'products')]
         denied += [Path('/opt/anaconda3'), PRODUCTION.parent,
-            Path('/Users/haoranxu/Desktop/OptionHelper'), Path('/Users/haoranxu/Desktop/DataFetcher')]
+            (Path.home() / 'Desktop/OptionHelper'), (Path.home() / 'Desktop/DataFetcher')]
         for target in denied:
             policy += '(deny file-read* file-write* (subpath ' + json.dumps(str(target)) + '))'
         executable = bundle / 'Contents/Resources/backend/researchhelper-server/researchhelper-server'
@@ -252,10 +252,10 @@ def run(*, case=CASE, model_overrides=None, candidate_path=CANDIDATE, runtime_cl
                         html = client.request(route + '/report', html=True)
                         (output / 'report.html').write_text(html)
                         record['report_sha256'] = hashlib.sha256(html.encode()).hexdigest()
-                        with sqlite3.connect((store / 'researchhelper.sqlite3').as_uri() + '?mode=ro', uri=True) as db:
-                            content = db.execute('SELECT content FROM deliveries WHERE task_id=? AND version=?',
-                                (task['id'], task['version'])).fetchone()[0]
-                        save_json(output / 'report.json', json.loads(content))
+                        saved = read_frozen_delivery(store/'researchhelper.sqlite3', task['id'], task['version'])
+                        if saved['digest'] != task['delivery']['digest'] or saved['html'] != html:
+                            raise RuntimeError('saved_report_mismatch')
+                        save_json(output / 'report.json', saved['content'])
         except Exception as error:
             record.update(status='collection_failed', collection_error_type=type(error).__name__)
         finally:

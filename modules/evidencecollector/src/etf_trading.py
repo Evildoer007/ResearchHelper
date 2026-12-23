@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from .contracts import ContractError
 from .mainland_quotes import (ETF_DAILY as DAILY, ETF_LATEST_POLICY as LATEST_CLOSE_POLICY,
-                              daily_endpoint, frozen_latest_close_refs, latest_close_scope,
+                              daily_endpoint, frozen_latest_close_refs, latest_close_scopes,
                               parse_daily_snapshot, positive_quote, quote_day, quote_snapshot,
                               read_exchange_bytes, verified_quote_rows)
 
@@ -94,10 +94,11 @@ def validate_request(task, operation, parameters):
                        and (operation != NAV_HISTORY or scope['trading']['premium']))
     event_quote = operation == DAILY and any(code in event_etf_codes(scope)
                                              for scope in price_request_scopes(task, 'mainland'))
-    latest = latest_close_scope(task) if operation == DAILY and not (fund_comparison or event_quote) else None
+    latest = (operation == DAILY and not (fund_comparison or event_quote)
+              and any(scope['operations'].get(code) == DAILY for scope in latest_close_scopes(task)))
     range_quote = operation == DAILY and any(scope['code'] == code and scope['operation'] == DAILY
                                              for scope in close_windows(task))
-    if not (fund_comparison or event_quote or latest and latest['operations'].get(code) == DAILY or range_quote):
+    if not (fund_comparison or event_quote or latest or range_quote):
         raise ContractError('本轮未授权该ETF交易资料请求')
     validate_stated_source(task, 'official')
     return endpoint(operation, code)

@@ -46,11 +46,15 @@ class InlineReportEvidenceTests(unittest.TestCase):
         self.assertIn('单一样本不代表行业',tree.get_element_by_id('risk').text_content())
         self.assertEqual(canonical(self.content),before)
 
-    def test_one_uncovered_fact_keeps_the_complete_central_table(self):
+    def test_appendix_completes_inline_readings_without_printing_them_twice(self):
         self.content['draft']['logics'][1]['data_refs']=['D2']
         self.seal()
         result,tree=self.render()
-        self.assertEqual(tree.xpath('//main//*[@id="data"]//tr[@data-observation-id]/@data-observation-id'),['D1','D2','D3'])
+        self.assertEqual(tree.xpath('//main//*[@id="data"]//tr[@data-observation-id]/@data-observation-id'),['D3'])
+        self.assertCountEqual([row.get('data-observation-id') for row in visible_observations(tree)],
+                              ['D1','D2','D3'])
+        self.assertEqual(tree.xpath('//main//p[@class="measured-reading"]//span[@data-observation-id]/@data-observation-id'),
+                         ['D1','D2'])
         self.assertEqual(len(result['document']['dataset']['rows']),3)
 
     def test_plot_references_alone_do_not_remove_numeric_workpapers(self):

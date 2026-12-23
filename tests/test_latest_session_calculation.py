@@ -11,13 +11,14 @@ from core.session import Session
 from researchhelper.contracts import ContractError, charge, fingerprint
 from researchhelper.draft_analysis import DAILY_NAV_PREMIUM_METHOD
 from researchhelper.draft_workflow import direct_readout
+from researchhelper.mainland_quotes import ETF_DAILY
 from researchhelper.market_calendar import (LATEST_SESSION_CALCULATION_POLICY, latest_session_calendar_requests,
                                              latest_session_calculation_sessions, stated_latest_session_calculation)
 from researchhelper.report_designer import render_html
 from tests import ROOT
 from tests.market_observation_fixtures import scoped_etf_nav_reply, simulated_ifind_response
 from tests.test_compound_market_calculations import retained_calculation_inputs
-from tests.test_financial_market_readout import scoped_retained_reply
+from tests.test_financial_market_readout import REPLAY_CREDENTIALS, scoped_retained_reply
 
 
 BEFORE_CLOSE = '2026-10-22T10:30:00+08:00'
@@ -39,6 +40,11 @@ def latest_calculation_transport(agent, inputs, calls, *, disturbance=None):
         if (source, operation) == ('official', 'etf_pcf'):
             assert params == {'ts_code': '510300.SH'}
             return external(task, source, operation, params, credentials)
+        if (source, operation) == ('official', ETF_DAILY):
+            assert params == {'ts_code': '510300.SH'}
+            assert disturbance in ('cmd_history_quotation', 'previous_missing')
+            charge(task['ledger'], 'data_requests')
+            raise ContractError('本次回放未留存上交所ETF日行情。')
         assert source == 'ifind'
         if operation == 'get_trade_dates' and disturbance == 'empty_calendar':
             response = dict(errorcode=0, tables=dict(time=[]))
@@ -78,7 +84,7 @@ def replay_public_nav(inputs, task, code, started, timeout, event, **options):
 ])
 def test_latest_trade_date_calculation_preserves_available_observations(
         tmp_path, question, cutoff, disturbance, expected_day, calculation, gap):
-    session = Session(tmp_path, allow_network=True, source_credentials={})
+    session = Session(tmp_path, allow_network=True, source_credentials=REPLAY_CREDENTIALS)
     inputs, calls = retained_calculation_inputs(), []
     try:
         with patch('researchhelper.engine.now', return_value=cutoff):
@@ -102,6 +108,8 @@ def test_latest_trade_date_calculation_preserves_available_observations(
         assert [operation for _, operation, _ in calls].count('get_trade_dates') == 1
         assert (any(operation=='etf_pcf' for _, operation, _ in calls)
                 == ('折溢价' in question and '只用iFinD' not in question and expected_day is not None))
+        assert [operation for _, operation, _ in calls].count(ETF_DAILY) == int(
+            disturbance in ('cmd_history_quotation', 'previous_missing'))
         sessions = latest_session_calculation_sessions(result, scope)
         assert (sessions[-1].isoformat() if sessions else None) == expected_day
         assert disturbance != 'empty_calendar' or (sessions == () and len(calls) == 1)

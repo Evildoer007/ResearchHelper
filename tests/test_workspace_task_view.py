@@ -292,6 +292,26 @@ class WorkspaceTaskViewTests(unittest.TestCase):
                 self.assertIn(self.task['id'],[item['id'] for item in boot['tasks']])
                 self.assertNotIn(foreign['id'],[item['id'] for item in boot['tasks']])
 
+    def test_task_index_is_account_scoped_and_never_reads_full_tasks(self):
+        archive = self.fixture.server.agent.archive
+        other = self.fixture.server.agent.create('另一个账户的任务')
+        other['owner_account'] = 'sales'
+        archive.save(other)
+        path = '/api/task-index'
+        self.assertIn(self.request(path=path, cookie=False)[0], (401, 403))
+        with patch('researchhelper.archive.decode_body', side_effect=AssertionError('Full task read')), \
+             patch.object(archive, 'latest_delivery_versions', return_value={self.task['id']: 1, other['id']: 1}):
+            status, index = self.request(path=path, view=None)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(index), {'account', 'role', 'tasks', 'task_presentations', 'saved_report_versions'})
+        self.assertEqual(index['account'], 'admin')
+        self.assertEqual(index['saved_report_versions'], {self.task['id']: 1})
+        self.assertNotIn(other['id'], json.dumps(index))
+        row, = index['tasks']
+        self.assertEqual(row['id'], self.task['id'])
+        self.assertEqual(row['workspace_summary_version'], 1)
+        self.assertTrue({'source_records', 'evidence', 'pending_content', 'materials'}.isdisjoint(row))
+
     def test_previous_workspace_bootstrap_keeps_its_full_compact_contract(self):
         status,boot=self.request(view='workspace-v1',path='/api/bootstrap')
         self.assertEqual(status,200)

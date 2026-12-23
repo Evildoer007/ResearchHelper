@@ -47,6 +47,17 @@ class ReportPrecisionTimeTests(unittest.TestCase):
         self.assertEqual(calculation_result_reading(window), '1.0035至1.7030%')
         self.assertEqual((fee, nav, window), before)
 
+    def test_price_ranges_use_verified_endpoints_without_changing_the_frozen_result(self):
+        from researchhelper.publication_content import calculation_result_reading
+
+        lower = dict(id='D1', field='close', unit='元/股', value=1465.5, raw_value='1465.5000')
+        upper = dict(id='D2', field='close', unit='元/股', value=1532.88, raw_value='1532.8800')
+        result = dict(method='raw_range_v1', unit='元/股', display='1465.5000至1532.8800',
+                      minimum='1465.5000', maximum='1532.8800', data_refs=['D1', 'D2'])
+        self.assertEqual(calculation_result_reading(result, observations=[lower, upper]), '1,465.5至1,532.88元/股')
+        self.assertEqual(calculation_result_reading(result, observations=[upper, lower]), '1465.5000至1532.8800元/股')
+        self.assertEqual(result['display'], '1465.5000至1532.8800')
+
     def test_small_nonzero_is_not_rendered_as_zero(self):
         record,content=self.quantity(-0.000001)
         self.assertEqual(statement_display_text(record,'answer',content),'折溢价-0.000001%')

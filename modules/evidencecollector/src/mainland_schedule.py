@@ -19,6 +19,16 @@ _SCHEDULES = {
                               ('10-01', '10-07'))),
     },
 }
+_NOTICES = {
+    'SH': {
+        2025: 'https://www.sse.com.cn/disclosure/announcement/general/c/c_20241223_10767108.shtml',
+        2026: 'https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml',
+    },
+    'SZ': {
+        2025: 'https://www.szse.cn/disclosure/notice/t20241223_611283.html',
+        2026: 'https://investor.szse.cn/disclosure/notice/general/t20251222_618087.html',
+    },
+}
 
 
 def possible_session_day(task, day):
@@ -56,3 +66,15 @@ def scheduled_sessions(task, first, last):
         return None
     return tuple(day for offset in range((last-first).days+1)
                  if possible_session_day(task, day := first+timedelta(days=offset)))
+
+
+def schedule_notices(code, first, last):
+    """Locate the notices covering an already verified pair of sessions."""
+    exchange = code.rsplit('.', 1)[-1]
+    first_year, last_year = int(first[:4]), int(last[:4])
+    if exchange not in _NOTICES or not 0 <= last_year - first_year <= 1:
+        return []
+    urls = _NOTICES[exchange]
+    label = '上交所' if exchange == 'SH' else '深交所'
+    return [dict(title=f'{year}年{label}休市安排', url=urls[year])
+            for year in range(first_year, last_year+1) if year in urls]

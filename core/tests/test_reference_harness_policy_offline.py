@@ -150,7 +150,7 @@ class ReferenceHarnessPolicyTests(unittest.TestCase):
         self.assertIn('scope="row"', paper)
 
     def test_all_six_figure_argument_bindings_are_complete_and_unique(self):
-        expected = {'semi': {0: [0, 1], 1: [2, 3], 2: [4]},
+        expected = {'semi': {0: [0], 1: [2, 3], 2: [4]},
                     'consumer': {0: [0], 1: [1]}, 'internet': {0: [0], 1: [1]},
                     'medicine': {0: [0], 1: []}, 'broker': {0: [], 1: [0], 2: []},
                     'ipo': {0: [0], 1: [], 2: []}}
@@ -163,8 +163,9 @@ class ReferenceHarnessPolicyTests(unittest.TestCase):
     def test_actual_historical_series_are_not_pixel_reconstructed_or_interpolated(self):
         catalog = json.loads((ROOT/'products/app/data/report_catalog.json').read_text())['sources']
         income = example_figures('semi', catalog['semi'])[1]
-        self.assertEqual(income['presentation'], 'endpoints')
+        self.assertEqual(income['presentation'], 'readings')
         self.assertEqual(income['series'][0]['data'], [30, 9])
+        self.assertIn('class="example-readings"', render_example('semi', ROOT))
         self.assertIsNone(example_figures('medicine', catalog['medicine'])[0]['series'][0]['data'][-1])
         self.assertEqual(example_figures('consumer', catalog['consumer'])[0]['series'][0]['data'], [-28.1, 10.9, 13.7])
         self.assertEqual(example_figures('ipo', catalog['ipo'])[0]['kind'], 'timeline')

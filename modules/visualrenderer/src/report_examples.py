@@ -109,7 +109,7 @@ def example_figures(key, item):
                             'unit': unit, 'categories': copy.deepcopy(compute['categories']),
                             'series': [copy.deepcopy(compute['series'][index])],
                             'orientation': 'vertical', 'color_by': 'country'})
-        figures[1]['presentation'] = 'endpoints'
+        figures[1]['presentation'] = 'readings'
         figures.append({'title': '历史顶部与当前AI样本FY3估值区间', 'unit': '倍',
                         'categories': ['历史顶部样本', '当前AI样本'],
                         'series': [{'name': '样本最低值', 'data': [20.5, 14.3]},
@@ -185,6 +185,7 @@ def render_example(key, resources):
     escape = lambda value: html.escape(str(value), quote=True)
     figures = example_figures(key, item)
     diagrams, inspection_records = [], []
+    chart_number = 0
     for index, figure in enumerate(figures):
         numeric = figure.get('kind') != 'timeline'
         if numeric:
@@ -222,7 +223,19 @@ def render_example(key, resources):
                         else 'chart-timeline' if figure.get('kind') == 'timeline' else '')
         if figure.get('samples'):
             figure_class += ' chart-samples'
-        caption = '图' + str(index + 1) + ' ' + figure['title']
+        caption = figure['title']
+        if figure.get('presentation') == 'readings':
+            series = figure['series'][0]
+            readings = zip(figure['categories'], series.get('labels', series['data']))
+            display = '<div class="example-readings">' + ''.join(
+                '<p><span>'+escape(category)+'</span><strong>'+escape(value)+'</strong>'+escape(figure['unit'])+'</p>'
+                for category, value in readings) + '</div>'
+        else:
+            chart_number += 1
+            caption = '图' + str(chart_number) + ' ' + caption
+            description = figure['title'] + ('，单位：'+figure['unit'] if numeric else '，计划节点顺序，不是实际发行进度')
+            display = ('<div id="example-chart-'+str(index)+'" class="example-chart" role="img" '
+                       'aria-label="'+escape(description)+'"></div>')
         detail_id = 'example-data-' + str(index)
         inspection_records.append('<section id="'+detail_id+'" data-inspection-title="'+escape(caption)+'"><h3>'+escape(caption)+'</h3>'
             + ('<p>'+escape(note)+'</p>' if note else '')
@@ -230,7 +243,7 @@ def render_example(key, resources):
             + '<div class="scroll" tabindex="0">'+table+'</div><p>'+escape(item['sourceNote'])+'</p></section>')
         diagrams.append('<figure'+(' class="'+figure_class+'"' if figure_class else '')+'><figcaption><span>'
                         + inspection_link(detail_id, caption, '查看'+caption+'的数据与口径')+'</span></figcaption>'
-                        '<div id="example-chart-'+str(index)+'" class="example-chart" role="img" aria-label="'+escape(figure['title']+('，单位：'+figure['unit'] if numeric else '，计划节点顺序，不是实际发行进度'))+'"></div>'
+                        + display
                         + ('<p class="chart-note">'+escape(note)+'</p>' if note else '')
                         + '</figure>')
     # Bind each disclosed figure to its actual investment argument. Readers

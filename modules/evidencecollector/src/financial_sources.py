@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 from collections import Counter
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 import math
 import re
@@ -55,12 +56,15 @@ STRUCTURED_SOURCE_POLICY = 'structured_source_priority_version'
 FIXED_FINANCIAL_POLICY = 'fixed_financial_catalog_version'
 FINANCIAL_ANSWER_POLICY = 'direct_financial_answer_version'
 STATED_FINANCIAL_POLICY = 'draft_stated_financial_version'
+STATED_FINANCIAL_INPUT_POLICY = 'stated_financial_input_version'
 STATED_FINANCIAL_BATCH_VERSION = 3
 STATED_FINANCIAL_CONSOLIDATION_VERSION = 4
 STATED_FINANCIAL_FISCAL_YEAR_VERSION = 5
-STATED_FINANCIAL_VERSION = 6
+STATED_FINANCIAL_EXCLUSION_VERSION = 6
+STATED_FINANCIAL_VERSION = 7
 STATED_FINANCIAL_VERSIONS = (1, 2, STATED_FINANCIAL_BATCH_VERSION, STATED_FINANCIAL_CONSOLIDATION_VERSION,
-                            STATED_FINANCIAL_FISCAL_YEAR_VERSION, STATED_FINANCIAL_VERSION)
+                            STATED_FINANCIAL_FISCAL_YEAR_VERSION, STATED_FINANCIAL_EXCLUSION_VERSION,
+                            STATED_FINANCIAL_VERSION)
 IFIND_METADATA_OPERATIONS = ('get_limit_policy', 'get_indicators', 'get_indicator_params', 'search_edb')
 IFIND_POLICY_DEPENDENT_OPERATIONS = frozenset({'get_indicators', 'get_indicator_params', 'search_edb', 'basic_data_service'})
 IFIND_METADATA_BASE = 'https://quantapi.51ifind.com/ds_service_basic/api/v1/'
@@ -524,6 +528,16 @@ _OTHER_FINANCIAL_BASIS = re.compile(
     r'预测|预计|预告|业绩快报|非合并|非母公司|(?:不要|不看|不需要|无需)\s*(?:查(?:询|看)?|核对|对比|取)?'
     r'\s*(?:合并|母公司|营业收入|营收|营业成本|净利润|归母|现金流|经营现金流|应收账款|存货|应付账款|同比|上年同期|去年同期)', re.I)
 _FINANCIAL_PERIOD_LINK = r'\s*(?:以及|对比|对照|和|与|及|、|，|,)\s*'
+_FILING_PERIODS = {
+    '一季报': '第一季度', '第一季度报告': '第一季度', '第一季度': '第一季度', '一季度': '第一季度',
+    '中报': '上半年', '半年报': '上半年', '半年度报告': '上半年', '上半年': '上半年',
+    '三季报': '前三季度', '第三季度报告': '前三季度', '前三季度': '前三季度',
+    '年报': '全年', '年度报告': '全年', '全年': '全年',
+}
+_FILING_NAME = re.compile('|'.join(sorted(_FILING_PERIODS, key=len, reverse=True)))
+_FILING_LIST = re.compile(
+    rf'(?<![\d.])(?P<year>(?:19|20)\d{{2}})年?\s*(?P<names>(?:{_FILING_NAME.pattern})'
+    rf'(?:{_FINANCIAL_PERIOD_LINK}(?:{_FILING_NAME.pattern}))*)')
 _SHARED_PERIOD_YEARS = re.compile(r'(?:(?<![\d.])(?:19|20)\d{2}年?\s*(?:和|与|及|、|，|,)\s*)+$')
 _FULL_FISCAL_YEARS = re.compile(
     r'(?P<years>(?<![\d.])(?:19|20)\d{2}年?(?:\s*(?:和|与|及|、)\s*(?:19|20)\d{2}年?){0,4})'
@@ -585,9 +599,18 @@ def _financial_subject_fragments(text, matches, version):
     yield text[start:]
 
 
-def _stated_report_periods(text, *, complete=False, labelled=False, previous=False, full_fiscal_years=False):
+def _stated_report_periods(text, *, complete=False, labelled=False, previous=False, full_fiscal_years=False,
+                           filing_names=False):
     from .numeric_integrity import _draft_periods, _number
 
+    if filing_names:
+        # A filing names a cumulative reporting period. A bare third quarter
+        # denotes only that quarter. Propagate a year only inside its own list.
+        def filing_list(match):
+            return '和'.join(match['year']+'年'+_FILING_PERIODS[item.group()]
+                            for item in _FILING_NAME.finditer(match['names']))
+
+        text = _FILING_LIST.sub(filing_list, text)
     if full_fiscal_years:
         def annual(match):
             years = re.findall(r'\d{4}', match['years'])
@@ -642,7 +665,7 @@ def named_financial_fields(text):
 
 def financial_field_selection(task, text, *, direct=False):
     """Remove only bounded field exclusions, retaining other clauses and access directives."""
-    if task.get(STATED_FINANCIAL_POLICY) != STATED_FINANCIAL_VERSION:
+    if task.get(STATED_FINANCIAL_POLICY) not in (STATED_FINANCIAL_EXCLUSION_VERSION, STATED_FINANCIAL_VERSION):
         return text, set()
     excluded = set()
     parts = []
@@ -666,6 +689,179 @@ def financial_field_selection(task, text, *, direct=False):
     if direct:
         selected = re.sub(r'([，,])\s*[，,]', r'\1', selected).strip(' ，,。；;！？!?\n')
     return selected, excluded
+
+
+_RECENT_PAIR = r'(?:最近|最新|近)\s*(?:已披露的?)?\s*[两二2]\s*(?:个?报告)?期'
+_RECENT_STATEMENTS = re.compile(
+    _RECENT_PAIR + r'\s*(?:已披露的?|的)?\s*(?:合并(?:财务报表|报表|口径)的?)?'
+    rf'(?P<metric>业绩|财报|定期报告|财务(?:数据|指标|报告|表现)|{_FIELD_NAMES}|利润)'
+    r'(?!预告|快报|预期|预测|率|分配|说明会|承诺|补偿|考核)')
+_RECENT_EXCLUSION = re.compile(
+    r'(?:不(?:要|用|必|需要|再)?|无需|别|禁止|排除|剔除|忽略|跳过)'
+    rf'[^，,。；;！？?!\n]{{0,15}}{_RECENT_PAIR}'
+    r'|(?:不(?:要|用|必|需要)?|禁止|无需|别)\s*(?:使用|下载|查(?:询)?|读取|用|取|看)?\s*(?:公告|财报|业绩|定期报告)'
+    r'|(?:截至|截止|回到|站在)\s*(?:19|20)\d{2}')
+_STATEMENT_TITLES = {
+    '第一季度报告': '0331', '一季度报告': '0331',
+    '半年度报告': '0630', '中期报告': '0630',
+    '第三季度报告': '0930', '三季度报告': '0930',
+    '年度报告': '1231', '度报告': '1231',
+}
+_REGULAR_STATEMENT = re.compile(
+    rf'(?P<year>(?:19|20)\d{{2}})年(?P<kind>{"|".join(_STATEMENT_TITLES)})(?:全文)?$')
+_LIMITED_RECENT_FIELDS = re.compile(
+    rf'(?:只|仅)(?:查|看|取|用|核对|比较|查询)\s*(?P<fields>(?:{_FIELD_NAMES})(?:{_FIELD_LIST_JOIN}(?:{_FIELD_NAMES}))*)')
+
+
+def _recent_directory_parameters(task, scope):
+    from .evidence import FILING_REQUEST_REGISTRY
+
+    end = date.fromisoformat(market_date(task['cutoff']))
+    days = 730 if 'comparison_periods' in scope else 365
+    return dict(codes=scope['code'], functionpara={'keyWord': '报告'}, beginrDate=(end-timedelta(days=days-1)).isoformat(),
+                endrDate=end.isoformat(), outputpara=FILING_REQUEST_REGISTRY['ifind.report_query']['parameters']['outputpara'])
+
+
+def _resolve_reported_periods(task, record, scope):
+    """Use the full retained directory, never the shortened list of download choices."""
+    from .evidence import filing_directory_result
+
+    directory = filing_directory_result(task, record['parameters'], include_official=False)
+    if directory.get('source_ref') != record['id']:
+        return 'unavailable'
+    scope['source_ref'] = record['id']
+    if directory['status'] != 'returned':
+        return 'incomplete'
+    snapshot = record['snapshot']
+    entries = record['catalog_entries']
+    if (any(snapshot.get(key) for key in ('truncated', 'hasMore', 'has_more'))
+            or any(str(snapshot[key]) != str(len(entries)) for key in ('total', 'totalCount') if key in snapshot)):
+        return 'incomplete'
+    cutoff = timepoint(task['cutoff'])
+    start = (date.fromisoformat(market_date(task['cutoff'])) - timedelta(days=364)).isoformat()
+    periods = Counter()
+    recent = set()
+    revisions = set()
+    for entry in entries:
+        title = re.sub(r'\s+', '', entry['title'])
+        original = re.sub(r'[（(]?(?:修订|更正|更新)版?[）)]?$', '', title)
+        match = _REGULAR_STATEMENT.search(original)
+        if not match or re.search(r'关于|拟披露|延期|提示性|摘要|说明|预告|预约', title[:match.start()]):
+            continue
+        period = match['year'] + _STATEMENT_TITLES[match['kind']]
+        # An announcement date by itself proves no intraday availability.
+        published = entry['published_at'] or entry['report_date']
+        if timepoint(published) > cutoff:
+            continue
+        if period >= min(entry['report_date'], market_date(published)).replace('-', ''):
+            return 'ambiguous'
+        periods[period] += 1
+        if original != title:
+            revisions.add(period)
+        if entry['report_date'] >= start:
+            recent.add(period)
+    chosen = sorted(recent)[-2:]
+    if len(chosen) < 2:
+        return 'incomplete'
+    if any(periods[period] != 1 or period in revisions for period in chosen):
+        return 'ambiguous'
+    first, last = (int(day[:4])*12 + int(day[4:6]) for day in chosen)
+    if last - first != 3:
+        return 'incomplete'
+    scope['periods'] = chosen
+    if 'comparison_periods' in scope:
+        # A prior-year date is a lookup key, not evidence it was disclosed.
+        for period in chosen:
+            prior = str(int(period[:4])-1) + period[4:]
+            if periods[prior] == 1 and prior not in revisions:
+                scope['comparison_periods'].append(prior)
+            else:
+                scope['missing_comparisons'].append(period)
+        if scope['missing_comparisons']:
+            return 'incomplete'
+    return 'located'
+
+
+def recent_financial_scope(task):
+    """Locate two *reported* cumulative periods for a single A-share study."""
+    from .draft_sources import (_FINANCIAL_ORIGINAL_ONLY, _NO_DEFAULT_PDF, _NO_PDF, _unquoted_local_scope,
+                                stated_access_restricted)
+    from .event_market import stated_index_mentions
+    from .evidence import declared_security_codes
+    from .market_series import series_family
+    from .subject_scope import scope_question
+
+    if (task.get(STATED_FINANCIAL_POLICY) != STATED_FINANCIAL_VERSION
+            or task.get(STATED_FINANCIAL_INPUT_POLICY) != 1 or task.get('draft_first_version') != 1
+            or task.get('research_mode') != 'current' or not source_request_fields_enabled(task)
+            or not _RECENT_STATEMENTS.search(task['question'])):
+        return None
+    text = _NO_DEFAULT_PDF.sub('', _NO_PDF.sub('', _unquoted_local_scope(scope_question(task))))
+    match = _RECENT_STATEMENTS.search(text)
+    if (not match or _RECENT_EXCLUSION.search(text) or _FINANCIAL_ORIGINAL_ONLY.search(text)
+            or stated_access_restricted(task, text, scoped_market=True)):
+        return None
+    questions = [row['id'] for row in task['questions'] if row.get('required', True)
+                 and row.get('answer_scope') != 'general_definition' and row['question'] == task['question']]
+    declared = declared_security_codes(task)
+    codes = [code for code in declared if series_family(code) != '指数']
+    if len(questions) != 1 or len(codes) != 1 or series_family(codes[0]) != '个股' or codes[0] not in text:
+        return None
+    code, = codes
+    head = re.split(r'[，,、。；;！？?!\n]', text[:match.start()])[-1]
+    clause = re.split(r'[，,。；;！？?!\n]', text[match.start():])[0]
+    basis = re.sub(r'合并(?:财务报表|报表|口径)', '', _PARENT_PROFIT_NAMES.sub('', text))
+    if (re.search(r'同行|同业|行业|可比公司|板块|指数', head) or stated_index_mentions(head)
+            or any(other in head for other in declared if other != code)
+            or _FINANCIAL_SUBJECT_NEGATION.search(head)
+            or _OTHER_FINANCIAL_BASIS.search(re.sub(r'(?:PE|市盈率)\s*[(（]?TTM[)）]?', '', clause, flags=re.I))
+            or _EXPLICIT_CONSOLIDATION_SCOPE.search(basis)):
+        return None
+    _, excluded = financial_field_selection(task, text)
+    limited = _LIMITED_RECENT_FIELDS.search(text)
+    fields = list(dict.fromkeys(named_financial_fields(limited['fields'] if limited else clause)))
+    if not fields:
+        fields = (['ths_np_stock', 'ths_np_atoopc_stock'] if match['metric'] == '利润' else
+                  ['ths_revenue_stock', 'ths_np_atoopc_stock', 'ths_ncf_from_oa_stock'])
+    fields = [field for field in fields if field not in excluded]
+    if not fields:
+        return None
+    scope = dict(code=code, question_ids=questions, indicators=fields, periods=[], status='pending', source_ref=None)
+    if (_PRIOR_FINANCIAL_PERIOD.search(clause)
+            or re.search(r'(?:[，,。；;]|并|再)\s*(?:并|再)?(?:给出|计算|对比|比较|列出|核对)?'
+                         r'(?:同比|上年同期|去年同期)', text[match.end():])):
+        scope.update(comparison_periods=[], missing_comparisons=[])
+    params = _recent_directory_parameters(task, scope)
+    catalogs = [record for record in task.get('source_records', ())
+                if (record.get('source'), record.get('operation'), record.get('parameters'))
+                == ('ifind', 'report_query', params)]
+    if len(catalogs) == 1 and questions[0] in catalogs[0].get('question_ids', ()):
+        scope['status'] = _resolve_reported_periods(task, catalogs[0], scope)
+    elif catalogs:
+        scope['status'] = 'ambiguous'
+    else:
+        binding = dict(task_id=task['id'], research_version=task['version'], input_hash=task.get('input_hash'))
+        for row in task.get('draft_source_attempts', ()):
+            request = row.get('encoded') or {}
+            if (row.get('binding') == binding and row.get('batch') == task['batch']
+                    and (request.get('source'), request.get('operation'), request.get('parameters'))
+                    == ('ifind', 'report_query', params) and row.get('status') in ('未取得', '参数未通过', '时点不适用')):
+                scope['status'] = 'unavailable'
+                break
+    return scope
+
+
+def recent_financial_catalog_requests(task):
+    from .reasoning import supplement_request_blocked
+
+    scope = recent_financial_scope(task)
+    if (not scope or scope['status'] != 'pending'
+            or supplement_request_blocked(task, 'ifind', scope['question_ids'])):
+        return []
+    params = _recent_directory_parameters(task, scope)
+    return [dict(id='recent_financial_directory_' + fingerprint(params)[:20], source='ifind',
+                 operation='report_query', parameters=params, question_ids=scope['question_ids'],
+                 selection_reason='依据已披露定期报告的标题和公告日期定位最近两个报告期。')]
 
 
 def stated_financial_requests(task, *, clause=None):
@@ -714,8 +910,13 @@ def stated_financial_requests(task, *, clause=None):
         return []
     cutoff = market_date(task['cutoff']).replace('-', '')
     groups = {}
+    if clause is None or clause == scope_question(task):
+        recent = recent_financial_scope(task)
+        if recent and recent['periods']:
+            for period in (*recent['periods'], *recent.get('comparison_periods', ())):
+                groups[recent['code'], period, '1'] = dict.fromkeys(recent['indicators'])
     sentences = re.split(r'[。；;！？?!\n]', text)
-    if version == STATED_FINANCIAL_VERSION:
+    if version >= STATED_FINANCIAL_EXCLUSION_VERSION:
         # A standalone exclusion qualifies the preceding request. Keep the next
         # company's or period's independent request in its original sentence.
         scoped_sentences = []
@@ -759,7 +960,8 @@ def stated_financial_requests(task, *, clause=None):
             label = '合并报表'
         else:
             continue
-        periods = _stated_report_periods(clause, full_fiscal_years=version >= STATED_FINANCIAL_FISCAL_YEAR_VERSION)
+        periods = _stated_report_periods(clause, full_fiscal_years=version >= STATED_FINANCIAL_FISCAL_YEAR_VERSION,
+                                         filing_names=version >= STATED_FINANCIAL_VERSION)
         if not periods:
             continue
         for field in named_financial_fields(clause):
@@ -775,6 +977,26 @@ def stated_financial_requests(task, *, clause=None):
     return [dict(codes=code, report_period=period, statement_type=binding,
                  indicators=list(fields), question_ids=questions)
             for (code, period, binding), fields in groups.items()]
+
+
+def stated_financial_input_scope(task):
+    """Resolve the financial observations named in a wider research question."""
+    from .contracts import DOCUMENT_CONTENT_INTENT
+    from .subject_scope import scope_question
+
+    if (task.get(STATED_FINANCIAL_INPUT_POLICY) != 1 or task.get('draft_first_version') != 1
+            or task.get('intent') == DOCUMENT_CONTENT_INTENT or task.get('research_mode') != 'current'
+            or direct_financial_scope(task) is not None):
+        return None
+    # An explicit clause uses the declared instruments and periods, without
+    # expanding the request to analytical samples selected by other modules.
+    scopes = stated_financial_requests(task, clause=scope_question(task))
+    if not scopes:
+        return None
+    cells = {(row['codes'], field, row['report_period'], row['statement_type'])
+             for row in scopes for field in row['indicators']}
+    questions = list(dict.fromkeys(ident for row in scopes for ident in row['question_ids']))
+    return dict(cells=cells, question_ids=questions)
 
 
 def direct_financial_scope(task, *, clause=None):
@@ -812,7 +1034,8 @@ def direct_financial_scope(task, *, clause=None):
         return None
     previous = bool(_PRIOR_FINANCIAL_PERIOD.search(text))
     periods = _stated_report_periods(match['periods'], complete=True, labelled=bool(match['period_label']), previous=previous,
-                                     full_fiscal_years=version >= STATED_FINANCIAL_FISCAL_YEAR_VERSION)
+                                     full_fiscal_years=version >= STATED_FINANCIAL_FISCAL_YEAR_VERSION,
+                                     filing_names=version >= STATED_FINANCIAL_VERSION)
     scopes = stated_financial_requests(task, clause=clause)
     subjects = set(re.findall(_DIRECT_CODE, match['subjects']))
     fields = set(named_financial_fields(match['fields'])) - excluded
@@ -2328,7 +2551,6 @@ def financial_amount_selection_enabled(task):
 
 def _literal_financial_period(label):
     """Normalize only explicit date tokens or literal reporting labels."""
-    from datetime import date
     compact = re.sub(r'\s+', '', label)
     if reported_duration_label(compact):
         return compact

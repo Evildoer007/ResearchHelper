@@ -11,6 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'packaging'))
+from release_retention import is_local_release_record
 from skill.install_project_skill import (empty_extra_directories, manifest_record, require_local_skill_entry,
                                          skill_entries, verify_installation)
 
@@ -36,19 +37,19 @@ def manifest_authority(path, root, installed_hash):
     if value == installed_hash:
         return 'installed_manifest'
     for candidate in sorted((root / 'result/build-candidates').glob('*/candidate.json')):
-        if candidate.is_symlink() or candidate.resolve() != candidate:
-            continue
         try:
-            record = json.loads(candidate.read_text())
-            if not isinstance(record,dict):continue
             release_path = candidate.parent / 'release-manifest.json'
-            if (record.get('schema') != 'researchhelper.current-build.v1'
-                    or release_path.is_symlink() or digest(release_path) != record['manifest_sha256']):
-                continue
-            binding = json.loads(release_path.read_text())['component_manifests']['skill']
             original = candidate.parent / 'skill-manifest.json'
-            if (Path(binding['path']) == original and not original.is_symlink()
-                    and binding['sha256'] == value and digest(original) == value):
+            if not all(is_local_release_record(file, root) for file in (candidate, release_path, original)):
+                continue
+            record = json.loads(candidate.read_text())
+            if not isinstance(record,dict) or record.get('schema') != 'researchhelper.current-build.v1':
+                continue
+            raw = release_path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != record['manifest_sha256']:
+                continue
+            binding = json.loads(raw)['component_manifests']['skill']
+            if Path(binding['path']) == original and binding['sha256'] == value and digest(original) == value:
                 return str(candidate)
         except (OSError, ValueError, KeyError, TypeError):
             continue
@@ -229,14 +230,15 @@ def _archive_authority(file,original,root,value,*,accepted_only=False):
     # Finder copies normally belong to recent deliveries. Every hit still needs
     # the complete receipt binding, independent of this search order.
     for path in sorted((root/'result/build-candidates').glob('*/candidate.json'), reverse=True):
-        if path.is_symlink() or path.resolve()!=path:continue
         try:
-            candidate=json.loads(path.read_text())
-            if not isinstance(candidate,dict):continue
             release_path=path.parent/'release-manifest.json'
-            if (candidate.get('schema')!='researchhelper.current-build.v1' or release_path.is_symlink()
-                    or digest(release_path)!=candidate['manifest_sha256']):continue
-            release=json.loads(release_path.read_text());artifact=candidate['artifacts'][role]
+            if not all(is_local_release_record(record,root) for record in (path,release_path)):
+                continue
+            candidate=json.loads(path.read_text())
+            if not isinstance(candidate,dict) or candidate.get('schema')!='researchhelper.current-build.v1':continue
+            raw=release_path.read_bytes()
+            if hashlib.sha256(raw).hexdigest()!=candidate['manifest_sha256']:continue
+            release=json.loads(raw);artifact=candidate['artifacts'][role]
             if (release['artifacts'][role]==artifact and Path(artifact['path']).name==original
                     and artifact['sha256']==value and artifact['bytes']==file.stat().st_size
                     and (not accepted_only or _accepted_current_candidate(root,path))):

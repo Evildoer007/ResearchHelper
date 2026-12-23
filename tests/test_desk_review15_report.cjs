@@ -89,6 +89,9 @@ test('an initial blank frame remains loading and printing is disabled', () => {
   const h = harness(), frame = h.frame();
   h.set(frame);
   assert.equal(h.panel.dataset.state, 'loading');
+  assert.equal(frame.hidden, false);
+  assert.equal(frame.inert, true);
+  assert.equal(frame.getAttribute('aria-busy'), 'true');
   assert.equal(h.retry.hidden, true);
   assert.equal(h.print.disabled, true);
   assert.equal(h.reader.isReady(frame), false);
@@ -102,6 +105,8 @@ test('a refreshed toolbar uses the readiness of the retained report frame', () =
   h.reader.updated();
   assert.equal(h.print.disabled,true);
   frame.doc=h.doc();frame.emit('load');
+  assert.equal(frame.inert,false);
+  assert.equal(frame.getAttribute('aria-busy'),'false');
   h.print.disabled=true;
   h.reader.updated();
   assert.equal(h.print.disabled,false);
@@ -116,6 +121,7 @@ test('a failed response retries exactly the saved URL in a fresh frame', () => {
   frame.emit('load');
   assert.equal(h.panel.dataset.state,'error');
   assert.equal(frame.hidden,true);
+  assert.equal(frame.inert,true);
   assert.equal(h.retry.hidden,false);
   assert.doesNotMatch(h.message.textContent,/private/);
   h.retry.focus();

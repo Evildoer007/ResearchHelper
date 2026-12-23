@@ -18,6 +18,17 @@ class TransportFailure(ContractError):
         self.code, self.http_status = code, http_status
 
 
+def public_read_interrupted(event):
+    """Recognize transient wire failures for registered anonymous GETs."""
+    if event.get('status') != '失败' or event.get('network_request_started') is not True:
+        return False
+    if type(event.get('http_status')) is int:
+        return event['http_status'] in (408, 500, 502, 503, 504)
+    return event.get('failure_code') in (
+        'connection_failed', 'connection_interrupted', 'transport_timeout',
+        'response_deadline_exceeded', 'response_incomplete')
+
+
 def run_isolated(task, spec, started, timeout, record, worker_target, *, active=None,
                  label="数据", poll_seconds=.1, cleanup_seconds=.5, authorize=None, worker_kind="network",
                  allowed_stages=None, on_stage=None, allowed_stage_diagnostics=None):
@@ -151,9 +162,15 @@ def run_isolated(task, spec, started, timeout, record, worker_target, *, active=
             code = result.get("code", "unexpected_transport_failure")
             record["failure_code"] = code
             status = result.get("http_status")
+            if type(status) is int:
+                record['http_status'] = status
             if code == "duplicate_response_field":
                 raise TransportFailure(code, label + "响应包含重复字段，未采用该响应；已派发用量保留")
-            raise TransportFailure(code, label + "连接或响应未完成；已派发用量保留，不自动重试或换源",
+            message = label + '连接或响应未完成；已派发用量保留'
+            if (spec.get('kind') not in ('official_hkex_day_close', 'official_h15_treasury_yields')
+                    and not spec.get('bounded_public_retry')):
+                message += '，不自动重试或换源'
+            raise TransportFailure(code, message,
                 status if type(status) is int else None)
     finally:
         if worker.pid is not None:

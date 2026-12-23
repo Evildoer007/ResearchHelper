@@ -15,6 +15,21 @@ test('time axes use readable days without changing missing or numeric observatio
  assert.equal(option.series[0].data[0].value??option.series[0].data[0],20241231);
 });
 
+test('daily activity keeps source dates and assigns every bar to exactly one period',()=>{
+ const labels=Array.from({length:25},(_,i)=>'2026-11-'+String(i+1).padStart(2,'0'));
+ const values=labels.map((_,i)=>1+i/20);
+ const data=frozen({labels,series:[{name:'成交量倍数',values}],unit:'倍',numberDigits:2,compactDates:true,highlightFrom:20});
+ const option=visuals.option('grouped_bar',data,'research',{width:330,height:170});
+ assert.deepEqual(plain(option.xAxis.data),labels);
+ assert.equal(option.xAxis.axisLabel.formatter(labels[24]),'11-25');
+ assert.deepEqual(plain(option.legend.data),['前期','近5个交易日']);
+ assert.notEqual(option.series[0].itemStyle.color,option.series[1].itemStyle.color);
+ values.forEach((v,i)=>{
+  assert.deepEqual(plain(option.series.map(s=>s.data[i])),i<20?[v,null]:[null,v]);
+ });
+ assert.equal(option.tooltip.formatter([{name:labels[24],value:null},{name:labels[24],value:2.2}]),'2026-11-25  2.2倍');
+});
+
 test('period legends and rendered series have the same names after conversion',()=>{
  const data=frozen({labels:['收入','利润'],periods:['20241231','20251231'],pairs:[[100,120],[9,12]],unit:'',dateLabels:dates}),before=JSON.stringify(data);
  for(const scheme of ['grouped_bar','slope']){

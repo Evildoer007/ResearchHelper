@@ -16,6 +16,64 @@ def comparison_enabled(task):
     return type(version) is int and version == 1
 
 
+def _market_evidence(results):
+    """Summarize only calculations cited by this particular market argument."""
+    from .draft_analysis import ACTIVITY_SESSIONS, PRICE_MOMENTUM, PRICE_OCCUPANCY, PRICE_PERSISTENCE, STOCK_ACTIVITY
+
+    for row in results:
+        if row['method'] in (PRICE_PERSISTENCE, PRICE_OCCUPANCY):
+            prior, recent = (len(row['inputs'][key]) for key in ('prior', 'recent'))
+            baseline = f'此前{prior}个交易日的'
+            position = {'above': '高于' + baseline + '最高收盘价', 'below': '低于' + baseline + '最低收盘价',
+                        'inside': '位于' + baseline + '收盘区间内'}[row['component']]
+            return f'近{recent}个交易日中，有{row["display"]}日收盘价{position}。'
+
+    activity = {r['component']: r for r in results if r.get('comparison_kind') in (STOCK_ACTIVITY, PRICE_MOMENTUM)}
+    if 'close' not in activity:
+        return ''
+
+    def movement(key):
+        value = Decimal(activity[key]['display'])
+        if not value:
+            return '变动不足0.01%' if Decimal(activity[key]['exact']) else '持平'
+        up, down = ('上涨', '下跌') if key == 'close' else ('增加', '减少')
+        return (up if value > 0 else down) + f'{abs(value).normalize():f}%'
+
+    price = f'近{ACTIVITY_SESSIONS}个交易日股价{movement("close")}。'
+    comparisons = defaultdict(list)
+    for key, label in (('volume', '日均成交量'), ('amount', '日均成交额')):
+        if key in activity:
+            prior = len(activity[key]['inputs']['prior'])
+            comparisons[prior].append(label + movement(key))
+    return price + ''.join(f'与此前{days}个交易日相比，' + '，'.join(items) + '。'
+                           for days, items in comparisons.items())
+
+
+def report_logic_evidence(task):
+    """Preserve declared evidence, or reconstruct it from a verified price study."""
+    draft = task.get('draft_report')
+    if not isinstance(draft, dict) or not isinstance(draft.get('logics'), list):
+        return []
+    calculations = {}
+    questions = task.get('questions') or []
+    if len(questions) == 1 and questions[0].get('market_study_answer'):
+        from .market_review import verified_market_study_answer
+
+        if verified_market_study_answer(task, draft) == questions[0]['market_study_answer']:
+            calculations = {item['id']: item for item in draft['calculations']}
+    rows = []
+    for index, logic in enumerate(draft['logics'], 1):
+        if not isinstance(logic, dict) or not isinstance(logic.get('title'), str):
+            continue
+        argument = logic.get('argument')
+        evidence = argument.get('evidence') if isinstance(argument, dict) else None
+        if not isinstance(evidence, str) or not evidence.strip():
+            evidence = _market_evidence([calculations[ref] for ref in logic['calculation_refs']]) if calculations else ''
+        if evidence:
+            rows.append(dict(position=index, title=logic['title'], evidence=evidence))
+    return rows
+
+
 def report_comparison_basis(value):
     """Select exact public conclusions; never summarize or duplicate full archives.
 

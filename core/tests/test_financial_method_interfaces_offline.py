@@ -36,9 +36,9 @@ def semantic(task):
 
 class FinancialMethodInterfacesTests(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(prefix="financial-method-interfaces-", dir=ROOT / "result/acceptance")
+        folder = tempfile.TemporaryDirectory(prefix="researchhelper-financial-method-interfaces-")
         self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
+        self.root = Path(folder.name).resolve()
         original_connect = socket.socket.connect
         def loopback_only(sock, address):
             if not isinstance(address, tuple) or address[0] not in ("127.0.0.1", "::1"):

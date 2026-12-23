@@ -10,7 +10,8 @@ from tests import ROOT
 from researchhelper.contracts import fingerprint
 from researchhelper.drafts import draft_figures, render
 from researchhelper.draft_sources import observations
-from tests.test_draft_source_types import MACRO, WEIGHTS, record, task_for
+from tests.market_observation_fixtures import retained_cpi_run
+from tests.test_draft_source_types import WEIGHTS, record, task_for
 from researchhelper.index_sources import parse_csi_workbook
 
 REAL = ROOT/'result/acceptance/one-sentence-research-q3r0y_qo/task.json'
@@ -24,6 +25,7 @@ class DraftFigureTests(unittest.TestCase):
         # Only presentation is exercised; never resume the old paid study.
         from researchhelper.drafts import compose
         cls.content = compose(task)
+        cls.macro, _ = retained_cpi_run()
 
     @classmethod
     def tearDownClass(cls):
@@ -36,32 +38,31 @@ class DraftFigureTests(unittest.TestCase):
         self.assertTrue(all(row['type'] == 'bar' for row in specs))
 
     def test_monthly_series_is_a_line_of_nine_original_points(self):
-        task = json.loads(MACRO.read_text())
-        spec = draft_figures(observations(task))[0]
+        spec = draft_figures(observations(self.macro))[0]
         self.assertEqual(spec['type'], 'line')
         self.assertEqual(spec['dates'], sorted(spec['dates']))
         self.assertEqual((spec['values'][0], spec['values'][-1]), (.2, .9))
 
     def test_missing_points_remain_gaps_instead_of_becoming_zero(self):
-        facts = observations(json.loads(MACRO.read_text()))
+        facts = observations(self.macro)
         facts[4]['value'] = None
         spec = draft_figures(facts)[0]
         self.assertIsNone(spec['values'][spec['dates'].index(facts[4]['period'])])
 
     def test_all_missing_values_use_table_without_an_empty_curve(self):
-        facts = observations(json.loads(MACRO.read_text()))
+        facts = observations(self.macro)
         for row in facts:
             row['value'] = None
         self.assertEqual(draft_figures(facts), [])
 
     def test_identical_overlap_does_not_hide_a_usable_series(self):
-        facts = observations(json.loads(MACRO.read_text()))
+        facts = observations(self.macro)
         specs = draft_figures(facts + copy.deepcopy(facts))
         self.assertEqual(len(specs), 1)
         self.assertEqual(len(specs[0]['values']), 9)
 
     def test_conflicting_source_revisions_are_not_merged(self):
-        facts = observations(json.loads(MACRO.read_text()))
+        facts = observations(self.macro)
         revised = copy.deepcopy(facts)
         for row in revised:
             row['artifact_id'] = 'different_revision'

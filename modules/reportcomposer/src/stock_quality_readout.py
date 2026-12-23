@@ -298,6 +298,8 @@ def stock_quality_readout(task, facts, calculations):
     scope = study_scope(task)
     if not scope or not (scope := resolved_study_scope(task, scope)) or not (pairs := selected_pairs(task, facts)):
         return None
+    if scope.get('annual_cash'):
+        return _annual_cash_readout(scope, pairs, list(calculations))
     from .draft_analysis import GROSS_MARGIN_EFFECT, GROSS_SCALE_EFFECT, stock_profit_attribution
     from .planning import question_driven_arguments
 
@@ -659,30 +661,180 @@ def stock_quality_readout(task, facts, calculations):
     return output
 
 
+def _annual_cash_readout(scope, pairs, calculations):
+    from .annual_cash_flow import COMPOUND_VERSION, DEPOSITS, INTERBANK, REVENUE_ATTRIBUTION_VERSION, REVENUE_COMPONENTS
+    from .draft_analysis import annual_cash_attribution
+
+    if CASH not in pairs:
+        return None
+
+    def comparison(field, method):
+        return _comparison(calculations, method, [row['id'] for row in pairs.get(field, ())])
+
+    cash_fields = (CASH, CASH_IN, CASH_OUT, RECEIPTS, PURCHASE_PAYMENTS, DEPOSITS, INTERBANK)
+    rates = {field: comparison(field, 'raw_change_v1') for field in (REVENUE, CASH, RECEIPTS)}
+    changes = {field: calc for field in (REVENUE, *cash_fields)
+               if (calc := comparison(field, 'raw_difference_v1'))}
+    if CASH not in changes:
+        return None
+    current = pairs[CASH][-1]
+    scale = current['unit'].removeprefix('人民币')
+    net = Decimal(changes[CASH]['exact'])
+    name = current.get('object_label') or current['code']
+    year = scope['year']
+
+    def headline(field):
+        ratio = rates[field]
+        return ('同比' + _movement(Decimal(ratio['exact']))) if ratio else ('较上年' + _change_amount(changes[field]))
+
+    revenue = REVENUE in changes
+    revenue_explanation = ''
+    revenue_sections = []
+    conclusion = f'{name}{year}年'
+    if revenue:
+        conclusion += '营业收入' + headline(REVENUE) + '，'
+    conclusion += '经营现金流净额' + headline(CASH) + '。'
+    if revenue:
+        detail_revenue = '营业收入取合并利润表所列营业收入项目。'
+        period_scale = pairs[REVENUE][-1]['unit'].removeprefix('人民币')
+        prior, latest = [_amount(row['raw_value'], period_scale) for row in pairs[REVENUE]]
+        sales = f'营业收入由{prior}变动至{latest}，{headline(REVENUE)}。'
+        sales_title = '营业收入与主营回款'
+        inputs, derived = [pairs[REVENUE]], [rates[REVENUE], changes[REVENUE]]
+        components = {label: comparison(field, 'raw_difference_v1') for field, label in REVENUE_COMPONENTS.values()}
+        if all(components.values()):
+            effects = {label: Decimal(calc['exact']) for label, calc in components.items()}
+            delta = Decimal(changes[REVENUE]['exact'])
+            if (sum(effects.values()) == delta
+                    and all(calc['unit'] == changes[REVENUE]['unit'] for calc in components.values())):
+                sales += '其中' + '，'.join(label + _amount_change(effect, period_scale)
+                                           for label, effect in effects.items()) + '。'
+                aligned_revenue, _ = _rank_drivers(effects, delta)
+                if aligned_revenue and abs(effects[aligned_revenue[0]]) > sum(
+                        abs(value) for label, value in effects.items() if label != aligned_revenue[0]):
+                    leader = aligned_revenue[0]
+                    direction = '增长' if delta > 0 else '回落'
+                    sales_title = f'{leader}是营收{direction}的主要来源'
+                    conclusion += sales_title+'。'
+                detail_revenue += '附注中的主营业务与其他业务收入在两期分别加总至合并营业收入。'
+                inputs.extend(pairs[field] for field, _ in REVENUE_COMPONENTS.values())
+                derived.extend(components.values())
+        if explanation := pairs[REVENUE][-1]['locator'].get('management_explanation'):
+            revenue_explanation = re.split(r'[:：]', re.sub(r'\s+', '', explanation['quote']), maxsplit=1)[-1]
+            sales += '公司在年报中说明，'+revenue_explanation
+        if RECEIPTS in changes:
+            sales += ('后续可将主营销售与销售收现对照，区分产品结构变化与跨期回款对经营表现的影响。'
+                      if scope.get('attribution_version') in (REVENUE_ATTRIBUTION_VERSION, COMPOUND_VERSION) else
+                      '结合销售收现判断主营回款。该读数也包含跨期销售收款，宜与收入和应收周转共同观察。')
+        revenue_sections.append(_section(sales_title, sales, inputs, derived, detail=detail_revenue))
+    aligned, offsets = [], []
+    cash_text = ''
+    title = '合并经营现金流的变化'
+    bridge = annual_cash_attribution(pairs)
+    if bridge:
+        effects = {name: item['value'] for name, item in bridge['effects'].items()}
+        aligned, offsets = _rank_drivers(effects, net)
+        lead = aligned[:2] if net else offsets[:2]
+        rest = net - sum(effects[item] for item in lead)
+        if lead:
+            cash_text = '变动最大的同向项目为' if net and len(lead) > 1 else '分项变化中，'
+            cash_text += _contributions(effects, lead, scale) + '。'
+            if rest:
+                cash_text += '其余收支合计' + ('贡献' if rest > 0 else '拖累') + _driver_amount(rest, scale) + '。'
+            finance_labels = {name for name, item in bridge['effects'].items()
+                              if item['fields'] in ((DEPOSITS,), (INTERBANK,))}
+            if len(finance_labels) == 2 and set(lead) == finance_labels:
+                title = '财务资金收支主导现金流变动'
+                conclusion += ('现金流上升主要来自两项财务资金收支改善。' if net > 0
+                               else '现金流回落主要来自两项财务资金收支。')
+            elif net:
+                title = f'{lead[0]}{("支撑" if net > 0 else "拖累")}经营现金流'
+
+    changes_text = f'报告期经营现金流净额为{_amount(current["raw_value"], scale)}，较上年{_change_amount(changes[CASH])}。'
+    detail = ''
+    if aligned or offsets:
+        detail = ('现金流变动按合并报表的流入和流出比较。流入项目按金额增量计入，流出项目按金额增量的相反方向计入。'
+                  '两期经营流入扣除经营流出均与净额相符。')
+        if RECEIPTS in changes:
+            cash_text += f'同期销售收现{headline(RECEIPTS)}。'
+    note = current['locator'].get('management_explanation')
+    if note:
+        note_text = re.sub(r'\s+', '', note['quote'])
+        cash_text += f'公司在年报中说明，{note_text}'
+
+    used = [field for field in cash_fields if field in changes]
+    sections = [*revenue_sections, _section(title, changes_text+cash_text, [pairs[field] for field in used],
+                 [rates[CASH], rates[RECEIPTS], *(changes[field] for field in used)], detail=detail)]
+    if bridge:
+        sections[-1]['annual_cash_bridge'] = True
+    gaps = []
+    if scope.get('revenue_requested') and not revenue:
+        gaps.append('两期营业收入未形成可比读数。')
+    elif scope.get('revenue_explanation_requested') and not revenue_explanation:
+        gaps.append('仅凭收入对照无法区分销量、售价与产品组合对营收变动的影响。')
+    if not (aligned or offsets or note):
+        gaps.append('现有披露不足以归因经营现金流变动。')
+    risks = ['后续销售回款或经营付款节奏变化，均可能改变现金流表现。']
+    if DEPOSITS in changes or INTERBANK in changes:
+        risks = ['集团成员资金往来和同业存放时点变化，可能继续放大合并经营现金流波动。'
+                 '后续可结合销售收现及采购付款判断主营现金回流的持续性。']
+    title = (f'{name}{year}年营业收入与经营现金流' if revenue_explanation or scope.get('revenue_explanation_requested')
+             else f'{name}{year}年经营现金流研究')
+    return dict(title=title, conclusion=conclusion,
+                sections=sections, risks=risks, gaps=gaps, judgment='经营现金流同比核对', organization='mechanism')
+
+
 def verified_stock_quality_answer(task, draft):
     from .draft_analysis import current_analysis
-    from .draft_sources import observations
+    from .draft_sources import direct_compound_scope, observations
 
-    if (task.get('run_mode') not in ('direct', 'local_draft') or draft.get('origin') != 'data_outline'
-            or not (scope := study_scope(task)) or scope.get('whole_question') is False
+    if (draft.get('origin') != 'data_outline'
+            or not (scope := study_scope(task))
+            or task.get('run_mode') not in (('direct', 'local_draft', 'host') if scope.get('annual_cash')
+                                           else ('direct', 'local_draft'))
             or not (scope := resolved_study_scope(task, scope)) or task['input_hash'] != input_fingerprint(task)):
         return None
+    if scope.get('annual_cash') and draft.get('readout_gaps'):
+        return None
+    compound = None
+    if scope.get('whole_question') is False:
+        compound = direct_compound_scope(task) if scope.get('annual_cash') else None
+        if not compound or not compound.get('annual_cash'):
+            return None
     facts = observations(task)
     used = [row for row in facts if row.get('locator', {}).get('kind') == CELL_KIND]
     if used != [row for row in draft['facts'] if row.get('locator', {}).get('kind') == CELL_KIND]:
         return None
     analysis = current_analysis(task, facts)
     readout = stock_quality_readout(task, used, analysis.get('results', ()))
-    if not readout or readout['gaps'] or readout['conclusion'] != draft['conclusion']:
+    if not readout or readout['gaps']:
         return None
     fields = ('title', 'analysis', 'data_refs', 'source_refs', 'calculation_refs')
     if task.get(POLICY) == QUALITY_BRIDGE_VERSION:
         fields += ('detail_analysis',)
     expected = [{key: row.get(key) for key in fields} for row in readout['sections']]
-    if [{key: row.get(key) for key in fields} for row in draft['logics']] != expected:
+    submitted = [{key: row.get(key) for key in fields} for row in draft['logics']]
+    market = None
+    if compound:
+        from .draft_readout import verified_compound_market_targets
+        from .drafts import normalize_report
+
+        if (facts != draft['facts'] or submitted[:len(expected)] != expected
+                or not draft['conclusion'].startswith(readout['conclusion'])):
+            return None
+        replay = normalize_report({}, task, facts, retained_data_only=task['run_mode'] == 'local_draft')
+        if any(replay.get(key) != draft.get(key) for key in ('conclusion', 'organization', 'logics', 'quantity_links')):
+            return None
+        market = verified_compound_market_targets(task, draft, facts, compound, scope['question_id'])
+        if not market:
+            return None
+    elif submitted != expected or readout['conclusion'] != draft['conclusion']:
         return None
     pairs = selected_pairs(task, used)
-    return dict(version=1, task_id=task['id'], research_version=task['version'], input_hash=task['input_hash'],
+    answer = dict(version=1, task_id=task['id'], research_version=task['version'], input_hash=task['input_hash'],
         question_id=scope['question_id'], issuer_code=next(iter(pairs.values()))[-1]['code'], periods=scope['periods'],
         judgment=readout['judgment'], facts_hash=fingerprint(used),
-        answer_hash=fingerprint(dict(conclusion=readout['conclusion'], sections=expected)))
+        answer_hash=fingerprint(dict(conclusion=draft['conclusion'], sections=submitted)))
+    if market:
+        answer['market'] = market
+    return answer

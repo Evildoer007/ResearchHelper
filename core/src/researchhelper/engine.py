@@ -581,6 +581,8 @@ class ResearchAgent:
         from .monthly_statistics import (POLICY as MONTHLY_STATISTICS_POLICY, PRICE_READOUT_POLICY,
                                          VERSION as MONTHLY_STATISTICS_VERSION)
         from .nfra_bank_statistics import POLICY as NFRA_STATISTICS_POLICY
+        from .sse_financial_overview import POLICY as SSE_FINANCIAL_OVERVIEW_POLICY
+        from .annual_cash_flow import POLICY as ANNUAL_CASH_POLICY, VERSION as ANNUAL_CASH_VERSION
         from .stock_quality import (COMPANY_SCOPE_VERSION, OPEN_COMPANY_POLICY, POLICY as STOCK_QUALITY_POLICY,
                                     QUALITY_BRIDGE_VERSION, STRATEGY_POLICY as STOCK_STRATEGY_POLICY)
         from .stock_quality_readout import PUBLICATION_POLICY as STOCK_PUBLICATION_POLICY
@@ -592,6 +594,8 @@ class ResearchAgent:
         task[CURVE_WRITING_POLICY] = 1
         task[LPR_POLICY] = 1
         task[NFRA_STATISTICS_POLICY] = 1
+        task[SSE_FINANCIAL_OVERVIEW_POLICY] = 1
+        task[ANNUAL_CASH_POLICY] = ANNUAL_CASH_VERSION
         task[BROKER_READING_POLICY] = 1
         task[MAINLAND_POLICY] = 1
         task[MIIT_POLICY] = 1
@@ -922,10 +926,12 @@ class ResearchAgent:
                                     HISTORICAL_ORIGINAL_POLICY)
         from .economic_sources import (CATALOGUE_READOUT_POLICY, DIRECT_ECONOMIC_POLICY, DIRECT_ECONOMIC_VERSION,
                                        DRAFT_PERIOD_POLICY, DRAFT_PERIOD_VERSION)
-        from .financial_sources import FINANCIAL_ANSWER_POLICY, PEER_FINANCIAL_POLICY, STATED_FINANCIAL_POLICY, STATED_FINANCIAL_VERSION
+        from .financial_sources import (FINANCIAL_ANSWER_POLICY, PEER_FINANCIAL_POLICY, STATED_FINANCIAL_INPUT_POLICY,
+                                         STATED_FINANCIAL_POLICY, STATED_FINANCIAL_VERSION)
         from .financial_data import CASH_BRIDGE_POLICY
         from .mainland_quotes import ETF_LATEST_POLICY as ETF_LATEST_CLOSE_POLICY, STOCK_LATEST_POLICY
-        from .mainland_quotes import WINDOW_POLICY as MAINLAND_CLOSE_WINDOW_POLICY
+        from .mainland_quotes import (DATED_POLICY as MAINLAND_DATED_CLOSE_POLICY,
+                                      WINDOW_POLICY as MAINLAND_CLOSE_WINDOW_POLICY)
         from .draft_filing_amounts import SEGMENT_COMPARISON_POLICY
         from .index_sources import (DRAFT_WEIGHT_POLICY, DRAFT_WEIGHT_VERSION, INDUSTRY_SAMPLE_POLICY,
                                     INDUSTRY_SAMPLE_VERSION)
@@ -933,9 +939,10 @@ class ResearchAgent:
         from .hkex_schedule import POLICY as HKEX_SCHEDULE_POLICY, VERSION as HKEX_SCHEDULE_VERSION
         from .mainland_schedule import POLICY as MAINLAND_SCHEDULE_POLICY, VERSION as MAINLAND_SCHEDULE_VERSION
         from .market_calendar import (CLOSE_ANSWER_POLICY, LATEST_SESSION_CALCULATION_POLICY, LATEST_SESSION_CALCULATION_VERSION, LIQUIDITY_POLICY,
-                                      NAMED_INDEX_MARKET_POLICY, NAMED_INDEX_MARKET_VERSION,
-                                      QUOTE_ENDPOINT_POLICY, QUOTE_ENDPOINT_VERSION)
-        from .market_series import (DRAFT_SERIES_WINDOW_POLICY, HISTORICAL_DAILY_POLICY, NAV_INTERVAL_POLICY,
+                                      LIQUIDITY_VERSION, MARKET_BRIEF_POLICY, MARKET_BRIEF_VERSION, NAMED_INDEX_MARKET_POLICY, NAMED_INDEX_MARKET_VERSION,
+                                      STOCK_ACTIVITY_POLICY, STOCK_ACTIVITY_VERSION,
+                                      QUOTE_ENDPOINT_POLICY, QUOTE_ENDPOINT_VERSION, TRAILING_MARKET_POLICY, TRAILING_MARKET_VERSION)
+        from .market_series import (DRAFT_SERIES_WINDOW_POLICY, DRAFT_SERIES_WINDOW_VERSION, HISTORICAL_DAILY_POLICY, NAV_INTERVAL_POLICY,
                                     NAV_INTERVAL_VERSION, NAV_SOURCE_POLICY,
                                     OBSERVATION_POLICY, OBSERVATION_VERSION, STATED_LATEST_POLICY, STATED_LATEST_VERSION,
                                     VALUATION_HISTORY_POLICY, VALUATION_HISTORY_VERSION,
@@ -952,6 +959,7 @@ class ResearchAgent:
         task[FINANCIAL_PERIOD_GAP_POLICY] = FINANCIAL_PERIOD_GAP_VERSION
         task[FINANCIAL_ANSWER_POLICY] = 1
         task[STATED_FINANCIAL_POLICY] = STATED_FINANCIAL_VERSION
+        task[STATED_FINANCIAL_INPUT_POLICY] = 1
         task[PEER_FINANCIAL_POLICY] = 2
         task[INDUSTRY_SAMPLE_POLICY] = INDUSTRY_SAMPLE_VERSION
         task[CASH_BRIDGE_POLICY] = 1
@@ -966,11 +974,15 @@ class ResearchAgent:
         task[ETF_LATEST_CLOSE_POLICY] = 1
         task[STOCK_LATEST_POLICY] = 1
         task[MAINLAND_CLOSE_WINDOW_POLICY] = 1
+        task[MAINLAND_DATED_CLOSE_POLICY] = 1
         task[HKEX_SCHEDULE_POLICY] = HKEX_SCHEDULE_VERSION
         task[MAINLAND_SCHEDULE_POLICY] = MAINLAND_SCHEDULE_VERSION
         task[CLOSE_ANSWER_POLICY] = 1
         task[INTRADAY_POLICY] = 1
-        task[LIQUIDITY_POLICY] = 1
+        task[LIQUIDITY_POLICY] = LIQUIDITY_VERSION
+        task[MARKET_BRIEF_POLICY] = MARKET_BRIEF_VERSION
+        task[TRAILING_MARKET_POLICY] = TRAILING_MARKET_VERSION
+        task[STOCK_ACTIVITY_POLICY] = STOCK_ACTIVITY_VERSION
         task[NAMED_INDEX_MARKET_POLICY] = NAMED_INDEX_MARKET_VERSION
         task[LATEST_SESSION_CALCULATION_POLICY] = LATEST_SESSION_CALCULATION_VERSION
         task[NAV_INTERVAL_POLICY] = NAV_INTERVAL_VERSION
@@ -980,7 +992,7 @@ class ResearchAgent:
         task[VALUATION_ATTRIBUTION_POLICY] = VALUATION_ATTRIBUTION_VERSION
         task[DRAFT_READING_POLICY] = DRAFT_READING_VERSION
         task[DRAFT_EDITORIAL_POLICY] = DRAFT_EDITORIAL_VERSION
-        task[DRAFT_SERIES_WINDOW_POLICY] = 1
+        task[DRAFT_SERIES_WINDOW_POLICY] = DRAFT_SERIES_WINDOW_VERSION
         task[QUESTION_ARGUMENT_POLICY] = 1
         task[DRAFT_DEFINITION_POLICY] = 1
         if task.get('research_mode') == 'historical':
@@ -1001,6 +1013,8 @@ class ResearchAgent:
         paper = previous.get('draft_report')
         if not isinstance(paper, dict):
             return None
+        if paper.get('market_outline'):
+            return paper['conclusion']
         logics = [item for item in paper.get('logics', []) if isinstance(item, dict)]
         lines = ['研究初稿，尚未独立复核：' + str(paper.get('title') or '研究报告')]
         def quote(index):
@@ -1019,6 +1033,8 @@ class ResearchAgent:
         paper = previous.get('draft_report')
         if not isinstance(paper, dict):
             return None
+        if paper.get('market_outline'):
+            return paper['conclusion']
         lines = []
         if isinstance(paper.get('conclusion'), str) and paper['conclusion']:
             lines.append('核心结论：' + conversation_excerpt(paper['conclusion'], 430)['text'])
@@ -1243,7 +1259,9 @@ class ResearchAgent:
             gaps = ["未解决：" + item for item in previous["gaps"]]
             prior_answer = "\n".join(conclusions + gaps) or "本轮尚未形成研究结论。"
             working_answer = self._draft_conversation_summary(previous) or prior_answer
-            snapshot = self._message("assistant", prior_answer, previous)
+            from .stock_names import pending_market_prompt, resolved_followup
+
+            snapshot = self._message("assistant", pending_market_prompt(previous) or prior_answer, previous)
             snapshot.update(status=previous["status"], delivery=copy.deepcopy(previous.get("delivery")))
             history.append(snapshot)
             # Prepare the new task's policy before resolving the new message.
@@ -1251,7 +1269,8 @@ class ResearchAgent:
             # uses the same grammar that its acquisition will later consume.
             # A new message has its own research obligation. The parent's
             # opportunity/comparison/document-only intent must not constrain it.
-            related = self._prepare_task(message.strip(),
+            question = resolved_followup(previous, message.strip()) or message.strip()
+            related = self._prepare_task(question,
                                   objects=[], limits=previous["ledger"]["limits"], parent=ident,
                                   cutoff=previous['cutoff'] if previous.get('research_mode') == 'historical' else None,
                                   research_mode=previous.get("research_mode"), submission=submission, inherited_cutoff=True)
@@ -5855,7 +5874,12 @@ class ResearchAgent:
             version = self._get(ident)["version"]
         if type(version) is not int or version < 1:
             raise ContractError("报告版本无效")
-        return self.archive.report(ident, version)
+        report = self.archive.report(ident, version)
+        from .sse_financial_overview import has_legacy_revenue_mapping
+
+        if has_legacy_revenue_mapping(report['content']):
+            raise ContractError('该版报告引用的上交所概览列为营业总收入。请更新研究，按财务报表核对营业收入后重新交付。')
+        return report
 
     def submit(self, ident, module_request, result):
         """Shared App/Skill binding check for externally produced module artifacts."""

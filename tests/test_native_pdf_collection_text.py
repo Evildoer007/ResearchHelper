@@ -1,14 +1,20 @@
 """Independent six-case extraction checks; keep prior failures unchanged."""
+import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import sys
 import unittest
+from zipfile import ZipFile
 from pypdf import PdfReader
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tests.native_pdf_text import pdf_text_key
+
+COLLECTION = ROOT / 'tests/fixtures/native-print/collection.zip'
+COLLECTION_SHA256 = 'ea9618be876b217eb74c9cf795a6f1b88f857268c5a556fb16b167d7fb9ab725'
 
 
 class NativePDFCollectionText(unittest.TestCase):
@@ -26,20 +32,37 @@ class NativePDFCollectionText(unittest.TestCase):
                 self.assertNotEqual(pdf_text_key(text), expected)
 
     def test_all_client_blocks_in_both_variants_of_six_papers(self):
-        output = Path(os.environ.get('RESEARCHHELPER_PRINT_COLLECTION',
-            str(ROOT / 'result/acceptance/native-print-collection-qxo5bws5'))).resolve()
-        self.assertTrue(output.is_relative_to(ROOT / 'result/acceptance'))
-        receipt = json.loads((output / 'receipt.json').read_text())
+        current = os.environ.get('RESEARCHHELPER_PRINT_COLLECTION')
+        if current:
+            output = Path(current).resolve()
+            self.assertTrue(output.is_relative_to(ROOT / 'result/acceptance'))
+            self.check_collection(lambda name: (output / name).read_bytes())
+            return
+        raw = COLLECTION.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), COLLECTION_SHA256)
+        with ZipFile(BytesIO(raw)) as fixture:
+            self.check_collection(fixture.read)
+
+    def check_collection(self, read):
+        receipt = json.loads(read('receipt.json'))
         self.assertEqual(set(receipt['cases']), {'semi', 'ipo', 'broker', 'consumer', 'medicine', 'internet'})
-        for key in receipt['cases']:
-            blocks = json.loads((output / key / 'client-blocks.json').read_text())
+        for key, case in receipt['cases'].items():
+            blocks = json.loads(read(f'{key}/client-blocks.json'))
+            self.assertTrue(blocks and all(block.strip() for block in blocks), key)
+            self.assertEqual(len(blocks), case['complete_client_blocks_preserved'])
+            texts = []
             for variant in ('closed-reader', 'open-reader'):
-                pdf = PdfReader(output / key / (variant + '.pdf'))
+                pdf = PdfReader(BytesIO(read(f'{key}/{variant}.pdf')))
                 self.assertEqual(len(pdf.pages), 1)
-                text = pdf_text_key(''.join(page.extract_text() or '' for page in pdf.pages))
+                page = pdf.pages[0]
+                self.assertAlmostEqual(float(page.mediabox.width), 595.28, delta=1)
+                self.assertAlmostEqual(float(page.mediabox.height), 841.89, delta=1)
+                text = pdf_text_key(page.extract_text() or '')
+                texts.append(text)
                 for block in blocks:
                     with self.subTest(case=key, variant=variant, block=block):
                         self.assertIn(pdf_text_key(block), text)
+            self.assertEqual(texts[0], texts[1], key)
 
 
 if __name__ == '__main__':

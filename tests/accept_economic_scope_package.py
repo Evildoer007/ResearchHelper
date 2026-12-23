@@ -8,11 +8,10 @@ import hashlib
 import json
 
 from lxml import html
-from tests import ROOT
 from tests.accept_financial_subject_package import run as run_replay
+from tests.market_observation_fixtures import CPI_ARCHIVE, retained_cpi_run
 
-SOURCE=ROOT/'result/acceptance/economic-discovery-live-20261023-v1/task.json'
-original=json.loads(SOURCE.read_text())
+original, _ = retained_cpi_run()
 INPUTS={row['operation']:dict(parameters=row['parameters'],snapshot=row['snapshot'])
     for row in original['source_records'] if row['operation'] in ('search_edb','edb_service')}
 PROPOSAL=dict(title='CPI读数回放验收',conclusion='比较可用CPI读数的期间变化，不以同期变动推断贡献或因果。',
@@ -88,6 +87,6 @@ CONFIGURATION=dict(output_folder='economic-window-scope-20261104',
 
 
 if __name__=='__main__':
-    before=hashlib.sha256(SOURCE.read_bytes()).hexdigest()
+    before = CPI_ARCHIVE.read_bytes()
     try:run_replay(CONFIGURATION)
-    finally:assert hashlib.sha256(SOURCE.read_bytes()).hexdigest()==before
+    finally:assert CPI_ARCHIVE.read_bytes() == before

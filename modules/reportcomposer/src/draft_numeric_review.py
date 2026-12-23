@@ -9,7 +9,7 @@ from .draft_sources import (CLIENT_COPY_ATTRIBUTION_VERSION, CLIENT_COPY_MARKET_
                             CLIENT_COPY_MARKET_LEVEL_VERSION, CLIENT_COPY_POLICY, CLIENT_COPY_VERSIONS,
                             _sequence_day, client_observation_links_enabled,
                             disclosure_excerpt_hash, historical_original_scope, writing_context)
-from .draft_analysis import (FINANCIAL, NAV_FIELDS, VALUATION_ATTRIBUTION, VALUATION_POSITION,
+from .draft_analysis import (FINANCIAL, NAV_FIELDS, STOCK_BENCHMARK_SPREAD, VALUATION_ATTRIBUTION, VALUATION_POSITION,
                              YIELD_BASIS_POINTS, YIELD_CURVE_SHIFT, _day)
 from .draft_economic_scope import (DraftEconomicScope, continuation_window, generic_reading, preceding_comparison_window,
                                   observation_window, reading_change, reading_pair)
@@ -598,6 +598,62 @@ def _measure_matches(value, unit, number, prefix):
         return False
 
 
+_BENCHMARK_RETURN = re.compile(r'(?P<direction>上涨|下跌|上行|回落|上升|下降|走低|走高|涨幅|跌幅|涨跌幅)'
+                               r'(?:\s*(?:为|约|约为|了))?\s*$')
+_BENCHMARK_SPREAD = re.compile(r'(?P<direction>跑赢|跑输|领先|落后|高于|低于|(?:涨跌幅差|收益差)(?:为|约为))'
+                               r'(?:\s*(?:约|了))?\s*$')
+_SAME_MARKET_WINDOW = re.compile(r'同期|同窗|同区间|同一(?:窗口|区间|期间)')
+_DIFFERENT_MARKET_RETURN = re.compile(
+    r'含分红|全收益|总回报|总收益|(?<!未)(?<!不)复权|风险调整|因子|Beta|Alpha|\bα\b|\bβ\b', re.I)
+
+
+def _stock_benchmark_reading(number, prefix, statement, paragraph, scope, spreads, changes):
+    """Select a named benchmark and its four dated inputs before checking the number."""
+    from .event_market import MAINLAND_INDEXES, stated_index_mentions
+
+    if not spreads or 'interval' in number or _DIFFERENT_MARKET_RETURN.search(prefix):
+        return None
+    relative = number['unit'] == '百分点'
+    direction = (_BENCHMARK_SPREAD if relative else _BENCHMARK_RETURN).search(prefix)
+    if direction is None or number['unit'] not in ('%', '百分点'):
+        return None
+    codes = {code for _, code in stated_index_mentions(prefix) if code in MAINLAND_INDEXES}
+    if not codes and relative:
+        codes = {code for _, code in stated_index_mentions(statement) if code in MAINLAND_INDEXES}
+    names = {MAINLAND_INDEXES[code][0] for code in codes}
+    if not names:
+        return None
+    windows = draft_day_intervals(statement)
+    if not windows and _SAME_MARKET_WINDOW.search(statement):
+        windows = draft_day_intervals(paragraph)
+    if len(names) != 1 or not windows or scope.base is not None:
+        return False
+    _, _, first, last = windows[-1]
+    observed = scope._replace(period=DraftPeriod(str(last.year), last.strftime('%m%d'), first.strftime('%Y%m%d')))
+    if not draft_quantity_scopes_match(scope, observed):
+        return False
+    matching = [item for item in spreads if item['benchmark_name'] in names
+                and (item['window_start'], item['window_end']) == (first.isoformat(), last.isoformat())
+                and (not scope.code or scope.code in codes or scope.code in (item['code'], item['benchmark_code']))]
+    if not relative:
+        matching = list({row['id']: row for item in matching
+                         if (row := changes.get(tuple(item['data_refs'][2:]))) is not None}.values())
+    if len(matching) != 1:
+        return False
+    reading, = matching
+    verb = direction['direction']
+    if verb in ('跑输', '落后', '低于', '下跌', '回落', '下降', '走低', '跌幅'):
+        marker = '下跌'
+    elif verb in ('跑赢', '领先', '高于', '上涨', '上行', '上升', '走高', '涨幅'):
+        marker = '上涨'
+    else:
+        marker = ''
+    if (marker and Decimal(reading['exact']) == 0
+            or not _measure_matches(reading['exact'], reading['unit'], number, marker)):
+        return False
+    return reading
+
+
 def _draft_numbers(clause, *, market_preface=False, dated_market_levels=False, market_day=None,
                    check_qualifiers=False, check_ranges=False):
     from .publication_content import _VALUATION_QUOTE
@@ -907,6 +963,10 @@ def review_draft_quantities(task, proposal, facts, calculations, *, financial_sc
                   and (not limited or ident in row_ids)]
         calcs = [calc for calc in calculations if not limited or calc['id'] in calculation_ids
                  or bool(set(calc['data_refs']) & row_ids)]
+        stock_spreads = [calc for calc in calcs if calc.get('comparison_kind') == STOCK_BENCHMARK_SPREAD
+                         and calc.get('benchmark_name') and (not limited or calc['id'] in calculation_ids
+                         or set(calc['data_refs']) <= row_ids)]
+        series_changes = {tuple(calc['data_refs']): calc for calc in calculations if calc['method'] == 'raw_change_v1'}
         if calculation_ids:
             chosen += [rows[ref] for calc in calcs if calc['id'] in calculation_ids
                        for ref in calc['data_refs'] if ref in rows and ref not in row_ids
@@ -1101,6 +1161,23 @@ def review_draft_quantities(task, proposal, facts, calculations, *, financial_sc
                 name, field = measure(prefix, number, suffix, title)
                 local = scope.list_context or clause[phrase_start:number['start']]
                 before = text[statement_start:clause_start]
+                if stock_spreads and not _projected(before + prefix):
+                    start = text.rfind('\n', 0, statement_start) + 1
+                    reading = _stock_benchmark_reading(number, prefix, before + prefix,
+                        text[start:clause_start], scope, stock_spreads, series_changes)
+                    if reading is False:
+                        unsupported.append((number, '同期基准比较'))
+                        continue
+                    if reading is not None:
+                        if evidence_scope is not None:
+                            evidence_scope['refs'].update(reading['data_refs'])
+                        if bound_calculations is not None:
+                            bound_calculations.append(reading['id'])
+                        if quantity_links is not None:
+                            links.append(dict(start=number['start'], end=number['end'], original=number['text'],
+                                kind='stock_benchmark', data_refs=reading['data_refs'], calculation_refs=[reading['id']],
+                                calculation_hash=fingerprint(reading)))
+                        continue
                 rate = _rate_candidates(clause, before, scope, title, number_index, numbers, chosen, calcs)
                 if rate is not None and not _projected(before + prefix):
                     is_rate_level, matching, direction = rate

@@ -5,10 +5,17 @@ from unittest.mock import patch
 from types import SimpleNamespace
 from tests import ROOT
 from researchhelper.contracts import ContractError
-from researchhelper.html_pdf import _normalize_quartz_xref, render_saved_html
+from researchhelper.html_pdf import _normalize_quartz_xref, _searchable_cmap, render_saved_html
 
 
 class HTMLPDFExportTests(unittest.TestCase):
+    def test_copy_text_uses_only_singleton_glyphs_backed_by_original_characters(self):
+        mapping = b'<1111><1111><2f00>\n<22><2edb>\n<3333><3335><2f00>\n<4444><4444><0025>'
+        self.assertEqual(_searchable_cmap(mapping, '策略逻辑一 风险提示'.encode()),
+                         b'<1111><1111><4e00>\n<22><98ce>\n<3333><3335><2f00>\n<4444><4444><0025>')
+        for source in ('只有无关文字', '⼀一⻛风'):
+            self.assertEqual(_searchable_cmap(mapping, source.encode()), mapping)
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name).resolve();self.worker=self.root/'app/tools/ResearchHelperHTMLPDF'
@@ -146,6 +153,67 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 
 @unittest.skipUnless(os.environ.get('RESEARCHHELPER_NATIVE_PDF')=='1','Requires the explicitly built macOS worker')
 class NativeHTMLPDFTests(unittest.TestCase):
+    def test_chinese_copy_and_search_match_the_actual_text_without_normalization(self):
+        from pypdf import PdfReader
+        words = ['光大证券', '金融创新业务总部', '策略逻辑一', '策略逻辑二', '风险提示',
+                 '人民币', '现金转化', '净利润', '2026-11-24', '12.85%']
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'report.html'
+            path.write_text('<!doctype html><meta charset="utf-8"><style>body{font:14px "PingFang SC"}</style>'
+                            '<main><h2>风险提示</h2>' + ''.join(f'<p>{word}</p>' for word in words) + '</main>')
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            pdf = render_saved_html(path, expected_sha256=digest, resources=ROOT)
+            reader = PdfReader(io.BytesIO(pdf), strict=True)
+            text = ''.join(page.extract_text() for page in reader.pages)
+            for word in words:
+                self.assertIn(word, text)
+            self.assertEqual(text.count('风险提示'), 2)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+
+    def test_archived_source_footer_prints_with_the_final_reading(self):
+        from unicodedata import normalize
+        from pypdf import PdfReader
+        from researchhelper.report_designer import STYLE, TEMPLATE_SCRIPT
+
+        bootstrap = ('/* Offline print-only table groups. Original rows and reading DOM stay intact. */'
+                     'window.RHTablePrint={prepare(){}};')
+        script = TEMPLATE_SCRIPT.replace('__PAPER_FIGURES__', '[]')
+        from itertools import product
+        for prefix, workpaper_source in product(('来源', '示例来源'), ('ExchangeDaily', 'Independent filing')):
+            with self.subTest(prefix=prefix, workpaper_source=workpaper_source), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp)/'report.html'
+                path.write_text(f'''<!doctype html><html><head><meta charset="utf-8"><style>
+                    body {{ margin:0;font:14px/1.4 sans-serif }}
+                    .report-source-line {{border-top:1px solid #bbb;padding-top:3px}}
+                    [hidden] {{display:none!important}}
+                    {STYLE}</style></head><body class="rh-publication" data-report-variant="detailed">
+                    <main><div style="height:1034px">EARLIER RESEARCH</div>
+                    <section class="strategy"><div class="logic-detail">
+                    <div class="calculation-reading publication-detail-unit"><h3>Calculation</h3>
+                    <p>FINAL OBSERVATION 1532.88</p></div>
+                    <div class="publication-detail-unit"><h3>原始来源</h3><p>{workpaper_source}</p></div>
+                    </div></section><div class="paper-supporting"></div>
+                    <footer class="report-source-line"><p>{prefix}：<a href="https://www.sse.com.cn/">ExchangeDaily</a>
+                    <a href="#complete-report-data">ReaderControl</a></p></footer></main>
+                    <script>{bootstrap}</script><script>{script}</script>
+                    <script id="rh-publication-document" type="application/json">{{}}</script></body></html>''')
+                frozen = path.read_bytes()
+                pdf = PdfReader(io.BytesIO(render_saved_html(path, expected_sha256=hashlib.sha256(frozen).hexdigest(),
+                                                            resources=ROOT)))
+                text = [normalize('NFKC', page.extract_text()) for page in pdf.pages]
+                self.assertIn('FINAL OBSERVATION 1532.88', text[-1])
+                self.assertEqual(''.join(text).count('ExchangeDaily'), 1)
+                self.assertIn('ExchangeDaily', text[-1])
+                self.assertIn(prefix, ''.join(text[-1].split()))
+                self.assertNotIn('ReaderControl', ''.join(text))
+                if workpaper_source != 'ExchangeDaily':
+                    self.assertIn(workpaper_source, text[-1])
+                annotations = [ref.get_object() for ref in pdf.pages[-1].get('/Annots', [])]
+                links = [link['/A']['/URI'] for link in annotations
+                         if '/A' in link and '/URI' in link['/A']]
+                self.assertIn('https://www.sse.com.cn/', links)
+                self.assertEqual(path.read_bytes(), frozen)
+
     def test_risk_heading_keeps_opening_lines_while_long_risk_can_split(self):
         from researchhelper.report_designer import RISK_PRINT_STYLE
         from pypdf import PdfReader
@@ -272,7 +340,7 @@ class QuartzReferenceTableTests(unittest.TestCase):
     """Synthetic fixed-width table with a real, reachable URI annotation."""
 
     @staticmethod
-    def example(*, missing=True, referred=False, occupied=False, invalid_stream=False):
+    def example(*, missing=True, referred=False, occupied=False, invalid_stream=False, extra_slots=False):
         bodies = [
             b'<< /Type /Catalog /Pages 2 0 R >>',
             b'<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
@@ -280,6 +348,8 @@ class QuartzReferenceTableTests(unittest.TestCase):
             b'(existing object)' if occupied else None,
             b'<< /Producer (macOS Version 15.7.8 Quartz PDFContext) >>',
             b'<< /Type /Annot /Subtype /Link /Rect [1 1 15 15] /A << /S /URI /URI (https://example.invalid/) >> >>']
+        if extra_slots:
+            bodies.extend([None, b'(retained object)', None])
         if invalid_stream:
             bodies.append(b'<< /Length 3 /Filter /FlateDecode >>\nstream\nabc\nendstream')
         if referred:
@@ -292,7 +362,7 @@ class QuartzReferenceTableTests(unittest.TestCase):
                 header = (b'004 % alternative header\n00 obj\n' if number == 4 and occupied == 'alternative'
                           else f'{number} 0 obj\n'.encode())
                 data.extend(header + body + b'\nendobj\n')
-            if number == 4:
+            if number == 4 or body is None:
                 entries.append(b'0000000000 00000 n \n' if missing else b'0000000000 00001 f \n')
             else:
                 entries.append(f'{offset:010d} 00000 n \n'.encode())
@@ -317,6 +387,30 @@ class QuartzReferenceTableTests(unittest.TestCase):
             page = PdfReader(io.BytesIO(data), strict=True).pages[0]
             self.assertEqual(list(page.mediabox), [0, 0, 595, 842])
             self.assertEqual(page['/Annots'][0].get_object()['/A']['/URI'], 'https://example.invalid/')
+
+    def test_multiple_quartz_gaps_form_one_free_list_and_preserve_every_live_offset(self):
+        from pypdf import PdfReader
+        raw = self.example(extra_slots=True)
+        with patch('researchhelper.html_pdf.sys.platform', 'darwin'), patch('researchhelper.html_pdf.subprocess.run') as verify:
+            fixed = _normalize_quartz_xref(raw, Path('/private/worker'))
+            verify.assert_called_once()
+            self.assertIs(_normalize_quartz_xref(fixed, Path('/private/worker')), fixed)
+        self.assertEqual(len(fixed), len(raw))
+        original, table = raw.split(b'xref\n0 10\n')
+        entries = table.split(b'trailer\n')[0].splitlines(keepends=True)
+        entries[0] = b'0000000004 65535 f \n'
+        entries[4] = b'0000000007 00001 f \n'
+        entries[7] = b'0000000009 00001 f \n'
+        entries[9] = b'0000000000 00001 f \n'
+        self.assertEqual(fixed, original + b'xref\n0 10\n' + b''.join(entries) + table[len(entries)*20:])
+        page = PdfReader(io.BytesIO(fixed), strict=True).pages[0]
+        self.assertEqual(page['/Annots'][0].get_object()['/A']['/URI'], 'https://example.invalid/')
+
+    def test_one_referenced_gap_prevents_any_partial_repair(self):
+        raw = self.example(extra_slots=True).replace(b'/ID [', b'/Extra 009 % reserved\n00 R /ID [')
+        with patch('researchhelper.html_pdf.sys.platform', 'darwin'), patch('researchhelper.html_pdf.subprocess.run') as verify:
+            self.assertIs(_normalize_quartz_xref(raw, Path('/private/worker')), raw)
+            verify.assert_not_called()
 
     def test_damage_and_unsupported_layouts_stay_unchanged(self):
         raw = self.example()

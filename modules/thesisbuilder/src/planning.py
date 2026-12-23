@@ -689,7 +689,8 @@ def plan_preservation_contract(task):
             "format_is_approval": False}
 
 
-def input_fingerprint(task):
+def adopted_inputs(task):
+    """Versioned inputs shared by live verification and detached report replay."""
     adopted = {key: task[key] for key in ("question", "entry", "intent", "objects", "cutoff")}
     if 'subject_scope' in task:
         adopted['subject_scope'] = task['subject_scope']
@@ -753,6 +754,12 @@ def input_fingerprint(task):
         adopted['direct_financial_answer_version'] = task['direct_financial_answer_version']
     if 'draft_stated_financial_version' in task:
         adopted['draft_stated_financial_version'] = task['draft_stated_financial_version']
+    from .financial_sources import STATED_FINANCIAL_INPUT_POLICY
+    from .annual_cash_flow import POLICY as ANNUAL_CASH_POLICY
+
+    for policy in (STATED_FINANCIAL_INPUT_POLICY, ANNUAL_CASH_POLICY):
+        if policy in task:
+            adopted[policy] = task[policy]
     if 'draft_historical_original_version' in task:
         adopted['draft_historical_original_version'] = task['draft_historical_original_version']
     if 'draft_historical_daily_version' in task:
@@ -766,13 +773,14 @@ def input_fingerprint(task):
         adopted[EVENT_READING_POLICY] = event_version
     from .intraday_quotes import POLICY as INTRADAY_POLICY
     from .knowledge import DRAFT_DEFINITION_POLICY
-    from .market_calendar import LATEST_SESSION_CALCULATION_POLICY, LIQUIDITY_POLICY, NAMED_INDEX_MARKET_POLICY
+    from .market_calendar import (LATEST_SESSION_CALCULATION_POLICY, LIQUIDITY_POLICY, MARKET_BRIEF_POLICY, NAMED_INDEX_MARKET_POLICY,
+                                  TRAILING_MARKET_POLICY)
     from .market_series import NAV_SOURCE_POLICY
     for policy in ('draft_economic_period_coverage_version', 'direct_economic_acquisition_version',
                    'draft_index_weight_scope_version',
                    DRAFT_DEFINITION_POLICY, NAV_SOURCE_POLICY, NAMED_INDEX_MARKET_POLICY,
                    LATEST_SESSION_CALCULATION_POLICY, MAINLAND_POLICY, CATALOGUE_READOUT_POLICY,
-                   INTRADAY_POLICY, LIQUIDITY_POLICY):
+                   INTRADAY_POLICY, LIQUIDITY_POLICY, TRAILING_MARKET_POLICY, MARKET_BRIEF_POLICY):
         if policy in task:
             adopted[policy] = task[policy]
     market_refreshes = (task.get('update_from') or {}).get('market_refreshes')
@@ -827,6 +835,12 @@ def input_fingerprint(task):
                    'planning_scope_version', 'planning_main_binding_version', 'original_period_selection_version', 'original_prompt_projection_version', 'method_literal_quantity_version', 'original_observation_selection_version', 'index_constituent_source_version', 'candidate_code_observation_version', 'fee_method_catalogue_version', 'nonfinancial_count_grammar_version', 'numeric_lookup_isolation_version'):
         if policy in task:
             adopted[policy] = task[policy]
+    return adopted
+
+
+def input_fingerprint(task):
+    adopted = adopted_inputs(task)
+
     def digest(calculations):
         return fingerprint(dict(adopted,questions=question_specs(task),calculation_specs=calculations,
             requested_theses=task.get('requested_theses',False),data_need_specs=task.get('data_need_specs',[])))

@@ -1,23 +1,24 @@
 """Percentage-point semantics on retained actual macro observations, with no I/O."""
-import copy,hashlib,json,socket,unittest
+import copy
+import json
+import socket
+import unittest
 from unittest.mock import patch
-from tests import ROOT
+from tests.market_observation_fixtures import CPI_ARCHIVE, retained_cpi_run
 from researchhelper.draft_analysis import analyze,execute,formula_mathml
 from researchhelper.draft_sources import observations
 from researchhelper.draft_workflow import _write
 from researchhelper.contracts import ContractError
 
-SOURCE=ROOT/'result/acceptance/economic-discovery-live-20261023-v1/task.json'
-
-
 class MacroDraftAnalysisTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.digest=hashlib.sha256(SOURCE.read_bytes()).hexdigest();cls.original=json.loads(SOURCE.read_text())
+        cls.archive_bytes = CPI_ARCHIVE.read_bytes()
+        cls.original, _ = retained_cpi_run(cls.archive_bytes)
 
     @classmethod
     def tearDownClass(cls):
-        assert hashlib.sha256(SOURCE.read_bytes()).hexdigest()==cls.digest
+        assert CPI_ARCHIVE.read_bytes() == cls.archive_bytes
 
     def setUp(self):
         guard=patch.object(socket.socket,'connect',side_effect=AssertionError('No actual calls'))

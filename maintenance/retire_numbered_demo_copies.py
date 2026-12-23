@@ -3,11 +3,13 @@ import hashlib
 import json
 from pathlib import Path,PurePosixPath
 import re
+import subprocess
 import tempfile
 
 ROOT=Path(__file__).resolve().parents[1]
-DEMO_ROOTS=(ROOT/'demo',Path('/Users/haoranxu/Desktop/demo/ResearchHelper demo'))
+DEMO_ROOTS=(ROOT/'demo',(Path.home() / 'Desktop/demo/ResearchHelper demo'))
 NUMBERED=re.compile(r'(.+) ([2-9]|[1-9]\d+)(\.[^.]+)\Z')
+SF_DATALESS=0x40000000  # Darwin cloud placeholder
 
 
 def digest(path):
@@ -15,7 +17,9 @@ def digest(path):
 
 
 def ordinary(path):
-    return not path.is_symlink() and path.resolve()==path
+    # A cleanup scan must not download an offloaded file to prove a duplicate.
+    return (not path.is_symlink() and path.resolve()==path
+            and not (path.exists() and getattr(path.stat(),'st_flags',0) & SF_DATALESS))
 
 
 def release_authorities(root):
@@ -25,11 +29,11 @@ def release_authorities(root):
         try:
             if not ordinary(candidate):continue
             record=json.loads(candidate.read_text());release=candidate.parent/'release-manifest.json'
+            manifest=candidate.parent/'demo-manifest.json'
             if (record.get('schema')!='researchhelper.current-build.v1'
                     or record.get('status')!='built_local_candidate' or not ordinary(release)
                     or digest(release)!=record['manifest_sha256']):continue
             binding=json.loads(release.read_text())['component_manifests']['demo']
-            manifest=candidate.parent/'demo-manifest.json'
             if Path(binding['path'])!=manifest or not ordinary(manifest) or digest(manifest)!=binding['sha256']:continue
             files=json.loads(manifest.read_text())['files']
             for name,value in files.items():
@@ -54,7 +58,7 @@ def controlled_files(root):
     return dict(manifest_sha256=digest(manifest),files=files)
 
 
-def inventory(project=ROOT,roots=DEMO_ROOTS):
+def inventory(project=ROOT,roots=DEMO_ROOTS,*,accepted=None):
     project=Path(project).resolve();known=release_authorities(project)
     plan=dict(project=str(project),roots=[],targets=[],preserved=[])
     for index,root in enumerate(map(Path,roots)):
@@ -69,16 +73,56 @@ def inventory(project=ROOT,roots=DEMO_ROOTS):
             if ('reports' in relative.parts or relative.as_posix() in current['files']
                     or not ordinary(file) or file.suffix not in {'.py','.js','.css','.html','.svg','.json'}):
                 plan['preserved'].append(str(file));continue
-            value=digest(file);authority=known.get((base,value))
+            value = digest(file)
+            owners = known.get((base,value), [])
+            authority = next((path for path in reversed(owners)
+                              if accepted is None or accepted(Path(path))), None)
             if not authority:
                 plan['preserved'].append(str(file));continue
             info=file.stat()
             plan['targets'].append(dict(root=index,relative=relative.as_posix(),sha256=value,
-                bytes=info.st_size,inode=info.st_ino,mtime_ns=info.st_mtime_ns,authority=authority[0]))
+                bytes=info.st_size,inode=info.st_ino,mtime_ns=info.st_mtime_ns,authority=authority))
     return plan
 
 
-def apply_inventory(plan,*,project=ROOT,roots=DEMO_ROOTS,recovery=Path('/Users/haoranxu/.Trash')):
+def verified_copies(project, roots, current, accepted):
+    """Only replaceable files in a verified release qualify for permanent retirement."""
+    plan = inventory(project, roots, accepted=accepted)
+    targets = []
+    for index, folder in enumerate(roots):
+        if plan['roots'][index]['manifest_sha256'] != current['manifest.json']:
+            raise RuntimeError('Demo与安装版本不一致，保留编号文件')
+        items = [item for item in plan['targets'] if item['root'] == index]
+        if not items:
+            continue
+        # The desktop demo may belong to a different repository.
+        result = subprocess.run(['git', '-C', str(folder), 'ls-files', '-z', '--', '.'],
+                                capture_output=True, timeout=15)
+        if result.returncode:
+            continue
+        tracked = set(result.stdout.split(b'\0'))
+        for item in items:
+            relative = Path(item['relative'])
+            match = NUMBERED.fullmatch(relative.name)
+            original = relative.with_name(match[1]+match[3]).as_posix()
+            path = folder/relative
+            if (original not in current or relative.as_posix().encode() in tracked
+                    or path.stat().st_nlink != 1 or not ordinary(folder/original)
+                    or digest(folder/original) != current[original]):
+                continue
+            targets.append(dict(path=str(path), category='numbered_demo', bytes=item['bytes'], record=item))
+    return targets
+
+
+def check_copy(path, item):
+    info = path.lstat()
+    if (not ordinary(path) or not path.is_file() or info.st_nlink != 1
+            or (info.st_ino, info.st_mtime_ns, info.st_size) != (item['inode'], item['mtime_ns'], item['bytes'])
+            or digest(path) != item['sha256']):
+        raise RuntimeError('Demo副本变化，停止清理')
+
+
+def apply_inventory(plan,*,project=ROOT,roots=DEMO_ROOTS,recovery=(Path.home() / '.Trash')):
     project=Path(project).resolve();roots=tuple(map(Path,roots));recovery=Path(recovery)
     if inventory(project,roots)!=plan:raise RuntimeError('清单、原件或历史依据变化，未移动')
     if (not ordinary(recovery) or not recovery.is_dir() or recovery.is_relative_to(project)
@@ -90,10 +134,8 @@ def apply_inventory(plan,*,project=ROOT,roots=DEMO_ROOTS,recovery=Path('/Users/h
     record=dict(status='moving',plan=plan,recovery=str(destination),moves=[],permanent_deletion=False)
     try:
         for item in plan['targets']:
-            source=roots[item['root']]/item['relative'];info=source.stat()
-            if (not ordinary(source) or [info.st_ino,info.st_mtime_ns,info.st_size]!=[
-                    item['inode'],item['mtime_ns'],item['bytes']] or digest(source)!=item['sha256']):
-                raise RuntimeError('副本变化，停止移动')
+            source=roots[item['root']]/item['relative']
+            check_copy(source, item)
             target=destination/('demo-'+str(item['root']))/item['relative']
             target.parent.mkdir(parents=True,exist_ok=True)
             source.rename(target)

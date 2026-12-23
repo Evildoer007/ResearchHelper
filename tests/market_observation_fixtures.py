@@ -1,7 +1,8 @@
-"""Retained iFinD bytes with explicitly simulated, same-task dispatch receipts."""
+"""Retained iFinD captures and separate synthetic inputs for offline contract tests."""
 
 import copy
 import gzip
+import hashlib
 import json
 import tempfile
 
@@ -21,6 +22,23 @@ ETF_UNIT_NAV_AND_SHARES = ROOT / 'tests/fixtures/ifind-etf-unit-nav-and-shares.j
 INDEX_CAPTURES = ROOT / 'tests/fixtures/ifind-index-members-and-quotes.json.gz'
 INDEX_OHLC = ROOT / 'tests/fixtures/ifind-index-ohlc.json.gz'
 FIXED_FINANCIAL_RESPONSES = ROOT / 'tests/fixtures/ifind-fixed-financial-responses.json.gz'
+CPI_ARCHIVE = ROOT / 'tests/fixtures/ifind-cpi-20261023.json.gz'
+
+
+def retained_cpi_run(raw=None):
+    """Read the original task and receipt without the acceptance directory."""
+    payload = CPI_ARCHIVE.read_bytes() if raw is None else raw
+    originals = json.loads(gzip.decompress(payload))
+    digests = {
+        'task': 'fcbc646897807e154d4ac7fa17e734b4ca2b3616b9231e77489fe242618f43f5',
+        'receipt': 'b8ae71a7d52320a786fccad67809771ec819ebee4b3503c750cce84c6281e2fa',
+    }
+    assert set(originals) == set(digests)
+    for name, expected in digests.items():
+        assert hashlib.sha256(originals[name].encode()).hexdigest() == expected, name
+    task, receipt = (json.loads(originals[name]) for name in ('task', 'receipt'))
+    assert task['id'] == receipt['task_id']
+    return task, receipt
 
 
 def read_captures(raw, *, grouped):
@@ -31,12 +49,53 @@ def read_captures(raw, *, grouped):
     return data
 
 
+def industry_sample_inputs():
+    """Only the two source snapshots needed for a financial sample replay."""
+    with gzip.open(ROOT / 'tests/fixtures/complete-financial-content.json.gz', 'rt') as source:
+        records = json.load(source)['source_records']
+    result = []
+    for operation in ('get_limit_policy', 'smart_stock_picking'):
+        record, = (row for row in records if row['operation'] == operation)
+        if fingerprint(record['snapshot']) != record['hash']:
+            raise AssertionError(f'Retained {operation} response hash changed')
+        result.append({key: record[key] for key in ('operation', 'parameters', 'snapshot')})
+    return result
+
+
+def simulated_two_day_ohlc(*codes):
+    """Deterministic bars for testing routing and fact counts, never a retained quote."""
+    from researchhelper.evidence import IFIND_QUOTE_FUNCTION
+
+    dates = ['2026-10-29', '2026-10-30']
+    tables = []
+    for index, code in enumerate(codes, 1):
+        base = 10 * index
+        prices = dict(open=[base, base+1], high=[base+2, base+3],
+                      low=[base-1, base], close=[base+1, base+2])
+        tables.append(dict(thscode=code, time=dates, table=prices))
+    params = dict(codes=','.join(codes), indicators='open,high,low,close',
+                  startdate=dates[0], enddate=dates[1], functionpara=dict(IFIND_QUOTE_FUNCTION))
+    return dict(operation='cmd_history_quotation', parameters=params, snapshot=dict(errorcode=0, tables=tables))
+
+
+def retained_limit_policy():
+    captures = read_captures(FIXED_FINANCIAL_RESPONSES.read_bytes(), grouped=True)
+    return captures['get_limit_policy:']['snapshot']
+
+
 def retained_etf_nav():
     record = json.loads(ETF_UNIT_NAV_AND_SHARES.read_text())
     request = {key: record[key] for key in ('source', 'operation', 'parameters')}
     assert fingerprint(request) == record['provenance']['request_sha256']
     assert fingerprint(record['snapshot']) == record['provenance']['snapshot_sha256']
     return record
+
+
+def retained_etf_week():
+    """The Oct 12-16 slice of the checked-in iFinD NAV and shares response."""
+    capture = retained_etf_nav()
+    params = dict(capture['parameters'], startdate='2026-10-12', enddate='2026-10-16')
+    return params, scoped_etf_nav_reply(capture, params)
 
 
 def scoped_etf_nav_reply(record, parameters):

@@ -1,25 +1,80 @@
 /* Exercise the two real retained file demos in fresh, offline browser contexts.
    No build, foreground window, production service, clipboard or system print. */
-import {createRequire} from 'node:module';
+import {chromium} from './browser_runtime.mjs';
 import {mkdtemp, readFile, writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-const require = createRequire(import.meta.url);
-const {chromium} = require(path.join(process.env.HOME, '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'));
 const root = process.cwd();
 const version = (await readFile(path.join(root, 'VERSION'), 'utf8')).trim();
-const destinations = [path.join(root, 'demo'), '/Users/haoranxu/Desktop/demo/ResearchHelper demo'];
+const destinations = [path.join(root, 'demo'), path.join(process.env.HOME, 'Desktop/demo/ResearchHelper demo')];
 const output = await mkdtemp(path.join(root, 'result/acceptance/synced-demos-'));
 const record = {status: 'failed', destinations, checks: [], screens: [], errors: [], externalRequests: [],
   headless: true, productionStoreTouched: false, systemClipboardTouched: false, systemPrintOpened: false,
   modelCalls: 0, realDataRequests: 0};
 const hash = value => createHash('sha256').update(value).digest('hex');
 const check = (name, value) => {assert.equal(value, true, name); record.checks.push(name)};
+
+// Exercise the actual gallery controls. SVG text boxes include line leading,
+// so compare the measured glyphs rather than the full line rectangles.
+async function inspectGallery(page, index) {
+  for (const [width, column] of [[1440, false], [390, false], [1024, true]]) {
+    await page.setViewportSize({width, height: width === 390 ? 844 : 900});
+    const result = await page.evaluate(async halfPage => {
+      const box = document.querySelector('#active-chart');
+      if (halfPage) box.style.cssText = 'width:325px;height:170px;min-height:0';
+      await document.fonts.ready;
+      const chart = echarts.getInstanceByDom(box);
+      chart.resize();
+      const canvas = document.createElement('canvas').getContext('2d');
+      const rendered = [], issues = [];
+      for (const group of document.querySelectorAll('#families [data-group]')) {
+        group.click();
+        for (const button of document.querySelectorAll('#cards [data-scheme]')) {
+          button.click();
+          await new Promise(resolve => requestAnimationFrame(resolve));
+          chart.getZr().flush();
+          const id = button.dataset.scheme;
+          const rect = box.getBoundingClientRect();
+          rendered.push(id);
+          if (!box.querySelector('svg path') || document.documentElement.scrollWidth > innerWidth)
+            issues.push({id, reason:'missing plot or horizontal overflow'});
+          const labels = [];
+          for (const node of box.querySelectorAll('svg text')) {
+            const text = node.textContent.trim(), style = getComputedStyle(node);
+            if (!text || Number(style.opacity) === 0) continue;
+            const {left, right, top, bottom, height} = node.getBoundingClientRect();
+            canvas.font = style.font;
+            const glyph = canvas.measureText(text);
+            const leading = (height - glyph.actualBoundingBoxAscent - glyph.actualBoundingBoxDescent) / 2;
+            const y1 = top + leading, y2 = bottom - leading;
+            if (left < rect.left-1 || right > rect.right+1 || y1 < rect.top-2 || y2 > rect.bottom+2)
+              issues.push({id, text, reason:'clipped label'});
+            for (const prev of labels) {
+              const overlapX = Math.min(right,prev.right) - Math.max(left,prev.left);
+              const overlapY = Math.min(y2,prev.y2) - Math.max(y1,prev.y1);
+              if (overlapX > 1.8 && overlapY > 1.8)
+                issues.push({id, text, previous:prev.text, reason:'overlapping labels'});
+            }
+            labels.push({text, left, right, y1, y2});
+          }
+        }
+      }
+      return {rendered:rendered.sort(), expected:RHVisuals.catalogue.schemes.map(s=>s.id).sort(), issues};
+    }, column);
+    const description = index + ' gallery at ' + (column ? '325px report column' : width + 'px');
+    assert.deepEqual(result.rendered, result.expected, description);
+    assert.deepEqual(result.issues, [], description + ' ' + JSON.stringify(result.issues.slice(0,3)));
+    check(description + ' renders every scheme without clipping or label overlap', result.rendered.length > 0);
+  }
+}
+
 let browser;
 try {
-  browser = await chromium.launch({channel: 'chrome', headless: true, args: ['--disable-gpu']});
+  const args = ['--disable-gpu'];
+  if (process.env.RESEARCHHELPER_BROWSER_RUN) args.push(process.env.RESEARCHHELPER_BROWSER_RUN);
+  browser = await chromium.launch({channel: 'chrome', headless: true, args});
   for (let index = 0; index < destinations.length; index++) {
     const destination = destinations[index];
     const manifestBytes = await readFile(path.join(destination, 'manifest.json'));
@@ -324,6 +379,7 @@ try {
     const standaloneImage=await readFile(await standalone.path());
     check(index + ' standalone offline gallery exports PNG bytes',
       standalone.suggestedFilename().endsWith('.png')&&standaloneImage.subarray(0,8).toString('hex')==='89504e470d0a1a0a');
+    await inspectGallery(page,index);
     await context.close();
   }
   check('no script errors', record.errors.length === 0);

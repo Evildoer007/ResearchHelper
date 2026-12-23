@@ -19,6 +19,14 @@ BASIS_POLICY = 'market_coverage_basis_version'
 QUOTE_ENDPOINT_POLICY = 'draft_quote_interval_endpoints_version'
 CLOSE_ANSWER_POLICY = 'direct_close_answer_version'
 LIQUIDITY_POLICY = 'ifind_daily_liquidity_version'
+LIQUIDITY_VERSION = 2
+MARKET_BRIEF_POLICY = 'stock_market_brief_version'
+MARKET_BRIEF_VERSION = 6
+MARKET_BRIEF_LOOKBACK = '近3个月'
+TRAILING_MARKET_POLICY = 'draft_trailing_market_version'
+TRAILING_MARKET_VERSION = 2
+STOCK_ACTIVITY_POLICY = 'stock_activity_version'
+STOCK_ACTIVITY_VERSION = 2
 LITERAL_MARKET_SCOPE_VERSION = 12
 SAME_DAY_MARKET_SCOPE_VERSION = 13
 HK_DATED_CLOSE_VERSION = 14
@@ -88,7 +96,7 @@ _SAME_DAY_IMPLICIT_SUBJECT = re.compile(r'^(?:(?:它|其|该(?:ETF|基金|指数
 _SAME_DAY_NAV_LABEL = re.compile(r'^(\s*的?\s*)净值(?=$|[\s。！？!?，,]|是多少|多少)')
 _MARKET_SUBJECT_LIST = re.compile(r'\s*(?:、|以及|与|和|及|或)\s*(?:(?:ETF|股票|指数)(?:代码)?)?\s*', re.I)
 _MARKET_CODE_JOIN = re.compile(r'\s*(?:以及|与|和|及|、|[，,])')
-_MARKET_METRIC = re.compile(r'(?P<close>收盘(?:价|点位))|(?P<unit_nav>单位净值)')
+_MARKET_METRIC = re.compile(r'(?P<close>(?:(?:未复权|不复权)\s*的?\s*)?收盘(?:价|点位))|(?P<unit_nav>单位净值)')
 _MARKET_DATE_REFERENCE = re.compile(
     r'(?:按(?:照)?|沿用|继续用|仍用|使用|用|保持)\s*'
     r'(?:(?:上(?:一)?轮|上一条|刚才(?:改过|调整过|选定)?|此前|之前|前面|上面|原先|原来)的?|'
@@ -151,8 +159,10 @@ _POINT_QUERY_WORDS = re.compile(
     r'是多少|是什么|多少|数值|只看|以及|并列示|并列|列示|和|与|及|在|于|的|日|[\s，,、。！？!?；;]')
 _CLOSE_WINDOW_WORDS = re.compile(
     r'按各自(?:本币|当地币种)|本币计价|(?:按|以)?(?:港元|港币|HKD)(?:计价|计)?|人民币(?:元)?(?:计价)?|'
-    r'按|每个交易日|各交易日|每日|逐日|未复权|区间(?:涨跌幅|涨幅|跌幅|变化)|收盘价|收盘点位|[（）()]|'
+    r'计算|核算|按|从|自|每个交易日|各交易日|每日|逐日|未复权|不复权|区间(?:收盘)?(?:涨跌幅|涨幅|跌幅|变化)|收盘价|收盘点位|[（）()]|'
     + _POINT_QUERY_WORDS.pattern, re.I)
+_NAV_WINDOW_WORDS = re.compile(
+    r'单位净值|区间(?:涨跌幅|涨幅|跌幅|变化)|涨跌幅|涨幅|跌幅|计算|核算|[（）()]|' + _POINT_QUERY_WORDS.pattern)
 _HK_CLOSE_HEAD = re.compile(r'^\s*(?:请\s*)?(?:帮我\s*)?(?:核对|查(?:询|看|一下)?|列出|给出|比较|对比)\s*')
 _HK_CLOSE_JOIN = re.compile(r'^\s*(?:以及|和|与|及|、|[，,])\s*')
 _HK_CLOSE_NAME = re.compile(r'[\u3400-\u9fffA-Za-z][\u3400-\u9fffA-Za-z0-9· \-]{1,23}')
@@ -178,7 +188,17 @@ def stated_close_intervals(task, *, explicit=False, clause=None):
     if not stated_quote_enabled(task) or task.get('intent') == DOCUMENT_CONTENT_INTENT:
         return {}
     if market_metric_scope_enabled(task):
-        return stated_market_intervals(task, 'close', explicit=explicit, clause=clause)
+        intervals = stated_market_intervals(task, 'close', explicit=explicit, clause=clause)
+        if clause is None and (scope := trailing_stock_window(task)):
+            from .subject_scope import subject_key
+
+            for code in (scope['code'], *scope['benchmarks']):
+                intervals.setdefault(subject_key(code).upper(), set()).add(scope['interval'])
+        if clause is None:
+            for (code, field), interval in _latest_panel_quotes(task).items():
+                if field == 'close':
+                    intervals.setdefault(code, set()).add(interval)
+        return intervals
     if clause is not None:
         return {}
     from .evidence import declared_security_codes, security_code_mentions
@@ -266,6 +286,452 @@ _DIRECT_LIQUIDITY_UNRELATED = re.compile(r'分析|解释|研究(?:一下)?(?!报
                                         r'涨跌幅|开盘价|最高价|最低价|换手率|市盈率|市净率|净值|财务|公告|资金流|估值')
 
 
+_STOCK_WINDOW_METRIC = re.compile(r'日线量价|量价|收盘价?|股价|行情|走势|表现|涨跌幅?|涨幅|跌幅|跑赢|跑输')
+_OTHER_WINDOW_METRIC = re.compile(r'估值|市盈率|市净率|[Pp][EeBb](?![A-Za-z])|营收|营业收入|利润|业绩|财务|盈利|销量|净值|现金流|换手率|资金流')
+_STOCK_WINDOW_EXCLUSION = re.compile(
+    r'不(?:必|用|查|取|看|比较|对照|分析)|别查|别取|不要|无需|禁止|排除|全收益|总回报|含分红|复权收益')
+_SAME_WINDOW = re.compile(r'同期|同窗|同区间|同一(?:窗口|区间|期间)|相对|跑赢|跑输|对比|比较|对照|基准')
+_DAILY_FIELD = r'(?:每日|逐日|日线|日度)?(?:收盘价?|股价|量价|行情|成交量|成交金额|成交额)'
+_FIELD_CONTINUATION = re.compile(
+    rf'(?:以及|和|与|及|并)?{_DAILY_FIELD}(?:(?:以及|和|与|及){_DAILY_FIELD})*(?:数据|变化|情况|走势)?')
+_NEXT_WINDOW = re.compile(r'(?:以及|和|与|及|并)(?=过去|最近|近[一二两三四五六七八九十\d]|同期|同窗|同区间|相对)')
+_POSTFIX_EXCLUSION = re.compile(rf'(?:{_LIQUIDITY_LABELS})(?:不要|不必|不用|无需|不需要|不查|排除)')
+_OTHER_TURNOVER = re.compile(r'全市场|行业|板块|大盘|指数|两市|全[AB]股|北向|融资|融券|大宗|盘后|主力|资金流|同行|同业')
+
+
+_RAW_QUOTE_SUFFIX = re.compile(r'(?:的)?(?:接口原值|原始读数|原值)$')
+
+
+def _trailing_clauses(text, *, raw_readings=False):
+    """Keep a list of daily fields with its period, stopping at another subject or time."""
+    from .event_market import _TRAILING_TREND
+
+    for sentence in _MARKET_SENTENCE_BREAK.split(text):
+        parts = []
+        for part in re.split(r'[，,、]', _NEXT_WINDOW.sub('，', sentence)):
+            label = _RAW_QUOTE_SUFFIX.sub('', part) if raw_readings else part
+            if (parts and _FIELD_CONTINUATION.fullmatch(label) and _TRAILING_TREND.search(parts[-1])
+                    and re.search(_DAILY_FIELD, parts[-1])):
+                parts[-1] += '、' + part
+            elif part:
+                parts.append(part)
+        yield from parts
+
+
+def _excluded_liquidity(text):
+    excluded = {metric.lastgroup for pattern in (_LIQUIDITY_EXCLUSION, _POSTFIX_EXCLUSION)
+                for match in pattern.finditer(text) for metric in _DAILY_LIQUIDITY.finditer(match[0])}
+    if 'price_volume' in excluded:
+        excluded.add('volume')
+    return excluded
+
+
+_RECENT_MARKET = re.compile(r'最近|近期|近来|这段时间')
+_MARKET_JUDGMENT = re.compile(r'量价关系|价量关系|后市|机会|支撑|阻力|趋势|走强|走弱|突破|背离|放量|缩量|怎么看')
+_RAW_ONLY = re.compile(r'(?:不要|不做|无需|不作|不必)(?:任何)?(?:分析|判断|解读|研究)|仅列|只列|仅取数|只取数')
+_OTHER_HORIZON = re.compile(
+    r'过去|此前|以来|截至|截止|之前|之后|年|月|季|周|星期|上旬|中旬|下旬|昨天|今天|昨日|今日|'
+    r'[0-9零一二两三四五六七八九十几]+个?(?:交易)?[日天]|(?<!\d)\d{1,4}[-./]\d{1,2}(?!\d)')
+
+
+def _brief_enabled(task):
+    version = task.get(MARKET_BRIEF_POLICY)
+    return type(version) is int and 1 <= version <= MARKET_BRIEF_VERSION
+
+
+def market_study_enabled(task):
+    """Keep older calendar, name-only and direct quote receipts reproducible."""
+    return _brief_enabled(task) and task[MARKET_BRIEF_POLICY] >= 3
+
+
+def conversational_market_review(task):
+    return _brief_enabled(task) and task[MARKET_BRIEF_POLICY] >= 4
+
+
+def coded_market_review(task):
+    return _brief_enabled(task) and task[MARKET_BRIEF_POLICY] >= 5
+
+
+def hk_review_enabled(task):
+    return _brief_enabled(task) and task[MARKET_BRIEF_POLICY] >= 6
+
+
+_OPENING = re.compile(
+    r'^(?:麻烦你?|请问|请你?|我想(?:知道|了解|问问)?|想知道|想了解)?'
+    r'(?:帮我|给我)?(?:研究|分析|看看|看一下|看下|了解|解读|判断|查一下|查查|复盘)?'
+    r'(?:一下)?[，,]?')
+_DELIVERY_SUFFIX = re.compile(
+    r'[，,。；;]?(?:并且?|再)?(?:请)?(?:生成|形成|写|出|给我|输出)(?:一?份)?'
+    r'(?:完整的?|正式的?)?(?:研究|分析|投研)?报告[。！!？?]?$')
+
+
+_REVIEW_TOPIC = re.compile(r'(?:行情|股价走势|走势|股价表现|量价表现)(?:怎么样|如何|怎样)?[？?。！!]?$')
+_REVIEW_DELIVERY = re.compile(
+    r'[，,。；;]?(?:并且?|再)?请?(?:生成|形成|写|出|给我|输出|做成|整理成)(?:一?份)?'
+    r'(?:完整的?|正式的?)?(?:(?:研究|分析|投研)?报告|研报)[。！!？?]?$')
+
+
+def market_question_body(text, *, task):
+    """Strip only the surrounding conversational request, preserving the analytical scope."""
+    text = re.sub(r'\s+', '', text)
+    opening = _OPENING.match(text)
+    body = text[opening.end():]
+    if coded_market_review(task):
+        if opening[0].endswith(('分析', '研究', '复盘', '解读', '判断', '了解')):
+            body = body.removeprefix('下')
+        return _REVIEW_DELIVERY.sub('', body, count=1)
+    return _DELIVERY_SUFFIX.sub('', body, count=1)
+
+
+def market_target_label(task, target):
+    """Move the market qualifier out of a security name, keeping names like 万科A intact."""
+    if not coded_market_review(task):
+        return target
+    # Never split a mistyped identifier into a name suffix and a valid six-digit code.
+    if re.search(r'[0-9]{7,}', target):
+        return ''
+    hit = re.fullmatch(r'(.+?)(?:的)?(?:A股|（A股）|\(A股\))', target)
+    if hit:
+        if re.search(r'A股|港股|H股|美股', hit[1]):
+            return ''
+        return 'A股' + hit[1]
+    return target.replace('A股的', 'A股', 1) if target.startswith('A股的') else target
+
+
+def resolved_market_label(task, code):
+    """A code-only reply keeps the previous name in the question for display."""
+    context = task.get('conversation_context') or {}
+    names = context.get('security_name_queries', [])
+    if (context.get('scope_relation') == 'replace' and len(names) == 1
+            and set(task.get('objects', [])) == {names[0], code}):
+        return f'{names[0]}（{code}）'
+    return None
+
+
+def plain_market_target(task):
+    """A single explicit subject, one lookback and no additional analytical request."""
+    if not conversational_market_review(task):
+        return None
+    from .event_market import _TRAILING_TREND
+
+    body = market_question_body(task.get('question', ''), task=task)
+    if coded_market_review(task):
+        from .publication_content import requested_strategy_count, without_trailing_strategy_count
+
+        # Only the price range and activity tests are available locally.
+        if requested_strategy_count(body) in (1, 2):
+            body = without_trailing_strategy_count(body)
+        topic = _REVIEW_TOPIC.search(body)
+    else:
+        topic = re.search(r'(?:行情|走势)(?:怎么样|如何|怎样)?[？?。！!]?$', body)
+    if not topic:
+        return None
+    prefix = _TRAILING_TREND.sub('近期', body[:topic.start()].removesuffix('的'))
+    windows = list(_RECENT_MARKET.finditer(prefix))
+    if len(windows) != 1:
+        return None
+    window, = windows
+    if window.start() == 0:
+        target = prefix[window.end():].removeprefix('的')
+    elif window.end() == len(prefix):
+        target = prefix[:window.start()].removesuffix('的')
+    else:
+        return None
+    target = market_target_label(task, target).removeprefix('A股')
+    if task.get('conversation_context'):
+        selected = re.search(r'（(\d{6}\.(?:SH|SZ)|\d{5}\.HK)）$', target)
+        if selected and target == resolved_market_label(task, selected[1]):
+            if selected[1].endswith('.HK') and not hk_review_enabled(task):
+                return None
+            return selected[1]
+        if (coded_market_review(task)
+                and re.fullmatch(r'\d{6}\.(?:SH|SZ)', target)
+                and task['conversation_context'].get('scope_relation') == 'replace'
+                and set(task.get('objects', [])) == {target}):
+            return target
+        return None
+    if coded_market_review(task):
+        target = re.sub(r'(?:（(\d{6})）|\((\d{6})\))$', lambda m: m[1] or m[2], target)
+        if re.fullmatch(r'[0-9]{6}', target):
+            return target
+        if (hk_review_enabled(task) and _TRAILING_TREND.search(body)
+                and re.fullmatch(r'(?!00000)[0-9]{5}\.HK', target, re.I)):
+            return target.upper()
+    if re.fullmatch(r'\d{6}\.(?:SH|SZ)|[\u3400-\u9fff][\u3400-\u9fffA-Za-z0-9·]{1,19}', target):
+        return target
+    if '.' in target and coded_market_review(task):
+        from .stock_names import displayed_stock_code
+
+        return displayed_stock_code(task, target)
+    return None
+
+
+def _market_review_fields(task, text):
+    """Select activity fields for an open market question, never for a literal quote."""
+    from .event_market import stated_index_mentions
+
+    if (not re.search(r'行情|走势|股价|量价|表现|放量|缩量', text)
+            or not (re.search(r'研究(?!报告)|分析|判断|策略|怎么样|如何|走势', text)
+                    or _MARKET_JUDGMENT.search(text) or plain_market_target(task))):
+        return None
+    if (task.get('materials') or task.get('pending_materials') or _OTHER_HORIZON.search(text)
+            or _DAILY_LIQUIDITY_BASIS.search(text) or _STOCK_WINDOW_EXCLUSION.search(text)
+            or _RAW_ONLY.search(text) or _SAME_WINDOW.search(text) or _OTHER_TURNOVER.search(text)
+            or _OTHER_WINDOW_METRIC.search(text) or stated_index_mentions(text)
+            or re.search(r'最新|最近[一两几]|公告|财报|业报|经营|基本面|公司表现|事件|政策|'
+                         r'本地|离线|存档|材料|附件|报告原文|不联网|原值|明细|仅|只(?:看|要|取|查|用)|'
+                         r'不需要|不取|不分析|别看|收盘价|开盘价|最高价|最低价|涨幅|跌幅|涨了|跌了', text)):
+        return None
+    return tuple(field for field, label in (('amount', r'成交金额|成交额'), ('volume', r'成交量|量价|放量|缩量'))
+                 if re.search(label, text)) or ('amount', 'volume')
+
+
+def _recent_market_inputs(task, text, code, question_id):
+    """An implicit period requires a recent, single-stock market review."""
+    from .event_market import _trend_bounds
+
+    if (not code.endswith(('.SH', '.SZ')) or not _RECENT_MARKET.search(text)
+            or not (fields := _market_review_fields(task, text))):
+        return None
+    bounds = _trend_bounds(task, MARKET_BRIEF_LOOKBACK, hong_kong=False, anchor_mainland_session=True)
+    if not bounds:
+        return None
+    interval = date.fromisoformat(bounds[0]), date.fromisoformat(bounds[1]), question_id
+    window = dict(code=code, interval=interval, benchmarks={}, liquidity=fields, default_period=MARKET_BRIEF_LOOKBACK)
+    return window, {(code, field): {interval} for field in fields}
+
+
+def _hk_review_window(task):
+    """A single listed instrument, a price question and a locally completed HKEX window."""
+    from .draft_sources import stated_access_restricted
+    from .event_market import _TRAILING_TREND, _trend_bounds
+    from .evidence import security_code_mentions
+    from .hkex_schedule import scheduled_sessions
+    from .subject_scope import subject_allowed
+
+    text = task['question']
+    code = plain_market_target(task)
+    if (not code or not code.endswith('.HK') or task.get('research_mode') != 'current'
+            or task.get('intent') != '综合研究' or task.get('materials') or task.get('pending_materials')
+            or len(task.get('questions', ())) != 1 or task['questions'][0]['question'] != text
+            or not task['questions'][0].get('required') or not subject_allowed(task, code)
+            or security_code_mentions(text, encoding=task.get('security_declaration_encoding', 1)) != [code]
+            or re.search(r'A股|量价|成交|放量|缩量|人民币|港股通', text)
+            or stated_access_restricted(task, text, scoped_market=True)):
+        return None
+    default = not _TRAILING_TREND.search(text)
+    bounds = _trend_bounds(task, MARKET_BRIEF_LOOKBACK if default else text, hong_kong=True)
+    if not bounds:
+        return None
+    first, last, count = bounds
+    start, end = date.fromisoformat(first), date.fromisoformat(last)
+    if count:
+        sessions = scheduled_sessions(task, start, end)
+        if not sessions or len(sessions) < count:
+            return None
+        start = sessions[-count]
+    if start >= end:
+        return None
+    window = dict(code=code, interval=(start, end, task['questions'][0]['id']), benchmarks={}, liquidity=())
+    if default:
+        window['default_period'] = MARKET_BRIEF_LOOKBACK
+    return window
+
+
+def trailing_stock_window(task):
+    """A price comparison needs one unambiguous window, even if turnover uses another."""
+    if hk_review_enabled(task) and '.HK' in task.get('question', '').upper():
+        return _hk_review_window(task)
+    inputs = _trailing_stock_inputs(task)
+    return inputs[0] if inputs else None
+
+
+def stock_analysis_window(task):
+    """Keep literal quotes and historical reader versions out of new price analysis."""
+    version = task.get(STOCK_ACTIVITY_POLICY)
+    if type(version) is not int or version not in (1, STOCK_ACTIVITY_VERSION):
+        return None
+    from .subject_scope import scope_question
+
+    text = scope_question(task)
+    if _RAW_ONLY.search(text):
+        return None
+    if re.search(r'研究(?!报告)|分析|判断|策略|机会|支撑|确认|背离|量价关系|放量|缩量', text):
+        return trailing_stock_window(task)
+    if _brief_enabled(task) and (window := trailing_stock_window(task)):
+        if window.get('default_period') or _MARKET_JUDGMENT.search(text) or plain_market_target(task):
+            return window
+    return None
+
+
+def stock_activity_scope(task):
+    """Only interpret activity with price from the same observation period."""
+    window = stock_analysis_window(task)
+    return window if window and window['liquidity'] else None
+
+
+def stock_range_scope(task):
+    """A separate price thesis needs an analytical request and two complete periods."""
+    if task.get(STOCK_ACTIVITY_POLICY) != STOCK_ACTIVITY_VERSION:
+        return None
+    text = task.get('question', '')
+    if re.search(r'(?:仅|只)(?:需|要|看|分析|讨论|判断|研究|比较)(?!\s*[\d一二两三四五六七八九十]+\s*[条个])|'
+                 r'不(?:看|分析|讨论|判断|研究)(?:技术|走势|趋势|股价|价格)|不做技术分析', text):
+        return None
+    window = stock_analysis_window(task)
+    if window and (window.get('default_period') or plain_market_target(task) or re.search(
+            r'机会|策略|支撑|阻力|压力位|突破|跌破|企稳|反弹|回调|趋势|多空|走势|行情判断', text)):
+        return window
+    return None
+
+
+def _latest_panel_quotes(task):
+    """Only add same-session quotes not already served by the latest-observation route."""
+    from .market_series import DRAFT_SERIES_WINDOW_POLICY, DRAFT_SERIES_WINDOW_VERSION, _LATEST_SESSION, stock_panel_scope
+
+    if (task.get(DRAFT_SERIES_WINDOW_POLICY) != DRAFT_SERIES_WINDOW_VERSION
+            or not re.search('最新|' + _LATEST_SESSION, task.get('question', ''))):
+        return {}
+    panel = stock_panel_scope(task)
+    if not panel or not panel['latest'] or not panel.get('quote_fields'):
+        return {}
+    day = date.fromisoformat(panel['cutoff'])
+    return {(panel['code'], field): (day, day, panel['question_id']) for field in panel['quote_fields']}
+
+
+def _trailing_stock_inputs(task, *, allow_name=True):
+    """Bind each daily field to its own period and restrict benchmarks to price.
+
+    Declaration uses the original text only. A verified name lookup can
+    supply a quote target but cannot add a declared code or a benchmark.
+    """
+    version = task.get(TRAILING_MARKET_POLICY)
+    question = task.get('question', '')
+    if (version not in (1, TRAILING_MARKET_VERSION) or task.get('research_mode') != 'current'
+            or task.get('intent') == DOCUMENT_CONTENT_INTENT
+            or not ('近' in question or '过去' in question or _brief_enabled(task) and '这段时间' in question)):
+        return None
+    from .draft_sources import _unquoted_local_scope
+    from .event_market import MAINLAND_INDEXES, _TRAILING_TREND, _trend_bounds, stated_index_mentions
+    from .evidence import security_code_mentions
+    from .market_series import joint_quote_periods, series_family
+    from .subject_scope import scope_question, subject_allowed
+
+    questions = [row for row in task.get('questions', ()) if row.get('required', True)]
+    if (len(questions) != 1 or questions[0]['question'] != task['question']
+            or questions[0].get('answer_scope') == 'general_definition'):
+        return None
+    text = re.sub(r'\s+', '', _unquoted_local_scope(scope_question(task)))
+    if (_OTHER_QUOTE_BASIS.search(text) or _CLOSE_NEGATION.search(text)
+            or re.search(r'(?:截至|截止|回到|站在)(?:19|20)\d\d|仅(?:看|用)本地|全收益|总回报', text)):
+        return None
+    codes = set(security_code_mentions(text, encoding=task.get('security_declaration_encoding', 1)))
+    if not codes and allow_name:
+        from .stock_names import market_lookup, market_subject
+
+        if (subject := market_subject(task)) and (code := market_lookup(task, subject)['code']):
+            codes.add(code)
+    stocks = {code for code in codes if series_family(code) == '个股'}
+    if len(stocks) != 1 or codes - stocks - MAINLAND_INDEXES.keys():
+        return None
+    code, = stocks
+    if not subject_allowed(task, code):
+        return None
+    current = version == TRAILING_MARKET_VERSION
+    if current and _brief_enabled(task) and len(codes) == 1 and not _TRAILING_TREND.search(text):
+        return _recent_market_inputs(task, text, code, questions[0]['id'])
+    windows, field_windows, indexes = set(), {}, {}
+    joint = joint_quote_periods(task, text, code) if current else {}
+    for field, (first, last) in joint.items():
+        interval = first, last, questions[0]['id']
+        if field == 'close':
+            windows.add(interval)
+        else:
+            field_windows[field] = interval
+    excluded = _excluded_liquidity(text) if current else set()
+    clauses = (_trailing_clauses(text, raw_readings=task.get(LIQUIDITY_POLICY) == LIQUIDITY_VERSION)
+               if current else re.split(r'[，,、。；;！？!?\n]', text))
+    for part in clauses:
+        if current:
+            part = _LIQUIDITY_EXCLUSION.sub('', _POSTFIX_EXCLUSION.sub('', part))
+        if _STOCK_WINDOW_EXCLUSION.search(part):
+            continue
+        mentions = {key for _, key in stated_index_mentions(part) if key in MAINLAND_INDEXES}
+        if _OTHER_WINDOW_METRIC.search(part) and not re.search(r'股价|收盘|量价|涨跌|涨幅|跌幅', part):
+            continue
+        if len(mentions) > 1 and re.search(r'[（(]\d{6}\.(?:SH|SZ)[)）]', part):
+            return None
+        liquidity_metric = _DAILY_LIQUIDITY.search(part)
+        price = _STOCK_WINDOW_METRIC.search(part)
+        if not price and _brief_enabled(task):
+            price = re.search(r'[涨跌](?:了|多少)', part)
+        if current and liquidity_metric and price and price[0] in ('走势', '表现') and not re.search(
+                r'收盘|股价|量价|行情|涨|跌|跑赢|跑输', part):
+            price = None
+        other_turnover = current and liquidity_metric and not price
+        if _SAME_WINDOW.search(part) and not other_turnover:
+            for key in sorted(mentions):
+                label = MAINLAND_INDEXES[key][0]
+                if subject_allowed(task, key) and subject_allowed(task, label):
+                    indexes[key] = label
+        trend = _TRAILING_TREND.search(part)
+        if not trend or not (price or current and liquidity_metric):
+            continue
+        if (mentions and code not in part and not _SAME_WINDOW.search(part)
+                or _DAILY_LIQUIDITY_BASIS.search(part) or re.search(r'财务表现|盈利表现|业绩表现|估值表现', part)):
+            continue
+        bounds = _trend_bounds(task, part, hong_kong=False, anchor_mainland_session=True)
+        if not bounds:
+            return None
+        first, last = date.fromisoformat(bounds[0]), date.fromisoformat(bounds[1])
+        # A list includes the end day. Return comparisons require a base close
+        # and use their separate calendar-aware calculation path.
+        # A forward question about price direction does not request a past
+        # return. Only a return calculation needs an additional base close.
+        comparison = (r'相对|比较|涨跌|涨幅|跌幅|涨了|跌了|涨多少|跌多少|收益|基准|跑赢|跑输|同期|同窗|同区间'
+                      if task.get(LIQUIDITY_POLICY) == LIQUIDITY_VERSION
+                      else r'相对|比较|涨|跌|收益|基准|跑赢|跑输|同期|同窗|同区间')
+        listing = current and (liquidity_metric or joint) and not re.search(comparison, text)
+        if joint and bounds[2] and not listing:
+            continue
+        if bounds[2]:
+            from .mainland_schedule import scheduled_sessions
+
+            if not listing or not code.endswith(('.SH', '.SZ')):
+                return None
+            sessions = scheduled_sessions(task, first, last)
+            if not sessions or len(sessions) < bounds[2]:
+                return None
+            first = sessions[-bounds[2]]
+        elif listing and trend['unit'] in ('天', '日'):
+            first += timedelta(days=1)
+        interval = first, last, questions[0]['id']
+        if price:
+            windows.add(interval)
+        if current and (mentions or _OTHER_TURNOVER.search(part)):
+            continue
+        # All trailing periods end at the same completed session. A longer
+        # request covers a nested one for this field, never for other fields.
+        for name, pattern in (('volume', r'量价|成交量'), ('amount', r'成交金额|成交额')):
+            if name not in excluded and re.search(pattern, part):
+                field_windows[name] = min(interval, field_windows.get(name, interval))
+    # Only a broad directional review merits extra inputs. A named field or
+    # multiple periods must keep the user's original request boundaries.
+    if (current and _brief_enabled(task) and len(codes) == len(windows) == 1 and not field_windows
+            and not indexes and not excluded
+            and (plain_market_target(task) or '行情' in text and re.search(r'后市|策略|机会|支撑', text))
+            and len(_TRAILING_TREND.findall(text)) == 1):
+        fields = _market_review_fields(task, _TRAILING_TREND.sub('', text)) if code.endswith(('.SH', '.SZ')) else None
+        if fields:
+            field_windows.update(dict.fromkeys(fields, next(iter(windows))))
+    liquidity = {(code, name): {period} for name, period in field_windows.items()}
+    if len(windows) != 1:
+        return (None, liquidity) if current else None
+    interval = windows.pop()
+    fields = sorted(field for field, period in field_windows.items() if interval == period)
+    return dict(code=code, interval=interval, benchmarks=indexes, liquidity=tuple(fields)), liquidity
+
+
 def stated_liquidity_intervals(task):
     """Bind requested daily turnover fields to the subject and dates of each clause."""
     from .draft_sources import _unquoted_local_scope, stated_access_restricted
@@ -274,11 +740,18 @@ def stated_liquidity_intervals(task):
     from .subject_scope import scope_question
 
     result = {}
-    if (task.get(LIQUIDITY_POLICY) != 1 or task.get('research_mode') != 'current'
+    if (task.get(LIQUIDITY_POLICY) not in (1, LIQUIDITY_VERSION) or task.get('research_mode') != 'current'
             or task.get('intent') == DOCUMENT_CONTENT_INTENT):
         return result
     main = scope_question(task)
-    if not _DAILY_LIQUIDITY.search(main) or stated_access_restricted(task, main, scoped_market=True):
+    if stated_access_restricted(task, main, scoped_market=True):
+        return result
+    if inputs := _trailing_stock_inputs(task):
+        result.update(inputs[1])
+    for key, interval in _latest_panel_quotes(task).items():
+        if key[1] != 'close':
+            result.setdefault(key, set()).add(interval)
+    if not _DAILY_LIQUIDITY.search(main):
         return result
     declared = set(available_security_codes(task))
     encoding = task.get('security_declaration_encoding', 1)
@@ -288,8 +761,10 @@ def stated_liquidity_intervals(task):
             continue
         text = main if question['question'] == task['question'] else question['question']
         text = _unquoted_local_scope(text)
-        excluded = {match.lastgroup for exclusion in _LIQUIDITY_EXCLUSION.finditer(text)
-                    for match in _DAILY_LIQUIDITY.finditer(exclusion[0])}
+        current = task.get(TRAILING_MARKET_POLICY) == TRAILING_MARKET_VERSION
+        excluded = _excluded_liquidity(text) if current else {
+            match.lastgroup for exclusion in _LIQUIDITY_EXCLUSION.finditer(text)
+            for match in _DAILY_LIQUIDITY.finditer(exclusion[0])}
         question_codes = {match[1] for match in security_code_matches(text, encoding=encoding)}
         for sentence in _MARKET_SENTENCE_BREAK.split(text):
             if not _DAILY_LIQUIDITY.search(sentence):
@@ -303,6 +778,8 @@ def stated_liquidity_intervals(task):
                 fields = {match.lastgroup for match in _DAILY_LIQUIDITY.finditer(fragment)} - excluded
                 if 'price_volume' in fields:
                     fields = (fields - {'price_volume'}) | {'close', 'volume'}
+                    if current:
+                        fields -= excluded
                 if not fields:
                     continue
                 codes = list(security_code_matches(fragment, encoding=encoding))
@@ -328,17 +805,26 @@ def stated_liquidity_intervals(task):
     return result
 
 
+def research_liquidity_intervals(task):
+    """Provide requested turnover to a wider study even when no close is requested."""
+    if task.get(TRAILING_MARKET_POLICY) == TRAILING_MARKET_VERSION:
+        return stated_liquidity_intervals(task)
+    return {}
+
+
 def direct_liquidity_scope(task):
     """A literal liquidity readout can use the shared provider path without a model."""
     from .subject_scope import scope_question
 
-    if task.get(LIQUIDITY_POLICY) != 1:
+    if task.get(LIQUIDITY_POLICY) not in (1, LIQUIDITY_VERSION):
         return None
     text = scope_question(task)
     required = [row for row in task.get('questions', ()) if row.get('required', True)]
     if (len(required) != 1 or required[0]['question'] != task['question']
             or required[0].get('answer_scope') == 'general_definition'
-            or task.get('materials') or task.get('pending_materials') or _DIRECT_LIQUIDITY_UNRELATED.search(text)):
+            or task.get('materials') or task.get('pending_materials') or _DIRECT_LIQUIDITY_UNRELATED.search(text)
+            or plain_market_target(task)
+            or _brief_enabled(task) and not _RAW_ONLY.search(text) and _MARKET_JUDGMENT.search(text)):
         return None
     intervals = stated_liquidity_intervals(task)
     if not intervals:
@@ -348,10 +834,133 @@ def direct_liquidity_scope(task):
     fields = {field for _, field in intervals}
     expected = (requested - {'price_volume'}) | ({'close', 'volume'} if 'price_volume' in requested else set())
     closes = stated_close_intervals(task, explicit=True)
+    if task.get(TRAILING_MARKET_POLICY) == TRAILING_MARKET_VERSION:
+        window = trailing_stock_window(task)
+        if window and (window['benchmarks'] or window.get('default_period')):
+            return None
+        if window and window['code'] in closes:
+            fields.add('close')
+        expected -= _excluded_liquidity(text)
     if not expected <= fields or _CLOSE_MEASURE.search(_CLOSE_NEGATION.sub('', text)) and (
             'close' not in fields and not closes):
         return None
     return intervals
+
+
+def _literal_quote_kind(task, code, requested):
+    """Only a complete, single-window list of fields can close a lookup."""
+    from .event_market import _TRAILING_TREND
+    from .market_series import _DAILY_STOCK_METRIC, _PANEL_READOUT, _stock_metric_list
+    from .subject_scope import scope_question
+
+    text = re.sub(r'\s+', '', scope_question(task)).rstrip('。！？!?')
+    periods = [match.span() for match in _TRAILING_TREND.finditer(text)]
+    periods.extend((i, j) for i, j, _, _ in _market_windows(task, text))
+    if len(periods) != 1 or text.upper().count(code) != 1:
+        return None
+    first, end = periods[0]
+    # Remove only the identified date span and the exact subject. Any other
+    # request (e.g. return, direction, conversion, comparison) must survive.
+    subject = (text[:first] + text[end:]).upper().replace(code, '', 1)
+    metric = _DAILY_STOCK_METRIC.search(subject)
+    if not metric:
+        return None
+    prefix = re.sub(r'(?:在|的|逐日|日度|每日|历史|日线|，|,)+$', '', subject[:metric.start()])
+    names, end = _stock_metric_list(subject, metric.start(), _DAILY_STOCK_METRIC)
+    if not _PANEL_READOUT.fullmatch(prefix) or set(names) != requested:
+        return None
+    suffix = subject[end:]
+    if _RAW_QUOTE_SUFFIX.fullmatch(suffix):
+        return 'raw'
+    return 'values' if suffix in ('', '数据') else None
+
+
+def daily_quote_review(task, facts, *, archived=False):
+    """Compare each requested field with its own verified exchange sessions."""
+    from .evidence import IFIND_QUOTE_FUNCTION, current_query_reference
+    from .market_series import series_family
+
+    if task.get(LIQUIDITY_POLICY) != (1 if archived else LIQUIDITY_VERSION) or len(task.get('questions', ())) != 1:
+        return None
+    window_scope = trailing_stock_window(task) if _brief_enabled(task) and not archived else None
+    hk = window_scope and window_scope['code'].endswith('.HK')
+    if hk:
+        from .event_market import ifind_parameters
+        from .hkex_quotes import close_windows
+        from .hkex_schedule import scheduled_sessions
+
+        scopes = close_windows(task)
+        code = window_scope['code']
+        if len(scopes) != 1 or scopes[0]['codes'] != [code] or scopes[0]['currency'] != 'HKD':
+            return None
+        intervals = {(code, 'close'): {window_scope['interval']}}
+        quote_function = ifind_parameters(scopes[0])['functionpara']
+    else:
+        from .mainland_schedule import scheduled_sessions
+
+        if not (_DAILY_LIQUIDITY.search(task.get('question', '')) or window_scope and window_scope['liquidity']):
+            return None
+        intervals = stated_liquidity_intervals(task)
+        codes = {code for code, _ in intervals}
+        if len(codes) != 1:
+            return None
+        code, = codes
+        if not code.endswith(('.SH', '.SZ')) or series_family(code) != '个股':
+            return None
+        closes = stated_close_intervals(task, explicit=True)
+        if set(closes) - codes:
+            return None
+        if code in closes:
+            intervals[code, 'close'] = closes[code]
+        quote_function = IFIND_QUOTE_FUNCTION
+    qid = task['questions'][0]['id']
+    if any(len(periods) != 1 or next(iter(periods))[2] != qid for periods in intervals.values()):
+        return None
+    records = {r['id']: r['parameters'] for r in task.get('source_records', ())
+               if r.get('source') == 'ifind' and r.get('operation') == 'cmd_history_quotation'
+               and qid in r.get('question_ids', ()) and r.get('parameters', {}).get('codes') == code
+               and r['parameters'].get('functionpara') == quote_function
+               and current_query_reference(task, r) is not None}
+    calendars = retained_calendars(task)
+    fields = []
+    for field in ('close', 'volume', 'amount'):
+        if (code, field) not in intervals:
+            continue
+        (first, last, _), = intervals[code, field]
+        window = verified_session_window(code, first, last, calendars)
+        published = scheduled_sessions(task, first, last)
+        if published is not None and window != published:
+            window = None
+        expected = {day.isoformat() for day in window or ()}
+        start, end = first.isoformat(), last.isoformat()
+        rows = []
+        for row in facts:
+            if row.get('code') != code or row.get('field') != field or row.get('source') != 'ifind':
+                continue
+            params = records.get(row.get('artifact_id'))
+            day, value = row.get('period'), row.get('value')
+            if (params and field in params['indicators'].split(',') and isinstance(day, str)
+                    and start <= day <= end and params['startdate'] <= day <= params['enddate']
+                    and type(value) in (float, int) and math.isfinite(value)
+                    and (value > 0 or value == 0 and field != 'close') and row.get('series_basis')):
+                rows.append(row)
+        counts = Counter(row['period'] for row in rows)
+        missing = sorted(expected - counts.keys())
+        conflicts = sorted(day for day, n in counts.items() if n != 1 or window is not None and day not in expected)
+        fields.append(dict(field=field, start=start, end=end, observed=len(counts),
+                           expected=len(expected) if window is not None else None,
+                           missing_dates=missing, conflict_dates=conflicts,
+                           consistent_basis=len({row['series_basis'] for row in rows}) <= 1,
+                           unit_known=bool(rows) and all(row.get('unit_reference') for row in rows),
+                           data_refs=[row['id'] for row in rows]))
+    literal = None
+    if not archived and not hk and len(set.union(*intervals.values())) == 1 and direct_liquidity_scope(task):
+        literal = _literal_quote_kind(task, code, {f['field'] for f in fields})
+    review = dict(task_id=task['id'], research_version=task['version'], input_hash=task['input_hash'],
+                  question_id=qid, code=code, fields=fields, literal=literal)
+    if window_scope and window_scope.get('default_period'):
+        review['default_period'] = window_scope['default_period']
+    return review
 
 
 def stated_direct_market_day(task, *, for_report=False, clause=None):
@@ -850,7 +1459,7 @@ def stated_close_window_readout(task, *, for_report=False):
     text = _POINT_REPORT_TAIL.sub('', text.strip(' ，,；;。！？!?\n'))
     codes = list(dict.fromkeys(match[1] for match in security_code_matches(text, encoding=encoding)))
     if set(codes) != set(declared_security_codes(task)) or re.search(r'涨跌幅|涨幅|跌幅', re.sub(
-            r'区间(?:涨跌幅|涨幅|跌幅)', '', text)):
+            r'区间(?:收盘)?(?:涨跌幅|涨幅|跌幅)', '', text)):
         return None
     query = without_security_display_labels(text, bare_codes=codes)
     periods = _market_windows(task, query)
@@ -868,7 +1477,58 @@ def stated_close_window_readout(task, *, for_report=False):
             values != {(first, last, ident)} for values in scopes.values()):
         return None
     return dict(codes=codes, start=first, end=last, question_id=ident,
-                includes_interval_return=bool(re.search(r'区间(?:涨跌幅|涨幅|跌幅)', rest)))
+                includes_interval_return=bool(re.search(r'区间(?:收盘)?(?:涨跌幅|涨幅|跌幅)', rest)))
+
+
+def stated_mixed_window_readout(task):
+    """Accept independent price and NAV intervals only when they cover the whole question."""
+    from .draft_sources import stated_access_restricted, stated_source_text
+    from .evidence import security_code_matches
+    from .mainland_quotes import dated_closes_enabled
+    from .market_series import stated_nav_intervals
+    from .subject_scope import without_security_display_labels
+
+    questions = task.get('questions', ())
+    if (not dated_closes_enabled(task) or len(questions) != 1 or questions[0]['question'] != task['question']
+            or not questions[0].get('required', True) or task.get('materials') or task.get('pending_materials')
+            or any(questions[0].get(key) for key in ('dependencies', 'evidence_needs', 'method_needs', 'answer_scope'))):
+        return False
+    close, nav = stated_close_intervals(task, explicit=True), stated_nav_intervals(task)
+    if not close or not nav:
+        return False
+    text = stated_source_text(task, task['question'])
+    if stated_access_restricted(task, text, scoped_market=True):
+        return False
+    encoding = task.get('security_declaration_encoding', 1)
+    expected = {('close', code, first, last, ident) for code, windows in close.items() for first, last, ident in windows}
+    expected.update(('unit_nav', code, first, last, ident) for code, windows in nav.items() for first, last, ident in windows)
+    matched = set()
+    for part in _MARKET_SENTENCE_BREAK.split(text):
+        if not part.strip():
+            continue
+        codes = [match[1] for match in security_code_matches(part, encoding=encoding)]
+        if len(codes) != 1 or not codes[0].endswith(('.SH', '.SZ')):
+            return False
+        code, = codes
+        field = 'unit_nav' if '单位净值' in part else 'close' if '收盘' in part else None
+        if field is None:
+            return False
+        query = _market_question_dates(task, without_security_display_labels(part, bare_codes=codes))
+        periods = _market_windows(task, query)
+        if len(periods) != 1:
+            return False
+        left, right, first, last = periods[0]
+        rest = query[:left] + ' ' + query[right:]
+        code_matches = list(security_code_matches(rest, encoding=encoding))
+        if len(code_matches) != 1 or code_matches[0][1] != code:
+            return False
+        code_match, = code_matches
+        rest = rest[:code_match.start(1)] + ' ' + rest[code_match.end(1):]
+        words = _NAV_WINDOW_WORDS if field == 'unit_nav' else _CLOSE_WINDOW_WORDS
+        if first >= last or words.sub('', rest) or (field, code, first, last, questions[0]['id']) not in expected:
+            return False
+        matched.add((field, code, first, last, questions[0]['id']))
+    return matched == expected
 
 
 def hk_close_available_at_cutoff(task, day):
@@ -1092,12 +1752,14 @@ def resolve_named_index_points(task, text):
 
 def named_index_point_subjects(task, text):
     """Expose registered identities only for matching dated index quote clauses."""
+    inputs = _trailing_stock_inputs(task, allow_name=False)
+    registered = inputs[0] if inputs else None
+    resolved = registered['benchmarks'] if registered else {}
     if task.get(NAMED_INDEX_MARKET_POLICY) != NAMED_INDEX_MARKET_VERSION or '收盘' not in text:
-        return {}
+        return resolved
     from .draft_sources import _unquoted_local_scope
     from .market_series import _latest_clauses
 
-    resolved = {}
     for clause in _latest_clauses(_unquoted_local_scope(text), valuation=True):
         _, labels = resolve_named_index_points(task, clause)
         resolved.update(labels)
@@ -1372,11 +2034,35 @@ def stated_market_calculations(task, *, clause=None):
     return daily | intervals | premiums
 
 
-def close_return_previous_session(code, day, calendars):
+def close_return_previous_session(code, day, calendars, *, task=None):
     if day == date.min:
         return None
-    return previous_session_dates(code, _return_calendar_start(day), day,
-                                  calendars, observed_end=True)
+    first = _return_calendar_start(day)
+    resolved = previous_session_dates(code, first, day, calendars, observed_end=True)
+    from .mainland_quotes import dated_closes_enabled
+
+    if task is None or not dated_closes_enabled(task) or not code.endswith(('.SH', '.SZ')):
+        return resolved
+    from .draft_sources import validate_stated_source
+    from .mainland_schedule import possible_session_day, schedule_notices, scheduled_sessions
+
+    if not possible_session_day(task, day) or not mainland_close_available_at_cutoff(task, day.isoformat()):
+        return None
+    if resolved and resolved[1]['kind'] == 'exchange_calendar':
+        return resolved if all(possible_session_day(task, date.fromisoformat(item)) for item in resolved[0]) else None
+    try:
+        validate_stated_source(task, 'official')
+    except ContractError:
+        return resolved
+    days = scheduled_sessions(task, first, day)
+    if not days or len(days) < 2:
+        return resolved
+    pair = tuple(item.isoformat() for item in days[-2:])
+    windows = [(record['parameters'], details['dates']) for record, details in calendars
+               if record['parameters']['marketcode'] == calendar_market(code)]
+    if not _calendar_observations_agree(pair, pair[-1], windows):
+        return None
+    return pair, dict(kind='published_exchange_schedule', source_refs=[], notices=schedule_notices(code, *pair))
 
 
 def _return_calendar_start(day):
@@ -1393,7 +2079,7 @@ def close_return_predecessors(task, record, calendars, ranges):
         if (linked and question not in linked or (code, 'close') not in ranges
                 or not any(first <= day <= last for first, last in ranges[code, 'close'])):
             continue
-        resolved = close_return_previous_session(code, day, calendars)
+        resolved = close_return_previous_session(code, day, calendars, task=task)
         if resolved:
             (previous, target), _ = resolved
             result.setdefault(code, {})[date.fromisoformat(previous)] = target
@@ -1403,6 +2089,8 @@ def close_return_predecessors(task, record, calendars, ranges):
 def close_return_calendar_requests(task):
     from .draft_sources import stated_access_restricted
     from .economic_sources import _merged_date_windows
+    from .mainland_quotes import dated_closes_enabled
+    from .mainland_schedule import possible_session_day
     from .market_series import daily_market_as_of
 
     if (not enabled(task) or task.get('research_mode') not in ('current', 'historical')
@@ -1418,10 +2106,11 @@ def close_return_calendar_requests(task):
         market = MARKETS.get(code.rsplit('.',1)[-1])
         if (market is None or day.isoformat() > daily_market_as_of(task)
                 or stated_access_restricted(task, questions[question], scoped_market=True)
-                or verified_session_window(code,day,day,calendars) == ()):
+                or verified_session_window(code,day,day,calendars) == ()
+                or (dated_closes_enabled(task) and code.endswith(('.SH', '.SZ')) and not possible_session_day(task, day))):
             continue
-        resolved = close_return_previous_session(code,day,calendars)
-        if resolved and resolved[1]['kind']=='exchange_calendar':
+        resolved = close_return_previous_session(code, day, calendars, task=task)
+        if resolved and resolved[1]['kind'] in ('exchange_calendar', 'published_exchange_schedule'):
             continue
         windows.setdefault(market, {}).setdefault((_return_calendar_start(day), day), set()).add(question)
     requests = []
@@ -1651,6 +2340,16 @@ def calendar_market(code):
     if re.fullmatch(r'(?:\d{6}\.(?:SH|SZ)|\d{4,5}\.HK)', code):
         return MARKETS[code.rsplit('.', 1)[-1]]
     return None
+
+
+def published_schedule_notices(code, first, last):
+    if calendar_market(code) == MARKETS['HK']:
+        from .hkex_schedule import schedule_notices
+
+        return schedule_notices(first, last)
+    from .mainland_schedule import schedule_notices
+
+    return schedule_notices(code, first, last)
 
 
 def validate_request(task, parameters):
@@ -2037,14 +2736,14 @@ def stated_close_coverage(task, requests, records, facts, *, calendars=None):
             dates = [day.isoformat() for day in days or () if any(first<=day<=last for first,last in unqueried)]
             if (start == end and (code, start, question_id) in return_dates
                     and end <= daily_cutoff and days != ()):
-                resolved = close_return_previous_session(code, end, calendars)
+                resolved = close_return_previous_session(code, end, calendars, task=task)
                 if resolved:
                     (base, _), proof = resolved
                     previous = date.fromisoformat(base)
                     if not any(first <= previous <= last for first, last in queries):
                         # One bounded price request can retrieve both dates.
                         unqueried = [(previous, end if unqueried else previous)]
-                        if proof['kind'] == 'exchange_calendar':
+                        if proof['kind'] in ('exchange_calendar', 'published_exchange_schedule'):
                             dates.insert(0, base)
             item = dict(code=code, question_id=question_id, startdate=start.isoformat(), enddate=end.isoformat(),
                 unqueried_windows=[dict(startdate=first.isoformat(),enddate=last.isoformat()) for first,last in unqueried],
@@ -2080,12 +2779,16 @@ def previous_session_dates(code, start, end, calendars, *, observed_end=False):
         # Actual consecutive calendar dates cannot hide a session between them.
         pair = ((end - timedelta(days=1)).isoformat(), end_day)
         proof = dict(kind='consecutive_observed_dates', source_refs=[])
+    return (pair, proof) if _calendar_observations_agree(pair, end_day, windows) else None
+
+
+def _calendar_observations_agree(pair, end_day, windows):
     for params, sessions in windows:
         low, high = max(pair[0], params['startdate']), min(end_day, params['enddate'])
         if low <= high and tuple(day for day in sessions if low <= day <= high) != tuple(
                 day for day in pair if low <= day <= high):
-            return None
-    return pair, proof
+            return False
+    return True
 
 
 def coverage(task):

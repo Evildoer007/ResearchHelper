@@ -7,14 +7,15 @@ import math
 import re
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 from .contracts import METHOD_REGISTRY, DOCUMENT_CONTENT_INTENT, document_content_answer, fingerprint
 from .layout import resource_directory
-from .visual_selection import _shown, argument_charts, ledger_html, plot_values_fit_browser, report_chart_supported, select_figures
+from .visual_selection import argument_charts, ledger_html, plot_values_fit_browser, report_chart_supported, select_figures
 from .publication_content import (calculation_number, distinct_report_risks, observation_raw_unit, observation_title,
                                   observation_value, percentage_reading_digits, reader_period_label, risk_clause_keys,
-                                  source_label, split_report_risks)
+                                  share_price_reading_places, source_label, split_report_risks)
 
 
 MONEY_UNIT_FACTORS = {'元': 1, '千元': 1_000, '万元': 10_000,
@@ -46,15 +47,18 @@ def display_money_scale(figure):
     return dict(unit=target,source_unit=unit,divisor=factor/factors[unit],monetary=True)
 
 
-def research_chart_spec(content, figure, target):
+def research_chart_spec(content, figure, target, *, share_places=2):
     """Use one plot scale for both the reading caption and the selected chart."""
     display = display_money_scale(figure)
     spec = select_figures(content, [dict(figure, target=target, display=display)])[0]
     choice = spec.get('auto_visual')
     if choice and figure['kind'] == 'valuation_scenarios':
-        choice['data'].update(numberDigits=4, focusIndex=0)
+        choice['data'].update(numberDigits=share_places, focusIndex=0)
         choice['reason'] = 'registered_valuation_scenarios'
         choice['ledger']['columns'] = ['情景', '数值（' + figure['unit'] + '）']
+        for row in choice['ledger']['rows']:
+            row['cells'] = [calculation_number(value, unit=figure['unit'], method='', share_places=share_places)
+                            for value in row['values']]
     if not choice or display['unit'] == figure['unit']:
         return spec
     data = choice['data']
@@ -92,7 +96,7 @@ def readable_amount(value, unit):
     return format(rounded, ',.2f') + target if rounded or not shown else None
 
 
-def statement_presentation(record, field, content):
+def statement_presentation(record, field, content, *, share_places=2):
     """Render only verified quantity spans at reading precision.
 
     Frozen words, values, numeric proof and content hash remain unchanged.
@@ -135,7 +139,7 @@ def statement_presentation(record, field, content):
                         and metric in ('revenue', 'net_profit', 'operating_cash_flow', 'gross_profit')):
                     label = readable_amount(value, unit)
                 elif kind == 'calculation' and path == 'value' and unit and unit == source.get('output', {}).get('unit'):
-                    shown = calculation_number(value, unit=unit, method=source.get('method'))
+                    shown = calculation_number(value, unit=unit, method=source.get('method'), share_places=share_places)
                     if shown is not None:
                         label = shown + unit
                 if label is None:
@@ -149,8 +153,8 @@ def statement_presentation(record, field, content):
     return text, changes
 
 
-def statement_display_text(record, field, content):
-    text, changes = statement_presentation(record, field, content)
+def statement_display_text(record, field, content, *, share_places=2):
+    text, changes = statement_presentation(record, field, content, share_places=share_places)
     for item in reversed(changes):
         text = text[:item['start']] + item['label'] + text[item['end']:]
     return text
@@ -187,8 +191,8 @@ def _quotation_presentation(record, field, content):
     return changes
 
 
-def statement_paragraphs(record, field, content, *, moved_risks=None, known_risks=()):
-    text, changes = statement_presentation(record, field, content)
+def statement_paragraphs(record, field, content, *, moved_risks=None, known_risks=(), share_places=2):
+    text, changes = statement_presentation(record, field, content, share_places=share_places)
     combined = sorted(changes + _quotation_presentation(record, field, content), key=lambda item: item['start'])
     if all(first['end'] <= second['start'] for first, second in zip(combined, combined[1:])):
         changes = combined
@@ -1082,6 +1086,11 @@ def valuation_scenario_figures(references, calculations, evidence, figures):
     return comparisons
 
 
+def report_status_markup(content):
+    """Keep the case disclosure inside the dateline for print and offline copies."""
+    return '<span>合成示例，非真实研究</span>' if content.get('synthetic') else ''
+
+
 def render(content, resources, visual_profile=None, report_profile='standard'):
     if content.get('report_kind') == 'research_draft':
         from .drafts import render as render_draft
@@ -1105,6 +1114,8 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
     evidence_numbers = {item["id"]: index + 1 for index, item in enumerate(content["evidence"])}
     calculations_by_id = {item['id']: item for item in content['calculations']}
     calculation_numbers = {item['id']: index + 1 for index, item in enumerate(content['calculations'])}
+    share_places = share_price_reading_places(content)
+    reading_paragraphs_for = partial(statement_paragraphs, content=content, share_places=share_places)
     figure_specs, chart_data = research_figures(content), []
     drawn_figures = set()
     drawn_observations = set()
@@ -1214,7 +1225,7 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
             chart = figure['presentation'] == 'chart' and admit_chart(figure, admitted)
             if chart:
                 number = len(chart_data) + 1
-                figure = research_chart_spec(content, figure, 'research-chart-' + str(number))
+                figure = research_chart_spec(content, figure, 'research-chart-' + str(number), share_places=share_places)
                 chart_data.append(figure)
             else:
                 table_count += 1
@@ -1240,21 +1251,19 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
                 context += '；' + '，'.join(displayed_basis)
             # A verified annual frequency establishes chart comparability;
             # it does not rewrite the original disclosure's percent unit.
-            # Derived scenario values use the same readable precision as their
-            # result label. Literal source values retain source precision;
-            # raw derived floats remain in the same-version calculation record.
+            # Scenario labels share one precision; the original readings
+            # stay on the linked rows and in the frozen calculation records.
             def row_number(row):
                 value = row['value']
-                if row['ref']:
+                if row['ref'] and not scenario:
                     return str(value)
-                if scenario:
-                    return _shown(value)
-                return calculation_number(value, unit=row['unit'], method=method) or ''
+                return calculation_number(value, unit=row['unit'], method=method, share_places=share_places) or ''
             rows = ''.join(("<tr data-observation-id='" + escape(row['ref']) + "'>" if row['ref'] else '<tr>')
                            + f"<td>{escape(row['label'])}</td><td class='num' data-raw-value='{escape(row['value'])}'>{escape(row_number(row))}{escape(row['unit'])}</td><td>"
                            + (evidence_link(row['ref']) if row['ref'] else calculation_link(row.get('calculation_ref', ref)))
                            + '</td></tr>' for row in figure['rows'])
-            result_number = calculation_number(figure['result_value'], unit=figure['result_unit'], method=method) or ''
+            result_number = calculation_number(figure['result_value'], unit=figure['result_unit'], method=method,
+                                               share_places=share_places) or ''
             result = f"{figure['result_label']}：{result_number}{figure['result_unit']}"
             if scenario:
                 result = '；'.join(row['label'] + row_number(row) + row['unit'] for row in figure['rows'])
@@ -1419,8 +1428,8 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
                     and question['status'] == '已回答' and question['question'] == content.get('question')]
     main_answer = main_answers[0] if theses and not document_only and len(main_answers) == 1 else None
     core_conclusion = (''.join('<p data-core-answer-part>' + part + '</p>'
-        for part in statement_paragraphs(main_answer, 'answer', content,
-                                         moved_risks=moved_risks, known_risks=known_risks)) if main_answer else '')
+        for part in reading_paragraphs_for(main_answer, 'answer',
+                                          moved_risks=moved_risks, known_risks=known_risks)) if main_answer else '')
     # A fact answer is already the conclusion. Do not concatenate complete
     # answers into a second lead or derive an unreviewed shorter financial claim.
     # Document scope and actual thesis summaries still have distinct purposes.
@@ -1447,8 +1456,8 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
                                                 ('<strong>使用限制</strong> ', 'counterexample'))]
         else:
             paragraphs = ([escape(question['answer'])] if document_only else
-                          statement_paragraphs(question, 'answer', content,
-                                               moved_risks=moved_risks, known_risks=known_risks))
+                          reading_paragraphs_for(question, 'answer',
+                                                 moved_risks=moved_risks, known_risks=known_risks))
         answer_parts = [] if quoted_below else [f"<p{quote_class} data-answer-part>{part}</p>" for part in paragraphs]
         answer = ''.join(answer_parts)
         # A generated document answer is an index into the literal excerpts,
@@ -1502,7 +1511,7 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
         refs = paper_references(thesis['support'], [], 'support-' + str(index + 1), '支持依据')
         counter = paper_references(thesis.get('counter', []), [], 'counter-' + str(index + 1), '反证依据')
         if limitation := thesis['limitation'].strip():
-            thesis_limits.setdefault(limitation, ' '.join(statement_paragraphs(thesis, 'limitation', content)))
+            thesis_limits.setdefault(limitation, ' '.join(reading_paragraphs_for(thesis, 'limitation')))
         if counter:
             counter_details.append('<li>' + escape(thesis['title']) + '：' + counter + '</li>')
         # A mechanism's actual prerequisites belong beside its explanation,
@@ -1522,7 +1531,7 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
             body = ("<div class='thesis-answer' data-main-question-ref='" + escape(ident)
                 + "' data-answer-role='" + ('prerequisite' if prerequisite else 'reasoning') + "'>"
                 + ''.join('<p data-main-answer-part>' + part + '</p>'
-                          for part in statement_paragraphs(question, 'answer', content,
+                          for part in reading_paragraphs_for(question, 'answer',
                               moved_risks=moved_risks, known_risks=known_risks)))
             if prerequisite:
                 # A prerequisite keeps its own checked sources. Do not label
@@ -1533,7 +1542,7 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
                     body += "<p class='basis-references'>依据：" + ' '.join(evidence_link(ref) for ref in independent_refs) + '</p>'
             (prerequisites if prerequisite else explanations).append(body + '</div>')
         narrative = ''.join('<p>' + part + '</p>'
-            for part in statement_paragraphs(thesis, 'investment_meaning', content,
+            for part in reading_paragraphs_for(thesis, 'investment_meaning',
                                              moved_risks=moved_risks, known_risks=known_risks))
         basis = ''.join(prerequisites) + ''.join(explanations)
         admitted = []
@@ -1562,7 +1571,7 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
             + "<div class='report-references'>" + ' '.join(inspection_link('answer-' + ident, answered[ident]['question'])
                 for ident in ordered if ident in answered) + '</div>'
             + narrative + '</section>')
-        display_finding = statement_display_text(thesis,'title',content)
+        display_finding = statement_display_text(thesis, 'title', content, share_places=share_places)
         if core_conclusion:
             investment = any(question['kind'] == 'investment' and question['id'] in related
                              for question in content['questions'])
@@ -1695,8 +1704,13 @@ def render_research(content, resources, visual_profile=None, report_profile='sta
             rows.append(f"<tr><td>{escape(input_labels.get(key, key))}</td>"
                         f"<td class='num'>{escape(value)}{escape(unit)}</td><td>{source}</td></tr>")
         rows = ''.join(rows)
+        raw_value = output['value']
+        rendered_value = calculation_number(raw_value, unit=output['unit'], method=item['method'],
+                                            share_places=share_places)
+        original_value = escape(str(raw_value) + output['unit'])
         calculations.append(f"<article id='{escape(item['id'])}'><h3>{escape(item.get('scenario', title))}</h3>"
-                            f"<p>计算值{output['value']:.4f}{escape(output['unit'])}</p>"
+                            f"<p>计算值<span class='num' data-raw-value='{escape(raw_value)}' title='核算原值{original_value}'>"
+                            f"{escape(rendered_value)}{escape(output['unit'])}</span></p>"
                             + (f"<p>适用限制：{escape(limitations)}</p>" if limitations else "") +
                             f"{formula_detail}<p>{version}</p>"
                             f"<div class='scroll' tabindex='0'><table><caption>计算输入与参数</caption><thead><tr><th scope='col'>字段</th><th scope='col'>计算输入</th><th scope='col'>依据</th></tr></thead><tbody>{rows}</tbody></table></div>"
@@ -2039,8 +2053,7 @@ window.addEventListener('afterprint',restoreReportReading);
     # The header dates the research boundary, not an unknown supplier first
     # publication time. Machine versions stay in the existing scope section.
     report_date = f"研究截止：<time datetime='{escape(content['cutoff'])}'>{escape(research_date_label(content['cutoff'], compact=True))}</time>"
-    if content.get('synthetic'):
-        report_date += "<span>合成示例，非真实研究</span>"
+    report_date += report_status_markup(content)
     header = f"<header class='report-header'><h1>{escape(display_title)}</h1><p class='report-meta'>{report_date}</p></header>"
     from .visual_catalog import theme
     selected_profile=visual_profile or dict(theme='research')

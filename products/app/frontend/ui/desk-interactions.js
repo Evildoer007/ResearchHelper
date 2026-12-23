@@ -135,7 +135,8 @@ function create(root){
    let data;try{data=JSON.parse(element.dataset.evidenceSeries)}catch{continue}
    const widget={element,data,chart:null};widgets.set(element,widget);resize.observe(element);
    element.querySelector('.observation-chart').style.height=data.series.length*180+'px';
-   setMode(widget,preferences.get(element.dataset.evidenceKey)||'table');
+   const initial=element.dataset.defaultView==='chart'?'chart':'table';
+   setMode(widget,preferences.get(element.dataset.evidenceKey)||initial);
   }
   scheduleNavigation();
  }

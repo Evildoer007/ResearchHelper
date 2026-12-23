@@ -25,7 +25,9 @@ REPORT = dict(title='旧标的经营分析', conclusion='旧标的结论：渠�
 
 class ConversationReferenceTests(unittest.TestCase):
     def setUp(self):
-        folder = TemporaryDirectory(prefix='conversation-reference-', dir=ROOT/'result/acceptance')
+        sandbox = ROOT / 'result/acceptance'
+        sandbox.mkdir(parents=True, exist_ok=True)
+        folder = TemporaryDirectory(prefix='conversation-reference-', dir=sandbox)
         self.addCleanup(folder.cleanup)
         self.archive = ResearchArchive(folder.name)
         self.agent = self.open_agent()

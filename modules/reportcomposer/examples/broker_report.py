@@ -19,7 +19,7 @@ configure_imports()
 from pypdf import PdfReader
 from researchhelper.visual import inspection_link, inspection_surface, INSPECTION_SCRIPT
 
-SOURCE = Path('/Users/haoranxu/Desktop/光大金创实习/材料/场外衍生品投资策略 — 券商板块投资机会0720.pdf')
+SOURCE = (Path.home() / 'Desktop/光大金创实习/材料/场外衍生品投资策略 — 券商板块投资机会0720.pdf')
 OUTPUT = ROOT / 'result/reports/broker-2026-07'
 PALETTE = 'research'
 
@@ -190,7 +190,7 @@ def build(output=OUTPUT):
         manifest=dict(status='offline_case_report_written',source_sha256=before,source_unchanged=True,model_calls=0,data_requests=0,figures=6,numeric_figures=6,strategy_logics=3,palette=PALETTE,
             presentation_palette=['#C8102E','#252525','#936719','#6B6B6B','#C9C9C9'],visual_system='detailed_report_examples',presentation='six_evidence_compact_paper',
             paper_width_mm=210,paper_height_mm=297,theme_sha256=digest(Path(__file__).with_name('broker-paper.css')),html_sha256=digest(report),data_sha256=digest(output/'report-data.json'),generator_sha256=digest(Path(__file__)),
-            renderer_sha256=digest(RENDERER),chart_methods=[spec['scheme'] for spec in figures(data)],visual_references=['F8 Plumb Scatter','F5 Tick Rows','F11 percentile ruler adaptation','F9 indexed waterfall','L14 percentage-unit field','F12 observed endpoints'],
+            renderer_sha256=digest(RENDERER),chart_methods=[spec['scheme'] for spec in figures(data)],
             source_scope='user_provided_case_material_not_new_provider_verification',removed=['institution_identifiers','derivative_recommendations','quotes','repeated_method_notes'],independent_financial_quality_approved=False)
         (output/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2));print(json.dumps(dict(report=str(report),logics=3,figures=6,model_calls=0,data_requests=0),ensure_ascii=False));return report
     finally:socket.socket.connect=previous

@@ -1,4 +1,11 @@
 /* ResearchHelper domain details only. Shell geometry is supplied by the exact OH CSS copies. */
+/* Restoring a saved workspace is not a user-triggered switch. A background
+   WebKit window can stay on the first frame until it receives focus. */
+[data-workspace-shell][data-initializing="true"] *,
+[data-workspace-shell][data-initializing="true"] *::before,
+[data-workspace-shell][data-initializing="true"] *::after {
+  transition: none !important;
+}
 .document-excerpt{padding:20px 0;border-bottom:1px solid var(--line)}
 .document-excerpt__head{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px 20px}
 .document-excerpt__head strong{white-space:nowrap}.document-excerpt p{max-width:75ch;line-height:1.8;margin:12px 0}
@@ -407,7 +414,9 @@ html[data-theme] body .source-api-navigation .choice-option{min-height:44px}
 .source-api-fields th,.source-api-fields td{white-space:pre-wrap;overflow-wrap:anywhere;vertical-align:top}
 .source-api-fields th:first-child{width:35%}
 .source-field-target{background:var(--surface);color:var(--ink)}
-.source-field-target th{text-decoration:underline;text-underline-offset:4px}
+.source-field-code{display:inline-block;margin-inline-start:.6em;color:var(--muted);font-size:13px;font-weight:400;max-width:100%;overflow-wrap:anywhere}
+.source-field-target th{box-shadow:inset 3px 0 var(--red)}
+.source-field-target td{font-weight:600}
 .source-api-feedback{font-size:14px;line-height:1.7;overflow-wrap:anywhere}
 .source-boundary-issues{overflow-wrap:anywhere}
 [data-source-browse]{min-height:44px}

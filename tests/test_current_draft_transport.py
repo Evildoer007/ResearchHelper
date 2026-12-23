@@ -180,7 +180,8 @@ class CurrentDraftTransportTests(unittest.TestCase):
             '/ds_service_basic/api/v1/get_limit_policy','/api/v1/basic_data_service') for call in client.calls))
         paths=[call['path'] for call in client.calls]
         policy='/ds_service_basic/api/v1/get_limit_policy'
-        self.assertEqual(paths[0],'/model')
+        self.assertEqual(paths[0],'/model',paths)
+        self.assertEqual(paths[-1],'/model',paths)
         self.assertEqual(paths.count(policy),1)
         self.assertLess(paths.index(policy),paths.index('/api/v1/basic_data_service'))
         self.assertEqual(sum(call['path']=='/api/v1/get_access_token' for call in client.calls),1)

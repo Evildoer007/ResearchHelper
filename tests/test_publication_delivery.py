@@ -12,12 +12,19 @@ from tests.native_pdf_text import pdf_text_key
 
 CHARTS_BY_LOGIC = {"logic-1": 2, "logic-2": 1, "logic-3": 0}
 
-CONTENT=ROOT/'result/acceptance/one-sentence-research-vgjkyxq9/report.json'
+from tests.report_visual_fixture import financial_report
 
 
 class PublicationDeliveryTests(unittest.TestCase):
     @classmethod
-    def setUpClass(cls):cls.content=json.loads(CONTENT.read_text());cls.source_hash=hashlib.sha256(CONTENT.read_bytes()).hexdigest()
+    def setUpClass(cls):
+        cls.content = financial_report()
+        cls.original = canonical(cls.content)
+
+    @classmethod
+    def tearDownClass(cls):
+        assert canonical(cls.content) == cls.original
+
     def test_profiles_preserve_all_research_and_use_same_chart_plan(self):
         before=canonical(self.content);standard=design(self.content,ROOT);detailed=design(self.content,ROOT,profile='detailed')
         self.assertEqual(canonical(self.content),before)
@@ -54,7 +61,7 @@ class PublicationDeliveryTests(unittest.TestCase):
                     book=load_workbook(path,data_only=False);self.assertEqual(book['研究数据'].max_row,11)
                     self.assertEqual(book['研究数据']['D2'].value,self.content['draft']['facts'][0]['value'])
                 if format=='csv':self.assertEqual(len(list(csv.reader(io.StringIO(raw.decode('utf-8-sig'))))),11)
-        self.assertEqual(hashlib.sha256(CONTENT.read_bytes()).hexdigest(),self.source_hash)
+        self.assertEqual(canonical(self.content), self.original)
     def test_html_is_the_saved_conversion_source_and_details_stay_in_each_logic(self):
         from lxml import html
         from researchhelper.artifact_exporter import convert_saved_html
@@ -76,12 +83,12 @@ class PublicationDeliveryTests(unittest.TestCase):
                 with self.assertRaises(ContractError):export_report(self.content,ROOT,folder,**changes)
             self.assertEqual(list(Path(folder).iterdir()),[])
     def test_public_appendix_does_not_copy_private_source_snapshots(self):
-        content=json.loads(CONTENT.read_text());content['source_records'][0]['snapshot']['test_secret']='PRIVATE_EXPORT_MARKER'
+        content=financial_report();content['source_records'][0]['snapshot']['test_secret']='PRIVATE_EXPORT_MARKER'
         # A source snapshot is intentionally outside the public appendix projection.
         from researchhelper.report_designer import _public_appendix
         self.assertNotIn('PRIVATE_EXPORT_MARKER',_public_appendix(content))
     def test_csv_and_workbook_do_not_execute_source_strings(self):
-        content=json.loads(CONTENT.read_text());content['draft']['facts'][0]['label']='=2+2'
+        content=financial_report();content['draft']['facts'][0]['label']='=2+2'
         from researchhelper.artifact_exporter import _tabular
         self.assertIn(r"\=2+2",_tabular(content,'csv').decode('utf-8-sig'))
         from openpyxl import load_workbook

@@ -5,40 +5,74 @@ for(const name of ['research-data','desk-sources','desk-workingpaper'])vm.runInN
 const D=sandbox.window.RHResearchData,views=sandbox.window.RHDeskViews;
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const ctx={esc,sourceRecordName:r=>'iFinD '+r.operation,unverifiedProposal:(_t,r)=>r,processDetails:()=>'<p>运行记录</p>',statusTag:v=>'<span>'+esc(v)+'</span>',knowledgeView:()=>'<p>登记理论</p>',displayAnswer:(_t,q)=>q.answer||'',collectionWorkingpaper:()=>'',calculationName:c=>c.label||c.method};
-const fixture=JSON.parse(fs.readFileSync(path.join(root,'result/acceptance/desk-modules/maotai-display-fixture.json'),'utf8'));
-test('20 retained observations appear under financial, market and valuation categories',()=>{
- const before=JSON.stringify(fixture),html=views.sources(fixture,ctx);
- const matrices=Array.from(html.matchAll(/<table\b[\s\S]*?<\/table>/g),match=>match[0]).join('');
- assert.equal((matrices.match(/data-observation=/g)||[]).length,20);
- assert.equal((matrices.match(/<tbody>/g)||[]).length,3);
- assert.equal((matrices.match(/<tr><th scope="row">/g)||[]).length,5);
- for(const category of ['financial','market','valuation'])assert.ok(html.includes('data-category="'+category+'"'));
- assert.match(html,/2024\.12\.31/);assert.match(html,/2025\.12\.31/);
- for(const fact of fixture.draft_report.facts)assert.ok(html.includes(String(fact.value)),fact.id+' original precision retained');
- assert.equal(JSON.stringify(fixture),before);
- const quote=fixture.source_records.find(row=>row.operation==='cmd_history_quotation');
- assert.equal((html.match(new RegExp('data-source="'+quote.id+'"','g'))||[]).length,1);
-});
-test('matrix numbers bind to the exact draft record and task version',()=>{
- const html=views.sources(fixture,ctx);
- assert.match(html,/data-draft-source="D7"/);assert.match(html,/data-source-task="/);assert.match(html,/data-source-version="1"/);
- assert.match(html,/单位待核对/);assert.doesNotMatch(html,/核验通过|已核验/);
- assert.match(html,/data-draft-calculation="A3"/);
-});
+// A clean checkout must exercise the same table and workpaper assertions
+// without distributing a real task or fetching any financial data.
+function exampleNotebook(){
+ const id='sample-notebook',code='000001.SZ',facts=[];
+ const source_records=['cmd_history_quotation','date_sequence','basic_data_service','basic_data_service']
+  .map((operation,n)=>({id:'source-'+n,kind:'api',source:'ifind',operation,task_id:id,research_version:1}));
+ function observe(source,field,label,period,value,unit='原始单位待核对'){
+  facts.push({id:'D'+(facts.length+1),code,field,label,period,unit,value,raw_value:value,
+   artifact_id:source_records[source].id,axis_role:'time',series_basis:field,source:'ifind'});
+ }
+ const days=['06','07','08','09','10','13','14'].map(day=>'2025-01-'+day);
+ days.forEach((day,n)=>observe(0,'close','收盘价',day,21.125+n,'元'));
+ days.forEach((day,n)=>observe(1,'ths_pe_ttm_stock','PE(TTM)',day,10.625+n));
+ ['20241231','20251231'].forEach((day,n)=>{
+  observe(n+2,'ths_revenue_stock','营业收入',day,100000+n*20000);
+  observe(n+2,'ths_np_atoopc_stock','归母净利润',day,8000+n*900);
+  observe(n+2,'ths_ncf_from_oa_stock','经营现金流',day,3000+n*400);
+ });
+ const calculations=[{id:'A3',data_refs:['D15','D18'],method:'raw_change_v1',label:'营业收入同比',value:20,unit:'%'}];
+ const logics=[
+  {title:'盈利能力',analysis:'利润增速低于收入增速。',risk:'成本变化会影响利润率。',data_refs:['D15','D16','D18','D19'],calculation_refs:['A3']},
+  {title:'现金回收',analysis:'经营现金流低于归母净利润。',risk:'结算时点会影响单期比较。',data_refs:['D17','D20']},
+  {title:'估值',analysis:'样本期内市盈率上升。',risk:'短期变化不能外推。',data_refs:['D1','D7','D8','D14']}
+ ];
+ return {id,version:1,source_records,draft_report:{facts,calculations,logics,conclusion:'示例摘要'}};
+}
+
+const example=exampleNotebook();
+const archive=path.join(__dirname,'fixtures/notebook_public_observations.json');
+const retained=fs.existsSync(archive)?JSON.parse(fs.readFileSync(archive,'utf8')):null;
+function checkNotebook(label,fixture){
+ test(label+' / 20 observations appear under financial, market and valuation categories',()=>{
+  const before=JSON.stringify(fixture),html=views.sources(fixture,ctx);
+  const matrices=Array.from(html.matchAll(/<table\b[\s\S]*?<\/table>/g),match=>match[0]).join('');
+  assert.equal((matrices.match(/data-observation=/g)||[]).length,20);
+  assert.equal((matrices.match(/<tbody>/g)||[]).length,3);
+  assert.equal((matrices.match(/<tr><th scope="row">/g)||[]).length,5);
+  for(const category of ['financial','market','valuation'])assert.ok(html.includes('data-category="'+category+'"'));
+  assert.match(html,/2024\.12\.31/);assert.match(html,/2025\.12\.31/);
+  for(const fact of fixture.draft_report.facts)assert.ok(html.includes(String(fact.value)),fact.id+' original precision retained');
+  assert.equal(JSON.stringify(fixture),before);
+  const quote=fixture.source_records.find(row=>row.operation==='cmd_history_quotation');
+  assert.equal((html.match(new RegExp('data-source="'+quote.id+'"','g'))||[]).length,1);
+ });
+ test(label+' / matrix numbers bind to the exact draft record and task version',()=>{
+  const html=views.sources(fixture,ctx);
+  assert.match(html,/data-draft-source="D7"/);assert.match(html,/data-source-task="/);assert.match(html,/data-source-version="1"/);
+  assert.match(html,/单位待核对/);assert.doesNotMatch(html,/核验通过|已核验/);
+  assert.match(html,/data-draft-calculation="A3"/);
+ });
+ test(label+' / three arguments retain analysis and risks without copying report summary',()=>{
+  const before=JSON.stringify(fixture),html=views.workingpaper(fixture,ctx);
+  assert.equal((html.match(/class="paper-argument"/g)||[]).length,3);
+  assert.equal((html.match(/class="paper-layout"/g)||[]).length,3);
+  assert.equal((html.match(/data-reading-key="draft-logic:/g)||[]).length,3);
+  for(const logic of fixture.draft_report.logics){assert.ok(html.includes(esc(logic.analysis)));assert.ok(html.includes(esc(logic.risk)));}
+  assert.ok(!html.includes(esc(fixture.draft_report.conclusion)));
+  assert.equal(JSON.stringify(fixture),before);
+ });
+}
+checkNotebook('synthetic',example);
+if(retained)checkNotebook('retained',retained);
+
 test('duplicate periods and distinct measurement bases do not overwrite facts',()=>{
  const task={id:'t',version:1,source_records:[{id:'s'}]},facts=[{id:'a',code:'X',field:'close',value:0,unit:'元',period:'2025-12-31',series_basis:'one',artifact_id:'s'},{id:'b',code:'X',field:'close',value:-1,unit:'元',period:'20251231',series_basis:'one',artifact_id:'s'},{id:'c',code:'X',field:'close',value:2,unit:'元',period:'20251231',series_basis:'two',artifact_id:'s'}];
  const groups=D.groups(D.observations(facts),task),html=D.grid(groups[0],task,ctx);
  assert.equal((html.match(/<tr><th scope="row">/g)||[]).length,2);
  assert.equal((html.match(/data-observation=/g)||[]).length,3);assert.match(html,/>0<\/button>/);assert.match(html,/>-1<\/button>/);
-});
-test('three actual arguments retain analysis and risks without copying report summary',()=>{
- const before=JSON.stringify(fixture),html=views.workingpaper(fixture,ctx);
- assert.equal((html.match(/class="paper-argument"/g)||[]).length,3);
- assert.equal((html.match(/class="paper-layout"/g)||[]).length,3);
- assert.equal((html.match(/data-reading-key="draft-logic:/g)||[]).length,3);
- for(const logic of fixture.draft_report.logics){assert.ok(html.includes(esc(logic.analysis)));assert.ok(html.includes(esc(logic.risk)));}
- assert.ok(!html.includes(esc(fixture.draft_report.conclusion)));
- assert.equal(JSON.stringify(fixture),before);
 });
 test('fact answers stay factual and dependency cycles terminate',()=>{
  const task={id:'f',version:1,questions:[{id:'q',kind:'fact',question:'核对事实',answer:'已经取得的事实',status:'已回答',dependencies:['q'],refs:[]}],theses:[],evidence:[]};
@@ -86,7 +120,7 @@ test('path references resolve once without rewriting a frozen logic',()=>{
  assert.equal(JSON.stringify(logic),before);
 });
 function stepFixture(){
- const task=JSON.parse(JSON.stringify(fixture));
+ const task=JSON.parse(JSON.stringify(retained||example));
  task.draft_report.logics=[{title:'条件解释',analysis:'保留判断与边界。',data_refs:[],calculation_refs:[],source_refs:[],
   mechanism:{steps:[{label:'已有观察',data_refs:['D1']},{label:'适用条件',data_refs:['D2']}]}}];
  return task;

@@ -86,6 +86,8 @@ class ReplayModel(ModelService):
 def seed_interrupted_quote(store, *, policy=3, reply_saved=True):
     """Persist a genuine dispatch using the report prompt shipped for this policy."""
     from researchhelper import draft_workflow
+    from researchhelper.mainland_quotes import DATED_POLICY, WINDOW_POLICY
+    from researchhelper.planning import input_fingerprint
 
     agent = ResearchAgent(ResearchArchive(store),ROOT,offline=False,require_argument_support=True,draft_first=True)
     calls, acquired = [], []
@@ -126,6 +128,12 @@ def seed_interrupted_quote(store, *, policy=3, reply_saved=True):
         with patch('researchhelper.market_calendar.QUOTE_ENDPOINT_VERSION',policy):
             task = agent.create('核对600519.SH在2026-10-15至2026-10-16的收盘涨跌幅。',objects=['600519.SH'],
                                 research_mode='current',owner_account='admin')
+        # The archived workflow predates the public mainland exchange route.
+        # Keep both sides of the simulated restart on its original providers.
+        task.pop(WINDOW_POLICY, None)
+        task.pop(DATED_POLICY, None)
+        task['input_hash'] = input_fingerprint(task)
+        agent.archive.save(task)
         try:
             with patch.object(draft_workflow,'_writing_messages',shipped_messages):
                 agent.start(task['id'])

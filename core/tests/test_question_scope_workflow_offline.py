@@ -127,7 +127,7 @@ class QuestionScopeWorkflowTests(unittest.TestCase):
         execution = self.request("/api/bootstrap")[0]["execution"]
         self.request("/api/tasks/" + self.ident + "/start", {"expected_task": context(task),
             "expected_execution": {key: execution[key] for key in ("mode", "policy_version")}})
-        self.server.agent.workers[self.ident].join(40)
+        self.server.agent.workers[self.ident].join(task['ledger']['limits']['seconds'])
         self.assertFalse(self.server.agent.workers[self.ident].is_alive())
         done = self.request("/api/tasks/" + self.ident)[0]
         self.assertFalse(self.fixture_errors, self.fixture_errors)

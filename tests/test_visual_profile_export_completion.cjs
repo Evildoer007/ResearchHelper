@@ -137,6 +137,54 @@ test('long line legends and endpoint readings leave room for the plot',()=>{
  assert.deepEqual(plain(option.series.slice(0,5).map(row=>row.data)),series.map(row=>row.values));
 });
 
+test('reference marks, units and legends stay outside tick labels in a narrow column',()=>{
+ const make=(scheme,data)=>visuals.option(scheme,data,'research',{width:310,height:168});
+ const indexed=make('indexed_line',{labels:['甲','乙','丙'],base:100,method:'首期归一',unit:'点',
+  series:[{name:'策略',values:[100,102,107]},{name:'基准',values:[100,101,105]}]});
+ assert(indexed.grid.right>=48);
+ assert(indexed.grid.top>40);
+ assert.equal(indexed.series[0].markLine.label.formatter,'基期100');
+ const comparison=make('benchmark_dot',{labels:['甲','乙','丙'],values:[8,null,11],reference:20,referenceName:'同期基准',unit:'%'});
+ assert(comparison.xAxis.max>=20);
+ assert.equal(comparison.series[0].markLine.label.show,false);
+ assert.equal(comparison.title.text,'同期基准 20%');
+ assert.deepEqual(plain(comparison.series[0].data),[[8,0],[11,2]]);
+ assert.equal(comparison.tooltip.formatter({value:[11,2]}),'丙 11%\n同期基准 20%');
+ const rank=make('percentile',{name:'估值分位',percentile:100,reference:'近三年',sampleCount:36});
+ assert.equal(rank.xAxis.nameLocation,'middle');
+ assert(rank.grid.bottom>rank.xAxis.nameGap);
+ assert(!rank.tooltip.formatter().includes('100，0'));
+});
+
+test('mosaic exposes both dimensions, omits zero-area cells and keeps raw observations',()=>{
+ const data={labels:['境内','境外','空组'],rows:['产品','服务'],matrix:[[45,25,0],[20,10,0]],partWhole:true,unit:'%'};
+ const before=JSON.stringify(data);
+ const o=visuals.option('mosaic',data,'research',{width:320,height:180});
+ assert.deepEqual(plain(o.legend.data),data.rows);
+ assert.equal(o.xAxis.nameLocation,'middle');
+ const cells=o.series.flatMap(series=>series.data);
+ assert.equal(cells.length,4);
+ assert.equal(cells.filter(cell=>cell[5]===1).length,2);
+ const area=cells.reduce((sum,[x1,x2,y1,y2])=>sum+(x2-x1)*(y2-y1),0);
+ assert(Math.abs(area-10000)<1e-9);
+ const reading=o.tooltip.formatter({seriesIndex:1,value:o.series[1].data[1]});
+ assert(reading.includes('境外')&&reading.includes('服务')&&reading.includes('10%'));
+ assert.equal(JSON.stringify(data),before);
+});
+
+test('layered evidence links reach named nodes without losing the last row',()=>{
+ const nodes=['甲','乙','丙','丁'].map((name,index)=>({id:name,name,level:index?1:0}));
+ const links=nodes.slice(1).map(node=>({source:'甲',target:node.id}));
+ const [edges,blocks]=visuals.option('evidence',{nodes,links},'research',{width:270,height:168}).series;
+ assert.deepEqual(plain(edges.data.map(({source,target})=>({source,target}))),links);
+ for(const [dataIndex,node] of nodes.entries()){
+  const [rect,label]=blocks.renderItem({dataIndex}).children;
+  assert.equal(label.style.text,node.name);
+  assert(rect.shape.y>=0&&rect.shape.y+rect.shape.height<=168);
+  assert(rect.shape.x>=0&&rect.shape.x+rect.shape.width<=270);
+ }
+});
+
 test('nearby series endpoints move into separate positions',()=>{
  const data={labels:['a','b','c','d'],series:[{name:'A',values:[2,3,2,2]},{name:'B',values:[3,2,3,2.1]}],unit:'%'};
  const option=visuals.option('multi_line',data,'research',{width:300,height:150});

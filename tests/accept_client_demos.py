@@ -6,21 +6,27 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from tests.browser_acceptance import run_browser
+
 ROOT = Path(__file__).resolve().parents[1]
-NODE = Path.home() / '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node'
 
 
 def run():
     output = Path(tempfile.mkdtemp(prefix='client-demo-suite-', dir=ROOT / 'result/acceptance'))
     suite = ROOT / 'tests/accept_synced_demos.mjs'
     source_hash = hashlib.sha256(suite.read_bytes()).hexdigest()
-    completed = subprocess.run([str(NODE), str(suite)], cwd=ROOT, env=dict(os.environ),
-                               capture_output=True, text=True, timeout=180)
-    (output / 'browser.log').write_text(completed.stdout + completed.stderr)
     try:
-        browser = json.loads(completed.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        browser = {'status': 'failed', 'checks': 0, 'error': '浏览器验收未返回结构化回执'}
+        completed = run_browser(suite, os.environ, timeout=180)
+    except subprocess.TimeoutExpired as error:
+        message = '两份Demo的浏览器验收超时'
+        completed = subprocess.CompletedProcess(error.cmd, 124, '', message)
+        browser = {'status': 'failed', 'checks': 0, 'error': message}
+    else:
+        try:
+            browser = json.loads(completed.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            browser = {'status': 'failed', 'checks': 0, 'error': '浏览器验收未返回结构化回执'}
+    (output / 'browser.log').write_text(completed.stdout + completed.stderr)
     assert hashlib.sha256(suite.read_bytes()).hexdigest() == source_hash
     receipt = output / 'receipt.json'
     record = dict(status='scoped_passed' if completed.returncode == 0 and browser['status'] == 'passed' else 'failed',

@@ -6,6 +6,16 @@ const present=value=>value!==undefined&&value!==null&&value!=='';
 const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
 const aliases={ths_revenue_stock:'营业收入',ths_np_atoopc_stock:'归母净利润',ths_ncf_from_oa_stock:'经营现金流',ths_pe_ttm_stock:'PE(TTM)',close:'收盘价',latest:'最新价',minute_close:'分钟收盘价',volume:'成交量',amount:'成交额'};
 const financialFields=new Set(['ths_revenue_stock','ths_operating_cost_stock','ths_np_stock','ths_np_atoopc_stock','ths_ncf_from_oa_stock','ths_account_receivable_stock','ths_inventory_stock','ths_accounts_payable_stock']);
+const quoteLabels={thscode:'证券代码',time:'交易日',open:'开盘价',high:'最高价',low:'最低价'};
+function sourceFieldLabel(record,field){
+ if(record.source!=='ifind')return '';
+ const quotes=record.operation==='cmd_history_quotation';
+ if(!quotes&&!['date_sequence','basic_data_service'].includes(record.operation))return '';
+ if(field==='thscode')return quoteLabels.thscode;
+ if(quotes&&Object.hasOwn(quoteLabels,field))return quoteLabels[field];
+ if(field==='time'&&record.operation==='date_sequence')return '观测日期';
+ return Object.hasOwn(aliases,field)?aliases[field]:'';
+}
 const missingCells=new Set([null,'','-','--','N/A','null']);
 const providerNames={ifind:'iFinD',tinyshare:'Tinyshare',wind:'Wind'};
 const providerName=record=>Object.hasOwn(providerNames,record.source)?providerNames[record.source]:'';
@@ -16,6 +26,13 @@ function observationUnit(fact){
 const sameTask=(record,task)=>(!record.task_id||record.task_id===task.id)&&(record.research_version==null||record.research_version===task.version);
 const scope=(items,task)=>list(items).filter(item=>sameTask(item,task));
 const paper=task=>task.draft_report&&sameTask(task.draft_report,task)?task.draft_report:null;
+function marketOutline(task){
+ const draft=paper(task),plan=draft?.market_outline;
+ if(!plan||!task.id||plan.task_id!==task.id||plan.research_version!==task.version||
+    !task.input_hash||plan.input_hash!==task.input_hash||draft.origin!=='data_outline'||
+    list(draft.facts).length||list(draft.logics).length||!list(plan.methods).length)return null;
+ return plan;
+}
 // Old workspaces stored a delivery note as a data gap. Leave the archive intact.
 const researchGaps=task=>list(task?.gaps).filter(item=>typeof item==='string'&&item.trim()&&
  item.trim()!=='研究草稿已生成，独立核验可在后续版本补充。');
@@ -46,6 +63,8 @@ function taskStatus(task){
   delivery.kind==='research_draft'&&delivery.version===task.version&&hash(delivery.digest)&&hash(delivery.html_sha256)&&
   (!Object.hasOwn(delivery,'task_id')||delivery.task_id===task.id);
  if(savedDraft){
+  if(marketOutline(task))return {...result,label:'提纲已保存',processLabel:'提纲已保存',
+   tone:'attention',title:'缺少可比行情，当前版本仅包含分析方法'};
   const gaps=list(paper(task)?.readout_gaps).filter(item=>typeof item==='string'&&item.trim());
   return {...result,label:'草稿已保存',
    processLabel:gaps.length?'草稿已保存，'+(gaps.length===1?gaps[0]:gaps.length+'项待核对'):'草稿已保存',
@@ -276,6 +295,48 @@ function requestedFields(record){
   ...list(params.indipara).map(item=>item.indicator),...(typeof params.fields==='string'?params.fields.split(','):[])]
   .filter(field=>typeof field==='string'&&field.trim()).map(field=>field.trim()))];
 }
+function dailyQuoteReview(task){
+ const draft=paper(task),review=draft?.daily_quote_review;
+ if(!review||!task.id||!task.input_hash||review.task_id!==task.id||review.research_version!==task.version
+    ||review.input_hash!==task.input_hash||!scope(task.questions,task).some(q=>q.id===review.question_id)
+    ||!/^\d{6}\.(SH|SZ)$/.test(review.code))return null;
+ const fields=list(review.fields);
+ if(!fields.length||fields.some(f=>!['close','volume','amount'].includes(f.field)
+   ||!Number.isSafeInteger(f.observed)||f.observed<0||!(f.expected===null||Number.isSafeInteger(f.expected)&&f.expected>=0)))return null;
+ const dates=items=>list(items).slice(0,2).join('、')+(items.length>2?'等'+items.length+'日':'');
+ const gaps=[];
+ for(const f of fields){
+  const missing=list(f.missing_dates),conflicts=list(f.conflict_dates);
+  const note=f.expected===null?'交易日历待核对':!f.expected?'区间内没有交易日':
+   conflicts.length?'日期冲突 '+dates(conflicts):missing.length?'缺少'+dates(missing):
+   !f.consistent_basis?'取数口径不一致':f.expected!==f.observed?'读数不齐':'';
+  if(note)gaps.push({label:aliases[f.field],subject:review.code,note});
+ }
+ const sameWindow=fields.every(f=>f.start===fields[0].start&&f.end===fields[0].end);
+ const extent=fields.length+'项行情'+(sameWindow&&!gaps.length?'，'+fields[0].expected+'个交易日':'');
+ const raw=fields.filter(f=>f.observed&&!f.unit_known).map(f=>aliases[f.field]).join('、');
+ const sentences=[];
+ if(review.default_period==='近3个月'&&sameWindow&&[fields[0].start,fields[0].end].every(v=>/^\d{4}-\d{2}-\d{2}$/.test(v)))
+  sentences.push('默认回看近3个月，'+fields[0].start+'至'+fields[0].end);
+ if(gaps.length)sentences.push(gaps.map(g=>g.label+g.note).join('；'));
+ else if(sameWindow)sentences.push(fields.map(f=>aliases[f.field]).join('、')+(fields.length>1?'均':'')+'覆盖'+fields[0].expected+'个交易日');
+ if(raw)sentences.push(raw+(review.literal==='raw'?'保留接口原值':review.literal==='values'?'已取得原值，单位尚未确认':'仅在各自口径内比较变化'));
+ const question=scope(task.questions,task).find(q=>q.id===review.question_id);
+ const receipt=question?.market_study_answer;
+ const reviewed=!gaps.length&&task.status==='已完成'&&question?.status==='已回答'&&question.answer===draft.conclusion&&
+  task.delivery?.version===task.version&&receipt?.scope==='conditional_market_study'&&
+  receipt.task_id===task.id&&receipt.research_version===task.version&&receipt.input_hash===task.input_hash&&
+  receipt.question_id===question.id&&receipt.code===review.code&&receipt.forecast_verified===false&&receipt.financial_approval===false;
+ const judgment=!review.literal&&draft.organization==='research'&&(task.status==='部分完成'||reviewed)&&list(draft.logics).some(l=>l.stock_window_readout);
+ if(judgment&&reviewed)sentences.push('已复算历史量价变化，后市判断取决于下列条件');
+ else if(judgment&&!gaps.length)sentences.push('现有行情仅支持条件判断');
+ return {gaps,summary:gaps.length?gaps.length+'项行情待核对':extent,
+  detail:sentences.length?sentences.join('。')+'。':'',
+  analysis:review.literal==='raw'&&task.status==='已完成'?'原值已核对':
+   review.literal?'行情读数':judgment?draft.logics.length+'条条件判断':''};
+}
+
+
 function categoryNeeds(task,items){
  const output=new Map(),available=records(task);
  for(const need of scope(task.data_need_specs,task)){
@@ -300,6 +361,10 @@ function categoryNeeds(task,items){
    }
   }
  }
+ for(const gap of dailyQuoteReview(task)?.gaps||[]){
+  if(!output.has('market'))output.set('market',new Map());
+  output.get('market').set(JSON.stringify([gap.label,gap.subject]),gap);
+ }
  return output;
 }
 function groups(items,task){
@@ -322,11 +387,14 @@ function groups(items,task){
  return [...output.values()].sort((a,b)=>a.rank-b.rank);
 }
 function binding(task,esc){return ' data-source-task="'+esc(task.id||'')+'" data-source-version="'+esc(task.version??'')+'"';}
-function cell(item,task,ctx){
+function sourceIds(task){
+ return new Set(records(task).map(record=>record.id));
+}
+function cell(item,task,ctx,available=sourceIds(task)){
  const esc=ctx.esc,raw=String(item.raw??'未返回'),display=ctx.rawValues&&present(item.raw)?raw:number(item.raw),id=item.fact.id;
  const title=[item.object,item.label,item.requestStatement?'请求'+item.requestStatement:'',item.period,'原值'+raw].filter(Boolean).join('，');
  if(!id)return '<span title="'+esc(title)+'">'+esc(display)+'</span>';
- const known=records(task).some(record=>record.id===item.artifact);
+ const known=available.has(item.artifact);
  const action=item.kind==='draft'?(known?' data-draft-source="'+esc(id)+'"':''):' data-evidence="'+esc(id)+'"';
  return action?'<button type="button" class="observation-value"'+action+binding(task,esc)+' data-observation="'+esc(item.key)+'" aria-label="查看'+esc(title)+'的依据" title="'+esc(title)+'">'+esc(display)+'</button>':'<span data-observation="'+esc(item.key)+'" title="'+esc(title)+'">'+esc(display)+'</span>';
 }
@@ -337,13 +405,15 @@ function calcButton(calc,task,ctx,draft=true){
  const display=present(value)&&typeof calc.display==='string'&&/^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(calc.display)&&Number.isFinite(Number(calc.display))?calc.display:number(value);
  return '<button type="button" class="paper-calculation" '+(draft?'data-draft-calculation':'data-calculation')+'="'+esc(calc.id)+'"'+binding(task,esc)+' aria-label="查看'+esc(label)+'的公式与输入"><span>'+esc(short)+'</span><strong>'+esc(present(value)?display+unit:'查看计算')+'</strong><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg></button>';
 }
-function matrixRows(group){
- const rows=new Map(),families=new Map(),financialContexts=new Map();
+// A render owns its date index. Keep all observations in a bucket, including
+// duplicate dates and blanks, so table and chart use the same evidence.
+function observationMatrix(group){
+ const rows=new Map(),families=new Map(),financialContexts=new Map(),periods=new Set();
  for(const item of group.items){
   const object=item.fact.code||item.object,requestStatement=item.requestStatement||'';
   const key=JSON.stringify([object,item.fact.field||item.label,item.unit??'',item.fact.series_basis||'',item.market?.key||'',item.kind,requestStatement]);
   if(!rows.has(key)){
-   const row={label:item.label,object:item.object,unit:item.unit,requestStatement,market:item.market,items:[]};rows.set(key,row);
+   const row={label:item.label,object:item.object,unit:item.unit,requestStatement,market:item.market,items:[],byPeriod:new Map()};rows.set(key,row);
    const family=JSON.stringify([object,item.label,item.unit??'']);
    if(!families.has(family))families.set(family,[]);families.get(family).push(row);
    if(financialFields.has(item.fact.field)){
@@ -352,7 +422,11 @@ function matrixRows(group){
     financialContexts.get(context).push(row);
    }
   }
-  rows.get(key).items.push(item);
+  const row=rows.get(key),period=dateKey(item.period);
+  periods.add(period);
+  row.items.push(item);
+  if(!row.byPeriod.has(period))row.byPeriod.set(period,[]);
+  row.byPeriod.get(period).push(item);
  }
  // A single comparable row needs no extra explanation. Distinct requests must
  // remain distinguishable even when a legacy fact has no series fingerprint.
@@ -372,16 +446,16 @@ function matrixRows(group){
  // Unit and metric differences do not explain whether a row was requested
  // from a consolidated or parent statement. Name mixed contexts per object.
  for(const context of financialContexts.values())if(new Set(context.map(row=>row.requestStatement)).size>1)nameScopes(context);
- return rows;
+ return {rows:[...rows.values()],periods:[...periods].sort()};
 }
-function seriesData(group){
- const periods=[...new Set(group.items.map(item=>dateKey(item.period)))].sort();
- const rows=[...matrixRows(group).values()].filter(row=>row.items.some(numeric));
+function seriesData(group,matrix=observationMatrix(group)){
+ const {periods}=matrix;
+ const rows=matrix.rows.filter(row=>row.items.some(numeric));
  // Each metric keeps its unit. Ambiguous observations remain a table.
  if(periods.length<3||periods.length>500||rows.length>4||!rows.length||periods.some(period=>!calendarDay(period)))return null;
  const series=[];
  for(const row of rows){
-  const points=periods.map(period=>row.items.filter(item=>dateKey(item.period)===period));
+  const points=periods.map(period=>row.byPeriod.get(period)||[]);
   if(points.some(bucket=>bucket.length>1)||row.items.filter(numeric).some(item=>!Number.isFinite(Number(item.raw))||Math.abs(Number(item.raw))>Number.MAX_SAFE_INTEGER||(Number(item.raw)===0&&/[1-9]/.test(String(item.raw).split(/[eE]/)[0]))))return null;
   const label=(!group.object&&row.object?row.object+' '+row.label:row.label)+(row.scopeLabel?'，'+row.scopeLabel:'');
   series.push({label,unit:unitText(row.unit),points:points.map(([item])=>item&&numeric(item)?{key:item.key,raw:String(item.raw),value:Number(item.raw)}:null)});
@@ -390,24 +464,84 @@ function seriesData(group){
  return {name:group.name,periods,series};
 }
 function compositionGrid(group,task,ctx){
- const esc=ctx.esc;
+ const esc=ctx.esc,available=sourceIds(task);
  const units=[...new Set(group.items.map(item=>unitText(item.unit)))],unit=units.length===1?units[0]:'';
- return '<div class="observation-scroll observation-scroll--composition" tabindex="0" role="region" aria-label="'+esc(group.object+'指数成分权重')+'"><table class="observation-matrix observation-matrix--composition"><thead><tr><th scope="col">成分</th><th scope="col">代码</th><th scope="col">权重'+(unit?'<span class="matrix-unit">'+esc(unit)+'</span>':'')+'</th><th scope="col">观测日期</th></tr></thead><tbody>'+group.items.map(item=>'<tr><th scope="row">'+esc(item.fact.object_label||item.fact.code||item.object)+'</th><td>'+esc(item.fact.code||item.object)+'</td><td>'+cell(item,task,ctx)+(!unit?'<span class="matrix-unit">'+esc(unitText(item.unit))+'</span>':'')+'</td><td><time>'+esc(dateKey(item.period))+'</time></td></tr>').join('')+'</tbody></table></div>';
+ return '<div class="observation-scroll observation-scroll--composition" tabindex="0" role="region" aria-label="'+esc(group.object+'指数成分权重')+'"><table class="observation-matrix observation-matrix--composition"><thead><tr><th scope="col">成分</th><th scope="col">代码</th><th scope="col">权重'+(unit?'<span class="matrix-unit">'+esc(unit)+'</span>':'')+'</th><th scope="col">观测日期</th></tr></thead><tbody>'+group.items.map(item=>'<tr><th scope="row">'+esc(item.fact.object_label||item.fact.code||item.object)+'</th><td>'+esc(item.fact.code||item.object)+'</td><td>'+cell(item,task,ctx,available)+(!unit?'<span class="matrix-unit">'+esc(unitText(item.unit))+'</span>':'')+'</td><td><time>'+esc(dateKey(item.period))+'</time></td></tr>').join('')+'</tbody></table></div>';
+}
+function observationTable(group,matrix,task,ctx,options){
+ const {rows,periods}=matrix,{esc}=ctx,available=sourceIds(task);
+ const units=[...new Set(rows.map(row=>unitText(row.unit)))],common=units.length===1?units[0]:'';
+ const unit=text=>text?'<span class="matrix-unit">'+esc(text)+'</span>':'';
+ const title=row=>'<span>'+esc(row.label)+'</span>'+unit(row.scopeLabel)
+  +unit(!common&&unitText(row.unit))+unit(!group.object&&row.object!==row.label&&row.object);
+ const latest=periods.at(-1),highlight=period=>period===latest?' class="observation-latest"':'';
+ const date=period=>'<time>'+esc(period.replaceAll('-','.'))+'</time>';
+ const value=(row,period)=>{
+  const bucket=row.byPeriod.get(period);
+  return '<td'+highlight(period)+'>'+(bucket?bucket.map(item=>cell(item,task,ctx,available)).join(''):
+   '<span class="observation-missing" aria-label="该期间未取得">—</span>')+'</td>';
+ };
+ const changes=new Map();
+ if(options.results){
+  const byId=new Map();
+  for(const row of rows)for(const item of row.items){
+   const id=item.fact.id;
+   if(id)byId.set(id,byId.has(id)?null:row);
+  }
+  for(const calc of options.calculations||[]){
+   const refs=list(calc.data_refs);
+   if(calc.method!=='raw_change_v1'||refs.length!==2)continue;
+   const row=byId.get(refs[0]);
+   if(!row||row!==byId.get(refs[1])||changes.has(row)||refs[0]===refs[1])continue;
+   // A one-day move and a full-period move can cite the same price series.
+   // Only the displayed endpoints may be labelled as the period change.
+   if(periods.length>2&&(!row.byPeriod.get(periods[0])?.some(item=>item.fact.id===refs[0]&&numeric(item))||
+      !row.byPeriod.get(latest)?.some(item=>item.fact.id===refs[1]&&numeric(item))))continue;
+   changes.set(row,calc);
+  }
+ }
+ const change=row=>'<td class="matrix-calculation">'+(changes.has(row)?calcButton(changes.get(row),task,ctx):'—')+'</td>';
+ // Dates run down the page for long histories. Only real calendar dates
+ // can be ordered this way. The series and original records stay chronological.
+ const history=periods.length>8&&periods.every(period=>calendarDay(period));
+ const sparse=history&&rows.length>4&&rows.length*periods.length>4*group.items.length;
+ let header,body;
+ if(sparse){
+  header='<th scope="col">指标</th><th scope="col">日期</th><th scope="col">数值'+unit(common)+'</th>';
+  body=rows.map(row=>{
+   const dates=[...row.byPeriod.keys()].sort().reverse();
+   return dates.map((period,index)=>'<tr>'+(index===0?'<th scope="rowgroup" rowspan="'+(dates.length+Number(changes.has(row)))+'">'+title(row)+'</th>':'')+
+    '<td>'+date(period)+'</td>'+value(row,period)+'</tr>').join('')+
+    (changes.has(row)?'<tr><td>期间变化</td>'+change(row)+'</tr>':'');
+  }).join('</tbody><tbody>');
+ }else if(history){
+  header='<th scope="col">日期'+unit(common)+'</th>'+rows.map(row=>'<th scope="col">'+title(row)+'</th>').join('');
+  body=(changes.size?'<tr><th scope="row">期间变化</th>'+rows.map(change).join('')+'</tr>':'')
+   +[...periods].reverse().map(period=>'<tr><th scope="row">'+date(period)+'</th>'+rows.map(row=>value(row,period)).join('')+'</tr>').join('');
+ }else{
+  header='<th scope="col">指标'+unit(common)+'</th>'+periods.map(period=>'<th scope="col"'+highlight(period)+'>'+date(period)+'</th>').join('')
+   +(changes.size?'<th scope="col">期间变化</th>':'');
+  body=rows.map(row=>'<tr><th scope="row">'+title(row)+'</th>'+periods.map(period=>value(row,period)).join('')+(changes.size?change(row):'')+'</tr>').join('');
+ }
+ return '<div class="observation-scroll'+(history?' observation-scroll--history':'')+'" tabindex="0" role="region" aria-label="'+esc(group.name)+'数据对照">'+
+  '<table class="observation-matrix'+(options.compact?' observation-matrix--compact':'')+'"><thead><tr>'+header+'</tr></thead><tbody>'+body+'</tbody></table></div>';
 }
 function grid(group,task,ctx,options={}){
  if(group.composition)return compositionGrid(group,task,ctx);
- const esc=ctx.esc,rows=matrixRows(group),periods=[...new Set(group.items.map(item=>dateKey(item.period)))].sort();
- const units=[...new Set([...rows.values()].map(row=>unitText(row.unit)))],common=units.length===1?units[0]:'';
- const calculations=options.calculations||[],matches=row=>calculations.find(calc=>calc.method==='raw_change_v1'&&list(calc.data_refs).length===2&&calc.data_refs.every(id=>row.items.some(item=>item.fact.id===id)));
- const results=options.results&&[...rows.values()].some(matches),latest=periods.at(-1);
- const table='<div class="observation-scroll" tabindex="0" role="region" aria-label="'+esc(group.name)+'数据对照"><table class="observation-matrix'+(options.compact?' observation-matrix--compact':'')+'"><thead><tr><th scope="col">指标'+(common?'<span class="matrix-unit">'+esc(common)+'</span>':'')+'</th>'+periods.map(period=>'<th scope="col"'+(period===latest?' class="observation-latest"':'')+'><time>'+esc(period.replaceAll('-','.'))+'</time></th>').join('')+(results?'<th scope="col">期间变化</th>':'')+'</tr></thead><tbody>'+[...rows.values()].map(row=>'<tr><th scope="row"><span>'+esc(row.label)+'</span>'+(row.scopeLabel?'<span class="matrix-unit">'+esc(row.scopeLabel)+'</span>':'')+(!common?'<span class="matrix-unit">'+esc(unitText(row.unit))+'</span>':'')+(!group.object&&row.object&&row.object!==row.label?'<span class="matrix-unit">'+esc(row.object)+'</span>':'')+'</th>'+periods.map(period=>{
-  const bucket=row.items.filter(item=>dateKey(item.period)===period);
-  return '<td'+(period===latest?' class="observation-latest"':'')+'>'+(bucket.length?bucket.map(item=>cell(item,task,ctx)).join(''):'<span class="observation-missing" aria-label="该期间未取得">—</span>')+'</td>';
- }).join('')+(results?'<td class="matrix-calculation">'+(matches(row)?calcButton(matches(row),task,ctx):'—')+'</td>':'')+'</tr>').join('')+'</tbody></table></div>';
- const chart=seriesData(group);if(!chart)return table;
- const identity=JSON.stringify([task.id,task.version,group.kind,group.object,group.items.map(item=>item.key)]);
- return '<div class="observation-view" data-evidence-key="'+esc(identity)+'" data-evidence-series="'+esc(JSON.stringify(chart))+'" data-presentation="table"><div class="observation-tools" role="group" aria-label="'+esc(group.name)+'呈现方式"><button type="button" class="observation-mode" data-evidence-view="table" aria-pressed="true">表格</button><button type="button" class="observation-mode" data-evidence-view="chart" aria-pressed="false">趋势</button></div><div class="observation-table">'+table+'</div><div class="observation-chart" hidden role="img" aria-label="'+esc(group.name)+'；各指标单独绘制，缺失时点留空。逐项数据与原件可切回表格查看。"></div><p class="observation-chart-error" role="status" hidden></p></div>';
-
+ const {esc}=ctx,matrix=observationMatrix(group),table=observationTable(group,matrix,task,ctx,options);
+ const chart=seriesData(group,matrix);if(!chart)return table;
+ // Limit automatic charts to continuous, varying histories in the workpaper.
+ // Raw source views always start as tables. The full table survives a failed chart load.
+ const trend=options.compact&&chart.periods.length>=10&&chart.series.length<=2&&
+  chart.series.every(row=>row.unit!=='单位待核对'&&row.points.every(Boolean)&&
+   row.points.some(point=>point.value!==row.points[0].value));
+ const identity=JSON.stringify([task.id,task.version,group.kind,group.object,!!options.compact,group.items.map(item=>item.key)]);
+ return '<div class="observation-view" data-evidence-key="'+esc(identity)+'" data-evidence-series="'+esc(JSON.stringify(chart))+'" data-presentation="table"'+(trend?' data-default-view="chart"':'')+'>'+
+  '<div class="observation-tools" role="group" aria-label="'+esc(group.name)+'呈现方式">'+
+   '<button type="button" class="observation-mode" data-evidence-view="table" aria-pressed="true">表格</button>'+
+   '<button type="button" class="observation-mode" data-evidence-view="chart" aria-pressed="false">趋势</button></div>'+
+  '<div class="observation-table">'+table+'</div><div class="observation-chart" hidden role="img" aria-label="'+esc(group.name)+'；各指标单独绘制，缺失时点留空。逐项数据与原件可切回表格查看。"></div>'+
+  '<p class="observation-chart-error" role="status" hidden></p></div>';
 }
 function sourceNotes(items,task,ctx){
  const esc=ctx.esc,byId=new Map(records(task).map(record=>[record.id,record])),ids=[...new Set(items.map(item=>item.artifact).filter(Boolean))];
@@ -417,23 +551,23 @@ function sourceNotes(items,task,ctx){
 function recentReadings(group,task,ctx){
  const {esc}=ctx;
  if(group.composition)return '<p class="source-reading-range">'+group.items.length+'只成分</p>';
- const rows=[...matrixRows(group).values()];
- const periods=new Set(group.items.map(item=>dateKey(item.period)));
+ const matrix=observationMatrix(group),{rows}=matrix,periods=new Set(matrix.periods);
  const paired=periods.size===2&&!periods.has('期间未记录')&&rows.some(row=>{
   const values=row.items.filter(numeric);
   return values.length===2&&dateKey(values[0].period)!==dateKey(values[1].period);
  });
  if(periods.size===1||paired)return '';
- const readings=[];
+ const readings=[],available=sourceIds(task);
  for(const row of rows){
-  const points=row.items.filter(numeric);
-  const dated=points.map(item=>dateKey(item.period)).filter(period=>period!=='期间未记录');
-  const last=dated.sort().at(-1)??'期间未记录';
-  const mostRecent=points.filter(item=>dateKey(item.period)===last);
+  let last='期间未记录';
+  for(const [period,items] of row.byPeriod){
+   if(period!=='期间未记录'&&(last==='期间未记录'||last<period)&&items.some(numeric))last=period;
+  }
+  const mostRecent=(row.byPeriod.get(last)||[]).filter(numeric);
   if(mostRecent.length!==1)continue;
   const item=mostRecent[0];
   readings.push('<li><div><strong>'+esc(row.label)+'</strong>'+(row.scopeLabel?'<span>'+esc(row.scopeLabel)+'</span>':'')
-   +'</div><div class="source-reading-value">'+cell(item,task,ctx)+'<span>'+esc(unitText(item.unit))+'</span></div><time>'
+   +'</div><div class="source-reading-value">'+cell(item,task,ctx,available)+'<span>'+esc(unitText(item.unit))+'</span></div><time>'
    +esc(last)+'</time></li>');
  }
  return readings.length?'<ul class="source-readings">'+readings.join('')+'</ul>':'';
@@ -541,5 +675,5 @@ function sourceCatalog(task,items,ctx){
  return {sections:new Map([...sections].map(([category,catalog])=>[category,catalogHTML(catalog)])),
   diagnostics:diagnostics.size?'<section class="desk-block source-diagnostics"><h3>接口记录</h3>'+catalogHTML(diagnostics)+'</section>':''};
 }
-global.RHResearchData=Object.freeze({list,scope,paper,researchGaps,reportCheckpoint,taskStatus,draftDataRefs,draftFacts,draftEvidence,draftExcerpts,draftExcerptHTML,binding,knowledgeEntries,validTrackingRule,validPayoffTests,payoffConditionText,reportConditions,summary,records,observations,numeric,groups,grid,cell,number,seriesData,calcButton,sourceNotes,sourceCitation,sourceCatalog,unitText,providerName,dataCategories,dataCategory,categoryNeeds,recentReadings});
+global.RHResearchData=Object.freeze({list,scope,paper,marketOutline,researchGaps,reportCheckpoint,taskStatus,draftDataRefs,draftFacts,draftEvidence,draftExcerpts,draftExcerptHTML,binding,knowledgeEntries,validTrackingRule,validPayoffTests,payoffConditionText,reportConditions,summary,records,observations,numeric,groups,grid,cell,sourceIds,number,seriesData,calcButton,sourceNotes,sourceCitation,sourceCatalog,unitText,providerName,sourceFieldLabel,dataCategories,dataCategory,categoryNeeds,dailyQuoteReview,recentReadings});
 })(window);

@@ -7,6 +7,7 @@ from collections import defaultdict
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import date
 from math import isfinite, ceil
+import re
 from .draft_analysis import METHODS,execute,_day,BALANCE,FINANCIAL
 from .draft_sources import _sequence_day
 from .contracts import MAX_BROWSER_INTEGER,ContractError,fingerprint
@@ -97,6 +98,20 @@ def _margin_bridge(name, periods, costs, profits):
             unit='%', changeUnit='个百分点', numberDigits=2))
 
 
+def _restore_dispatches(task, events):
+    if not events:
+        return
+    dispatches = []
+    sources = []
+    for record in task['source_records']:
+        if event := events.get(record['id']):
+            record = dict(record, acquisition=dict(record['acquisition'], dispatch_index=len(dispatches)))
+            dispatches.append(event)
+        sources.append(record)
+    task['source_records'] = sources
+    task['ledger'] = {'dispatches': dispatches}
+
+
 def _calculation_dependencies(content, original_rows=None):
     """Resolve frozen arithmetic, including macro readings, for figure evidence.
 
@@ -104,20 +119,24 @@ def _calculation_dependencies(content, original_rows=None):
     the registered analyzer over the same owned cells; this is read-only local
     arithmetic, not a new research result or an approval of the conclusion.
     """
-    from .draft_analysis import (EVENT_MARKET_SPREAD, PEER_PROFIT_POLICY, VALUATION_ATTRIBUTION,
-                                 VALUATION_POSITION, VALUATION_SCENARIO, analyze)
+    from .draft_analysis import (EVENT_MARKET_SPREAD, PEER_PROFIT_POLICY, PRICE_MOMENTUM, PRICE_OCCUPANCY,
+                                 PRICE_PERSISTENCE, STOCK_ACTIVITY, STOCK_BENCHMARK_SPREAD,
+                                 VALUATION_ATTRIBUTION, VALUATION_POSITION, VALUATION_SCENARIO, analyze)
     from .contracts import market_date
     from .economic_sources import DRAFT_PERIOD_POLICY
     from .event_market import frozen_hk_close_refs, replay_event_market_calculations
+    from .financial_sources import STATED_FINANCIAL_POLICY
     from .etf_comparison import CELL_KIND as ETF_INTERIM_CELL, HOLDING_POLICY, frozen_cell_locations
     from .hkex_quotes import WINDOW_POLICY as HK_CLOSE_WINDOW_POLICY
     from .hkex_schedule import POLICY as HKEX_SCHEDULE_POLICY
-    from .mainland_quotes import WINDOW_POLICY as MAINLAND_CLOSE_WINDOW_POLICY, frozen_mainland_close_refs
+    from .mainland_quotes import (DATED_POLICY as MAINLAND_DATED_CLOSE_POLICY,
+                                  WINDOW_POLICY as MAINLAND_CLOSE_WINDOW_POLICY, frozen_mainland_close_refs)
     from .mainland_schedule import POLICY as MAINLAND_SCHEDULE_POLICY
     from .index_sources import DRAFT_WEIGHT_POLICY, PROFILE_POLICY
     from .market_calendar import (LATEST_SESSION_CALCULATION_POLICY, POLICY as CALENDAR_POLICY,
-                                  QUOTE_ENDPOINT_POLICY, replay_calendar_windows)
-    from .market_series import (BATCH_POLICY, NAV_INTERVAL_POLICY, NAV_SOURCE_POLICY, STATED_LATEST_POLICY,
+                                  MARKET_BRIEF_POLICY, QUOTE_ENDPOINT_POLICY, STOCK_ACTIVITY_POLICY, TRAILING_MARKET_POLICY,
+                                  replay_calendar_windows)
+    from .market_series import (BATCH_POLICY, DRAFT_SERIES_WINDOW_POLICY, NAV_INTERVAL_POLICY, NAV_SOURCE_POLICY, STATED_LATEST_POLICY,
                                 VALUATION_ATTRIBUTION_POLICY, VALUATION_HISTORY_POLICY)
     from .monthly_statistics import CELL_KIND as MONTHLY_CELL, POLICY as MONTHLY_POLICY, frozen_monthly_refs
     from .parallel_study import POLICY as PARALLEL_POLICY
@@ -169,9 +188,10 @@ def _calculation_dependencies(content, original_rows=None):
                     'market_observation_selection_version', QUOTE_ENDPOINT_POLICY, NAV_INTERVAL_POLICY, NAV_SOURCE_POLICY, STATED_LATEST_POLICY,
                     BATCH_POLICY, DRAFT_PERIOD_POLICY, DRAFT_WEIGHT_POLICY, PROFILE_POLICY, 'official_index_sources_version',
                     CALENDAR_POLICY, LATEST_SESSION_CALCULATION_POLICY, VALUATION_ATTRIBUTION_POLICY, VALUATION_HISTORY_POLICY,
-                    'economic_discovery_version', 'draft_acquisition_coverage', 'update_from',
+                    'economic_discovery_version', 'draft_acquisition_coverage', 'update_from', STATED_FINANCIAL_POLICY,
                     MONTHLY_POLICY, PEER_PROFIT_POLICY, PARALLEL_POLICY, HK_CLOSE_WINDOW_POLICY, HKEX_SCHEDULE_POLICY,
-                    MAINLAND_CLOSE_WINDOW_POLICY, MAINLAND_SCHEDULE_POLICY):
+                    MAINLAND_CLOSE_WINDOW_POLICY, MAINLAND_DATED_CLOSE_POLICY, MAINLAND_SCHEDULE_POLICY,
+                    STOCK_ACTIVITY_POLICY, TRAILING_MARKET_POLICY, MARKET_BRIEF_POLICY, DRAFT_SERIES_WINDOW_POLICY):
             if key in content:
                 task[key] = content[key]
         # Relative-date parsing and arithmetic replay must see the same verified
@@ -205,13 +225,15 @@ def _calculation_dependencies(content, original_rows=None):
         if valuation:
             task.setdefault('created_at', valuation['created_at'])
             events.update(valuation['events'])
-        if events:
-            dispatches = []
-            task['ledger'] = {'dispatches': dispatches}
-            for index, record in enumerate(sources):
-                if event := events.get(record['id']):
-                    sources[index] = dict(record, acquisition=dict(record['acquisition'], dispatch_index=len(dispatches)))
-                    dispatches.append(event)
+        if benchmark := content.get('stock_benchmark_replay'):
+            task.setdefault('created_at', benchmark['created_at'])
+            if 'ifind_metadata_sources_version' in content:
+                task['ifind_metadata_sources_version'] = content['ifind_metadata_sources_version']
+            events.update(benchmark['events'])
+        from .stock_names import restore_lookup
+
+        restore_lookup(content, task, events)
+        _restore_dispatches(task, events)
         prior = task.get('update_from')
         history = prior.get('market_refreshes') if isinstance(prior, dict) else None
         if mode is None and isinstance(history, dict) and history:
@@ -245,7 +267,7 @@ def _calculation_dependencies(content, original_rows=None):
         expected.extend(replayed)
         keys = ('method', 'method_version', 'code', 'period', 'data_refs', 'inputs',
                 'unit', 'value', 'minimum', 'maximum', 'display', 'exact', 'condition', 'conditional_equal_scale',
-                'comparison_kind', 'window_start', 'window_end', 'session_basis', 'sample_count', 'component')
+                'comparison_kind', 'window_start', 'window_end', 'session_basis', 'sample_count', 'component', 'benchmark_name')
         identity = lambda item: fingerprint({key: item.get(key) for key in keys})
         allowed = {identity(item) for item in expected}
         # Exact registered inputs are necessary but not sufficient for a
@@ -260,6 +282,9 @@ def _calculation_dependencies(content, original_rows=None):
         def matches_replay(item):
             if item.get('comparison_kind') in (*MARKET_PRICE_RETURNS, EVENT_MARKET_SPREAD):
                 return event_identity(item) in event_allowed
+            if item.get('comparison_kind') == STOCK_BENCHMARK_SPREAD:
+                return any(identity(item) == identity(row) and item.get('benchmark_code') == row.get('benchmark_code')
+                           for row in expected if row.get('comparison_kind') == STOCK_BENCHMARK_SPREAD)
             if identity(item) in allowed:
                 return True
             if item.get('method') != 'raw_change_v1':
@@ -278,7 +303,8 @@ def _calculation_dependencies(content, original_rows=None):
         grouped_results = defaultdict(list)
         for item in draft.get('calculations', []):
             grouped_results[item['id']].append(item)
-        original_series_calculations = ('previous_session', VALUATION_POSITION, VALUATION_ATTRIBUTION, VALUATION_SCENARIO)
+        original_series_calculations = ('previous_session', PRICE_PERSISTENCE, PRICE_OCCUPANCY, PRICE_MOMENTUM, STOCK_ACTIVITY,
+                                        VALUATION_POSITION, VALUATION_ATTRIBUTION, VALUATION_SCENARIO)
         if original_rows is None:
             original_rows = _observed_series_rows(content) if any(
                 row.get('comparison_kind') in original_series_calculations for row in expected) else set()
@@ -457,12 +483,36 @@ def temporal_table(content):
               for period in sorted(periods)],observations=len(facts))
 
 
+_CASH_PRICE_FIELDS = frozenset({'open', 'high', 'low', 'close', 'minute_close', 'latest'})
+_CASH_PRICE_UNITS = frozenset({'元', '人民币元', '元/股', '元/份', '港元', '港元/股', '港元/份', '美元', '美元/股', '美元/份'})
+_PLAIN_PRICE = re.compile(r'[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?')
+
+
+def cash_price_reading(row):
+    """Group a recorded price and trim decimal padding without rounding it."""
+    unit = row.get('unit')
+    value = row.get('value')
+    if (row.get('field') not in _CASH_PRICE_FIELDS or unit not in _CASH_PRICE_UNITS
+            or row.get('raw_unit', unit) != unit or row.get('qualifier') or value is None):
+        return None
+    raw = str(row.get('raw_value', value))
+    if not _PLAIN_PRICE.fullmatch(raw):
+        return None
+    shown = format(Decimal(raw.replace(',', '')), ',f')
+    whole, _, fraction = shown.partition('.')
+    minimum = min(2, len(fraction)) if unit.startswith('港元') else 0
+    fraction = fraction.rstrip('0').ljust(minimum, '0')
+    return whole+'.'+fraction if fraction else whole
+
+
 def display_observation(row):
     """Round display-only percentage noise; retain exact inputs in workpapers."""
     if row['value'] is None:return '未返回'
     raw=row.get('raw_value',row['value'])
     if row.get('qualifier') == 'lower_exclusive':
         return '超过' + str(raw)
+    if price := cash_price_reading(row):
+        return price
     if row.get('unit')=='%':
         value=Decimal(str(raw));places=2 if abs(value)>=Decimal('.01') or not value else min(6,max(2,1-value.adjusted()))
         shown=format(value,',.'+str(places)+'f')
@@ -727,6 +777,12 @@ def _frozen_observations(content, records):
         if key in content:
             task[key] = content[key]
     try:
+        if benchmark := content.get('stock_benchmark_replay'):
+            task['created_at'] = benchmark['created_at']
+            for key in ('ifind_metadata_sources_version', 'economic_discovery_version', 'intent', 'questions'):
+                if key in content:
+                    task[key] = content[key]
+            _restore_dispatches(task, benchmark['events'])
         return observations(task)
     except (ContractError,TypeError,ValueError,KeyError):
         return []
@@ -757,8 +813,13 @@ def _financial_row_key(row):
 
 
 def _observed_financial_rows(content):
-    return {_financial_row_key(row) for row in _frozen_observations(content, content.get('source_records', []))
-            if analysis_field(row) in FINANCIAL}
+    from .sse_financial_overview import verified_report_refs
+
+    originals = {_financial_row_key(row) for row in _frozen_observations(content, content.get('source_records', []))
+                 if analysis_field(row) in FINANCIAL}
+    facts = content.get('draft', {}).get('facts', ())
+    sse_refs = verified_report_refs(content, facts)
+    return originals | {_financial_row_key(row) for row in facts if row['id'] in sse_refs}
 
 
 def _market_row_key(row):
@@ -1030,7 +1091,7 @@ def _figure_key(spec):
     choice = spec.get('auto_visual')
     if not (spec.get('data_refs') and choice and spec.get('coverage_kind', 'numeric') == 'numeric'):
         return None
-    display_fields = {'name', 'dateLabels', 'compactDates', 'numberDigits', 'keyExtrema'}
+    display_fields = {'name', 'dateLabels', 'compactDates', 'numberDigits', 'keyExtrema', 'priceLabels'}
     return fingerprint(dict(scheme=choice['scheme'], field=spec.get('field'),
         observations=spec['data_refs'], calculations=spec.get('calculation_refs', []),
         scope=spec.get('comparison_scope'), scale=spec.get('plot_scale'),
@@ -1103,11 +1164,11 @@ def logic_figure_plan(content, *, report_profile='standard'):
     from .draft_analysis import VALUATION_ATTRIBUTION, VALUATION_POSITION
     from .drafts import draft_figures, logic_basis
     from .event_market import TREND_RETURN, replay_price_trends
-    from .evidence_visuals import (align_argument_paths, announcement_timeline, cash_bridge_figure, complement_argument,
+    from .evidence_visuals import (align_argument_paths, annual_cash_figure, announcement_timeline, cash_bridge_figure, complement_argument,
                                    bank_profit_figure, etf_turnover_figure, financial_input_figure,
                                    industry_chain_figure, macro_monthly_figure, peer_growth_figure, stock_growth_figure,
-                                   peer_operating_figure, peer_revenue_figure, retail_change_figure, same_period_figure,
-                                   segment_revenue_figure, stock_profit_figure, weekly_market_figures)
+                                   peer_operating_figure, peer_revenue_figure, quarter_pace_figure, retail_change_figure, same_period_figure,
+                                   segment_revenue_figure, stock_activity_figure, stock_profit_figure, weekly_market_figures)
     from .mainland_quotes import WINDOW_POLICY as MAINLAND_CLOSE_WINDOW_POLICY
     from .market_calendar import stated_close_window_readout
     from .visual_catalog import evidence_design_enabled
@@ -1199,7 +1260,9 @@ def logic_figure_plan(content, *, report_profile='standard'):
         growth_figure = stock_growth_figure(cited_calculations, cited_rows) if logic.get('stock_growth_chart') else None
         profit_figure = (stock_profit_figure(content, cited_calculations, cited_rows)
                          if logic.get('stock_profit_chart') else None)
-        comparison = (profit_figure or growth_figure or valuation_figure
+        cash_figure = annual_cash_figure(content, cited_calculations, cited_rows) if logic.get('annual_cash_bridge') else None
+        comparison = (profit_figure or cash_figure or growth_figure or valuation_figure
+                      or quarter_pace_figure(cited_calculations, cited_rows)
                       or (retail_change_figure(cited_calculations, cited_rows) if logic.get('macro_retail_bridge') else None)
                       or macro_monthly_figure(logic.get('macro_monthly_chart'), cited_rows)
                       or industry_chain_figure(logic.get('industry_chain_chart'), cited_calculations, cited_rows)
@@ -1345,6 +1408,17 @@ def logic_figure_plan(content, *, report_profile='standard'):
             if comparison:
                 candidates.extend(spec for spec in select_figures(content, [comparison]) if report_chart_supported(spec))
         candidates.extend(weekly_market_figures(content, logic))
+        activity = stock_activity_figure(cited_calculations)
+        if activity and set(activity['data_refs']) <= cited_rows.keys():
+            # Volume and trading value largely repeat one another. Use one
+            # relative series, never an unscaled daily sequence beside it.
+            candidates = [spec for spec in candidates if spec.get('field') not in ('volume', 'amount')]
+            # When the preceding thesis already shows this exact price path,
+            # reserve this panel for the independent participation evidence.
+            prior_paths = {tuple(s['data_refs']) for s in result
+                           if s.get('field') == 'close' and s.get('type') == 'line' and s.get('data_refs')}
+            candidates = [s for s in candidates if s.get('field') != 'close' or tuple(s.get('data_refs', ())) not in prior_paths]
+            candidates.extend(select_figures(content, [activity]))
         mechanisms = _mechanism_figures(logic,index,logic_facts,dependencies,calendar_sources=calendar_sources)
         if any(word in logic.get('title', '') for word in ('公告','事件','发布','生效','进展')):
             timeline = announcement_timeline(content, logic.get('source_refs', ()))

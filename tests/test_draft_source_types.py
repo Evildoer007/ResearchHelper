@@ -10,14 +10,14 @@ import unittest
 from unittest.mock import patch
 
 from tests import ROOT
+from tests.market_observation_fixtures import CPI_ARCHIVE, retained_cpi_run
 from researchhelper.draft_sources import observations, source_context
 from researchhelper.evidence import extract_material, material_record
 from researchhelper.index_sources import parse_csi_workbook
 from researchhelper.etf_sources import parse_snapshot
 
 MATRIX = ROOT/'result/acceptance/data-acquisition-matrix-current/sources.json.gz'
-MACRO = ROOT/'result/acceptance/economic-discovery-live-20261023-v1/task.json'
-WEIGHTS = ROOT/'result/acceptance/csi-official-files-k3mznoa2/000300closeweight.xls'
+WEIGHTS = ROOT/'tests/fixtures/csi-000300/000300closeweight.xls'
 NAV = ROOT/'tests/fixtures/sse-510300-pcf-20261021.json'
 
 
@@ -36,10 +36,10 @@ def record(snapshot, operation='cmd_history_quotation', **extra):
 class DraftSourceTypesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (MATRIX, MACRO, WEIGHTS, NAV)}
+        cls.hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (MATRIX, CPI_ARCHIVE, WEIGHTS, NAV)}
         with gzip.open(MATRIX, 'rt') as stream:
             cls.matrix = json.load(stream)
-        cls.macro = json.loads(MACRO.read_text())
+        cls.macro, _ = retained_cpi_run()
 
     @classmethod
     def tearDownClass(cls):

@@ -4,33 +4,31 @@ Presentation may chart those already adopted numbers. It must not invent an
 annualization, combined fee, missing component or approval.
 """
 import copy
-import gzip
 import hashlib
-import json
 from pathlib import Path
 import os
 import unittest
 from unittest.mock import patch
 from researchhelper import visual
+from tests import read_retained_json, retained_export_files
 
 DEFAULT_SOURCE = Path(__file__).resolve().parents[1]/'result/acceptance/one-sentence-research-9eq092nf/report.json'
-SOURCE = Path(os.environ.get('RESEARCHHELPER_FEE_REPORT_INPUT',
-    DEFAULT_SOURCE if DEFAULT_SOURCE.is_file() else DEFAULT_SOURCE.with_suffix('.json.gz')))
+SOURCE = Path(os.environ.get('RESEARCHHELPER_FEE_REPORT_INPUT', DEFAULT_SOURCE))
 
 
 class DirectFeeFigureTests(unittest.TestCase):
     def setUp(self):
-        self.digest = hashlib.sha256(SOURCE.read_bytes()).hexdigest()
-        opener = gzip.open if SOURCE.suffix == '.gz' else open
-        with opener(SOURCE, 'rt', encoding='utf-8') as incoming:
-            self.content = json.load(incoming)
+        self.digests = {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                        for path in retained_export_files(SOURCE)}
+        self.content = read_retained_json(SOURCE)
         self.question = self.content['questions'][0]
         guard = patch('socket.socket.connect', side_effect=AssertionError('No new calls'))
         guard.start()
         self.addCleanup(guard.stop)
 
     def tearDown(self):
-        self.assertEqual(hashlib.sha256(SOURCE.read_bytes()).hexdigest(), self.digest)
+        self.assertEqual({path: hashlib.sha256(path.read_bytes()).hexdigest()
+                          for path in retained_export_files(SOURCE)}, self.digests)
 
     def figures(self):
         return visual.annual_fee_observation_figures(self.content, self.question)

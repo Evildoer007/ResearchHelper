@@ -213,7 +213,7 @@ DIRECT_DIRECTORY_QUESTION = '只用iFinD列出510300.SH从2026年7月1日至10�
 @pytest.mark.parametrize(('case', 'public_state'), [
     ('unavailable', 'complete'), ('partial', 'complete'), ('first_page', 'partial'),
     ('cached_resume', 'complete'), ('offline_resume', 'complete'), ('local_finish', 'complete'),
-    ('offline_partial', 'partial'), ('compound_skill', 'complete'),
+    ('offline_partial', 'partial'), ('compound_skill', 'complete'), ('compound_ifind', 'complete'),
     ('confirmed_auth_failure', 'complete'), ('unknown_transport', None),
     ('primary_returned', None), ('confirmed_empty', None),
     ('ifind_only', None), ('no_official', None), ('legacy', None),
@@ -225,7 +225,8 @@ def test_ordinary_directory_uses_one_permitted_public_page(tmp_path, case, publi
     from tests.market_observation_fixtures import simulated_ifind_response
 
     network_case = case in ('confirmed_auth_failure', 'unknown_transport')
-    credentials = {'ifind': {'access_token': 'fixture-access'}} if network_case else {}
+    compound = case in ('compound_skill', 'compound_ifind')
+    credentials = {'ifind': {'access_token': 'fixture-access'}} if network_case or case == 'compound_ifind' else {}
     session = Session(tmp_path, allow_network=True, source_credentials=credentials)
     agent, archive = session.agent, session.archive
     question = '列一下600519.SH在2026年10月1日至10月17日的公告目录。不下载PDF。'
@@ -233,7 +234,7 @@ def test_ordinary_directory_uses_one_permitted_public_page(tmp_path, case, publi
         question = '只用iFinD' + question
     elif case == 'no_official':
         question += '不使用巨潮资讯。'
-    elif case == 'compound_skill':
+    elif compound:
         question = question.replace('。不下载PDF。', '；查询600519.SH在2026年10月15日的收盘价。不下载PDF。')
     calls = []
     actual = agent.collector.external
@@ -241,6 +242,9 @@ def test_ordinary_directory_uses_one_permitted_public_page(tmp_path, case, publi
 
     def supply(task, source, operation, parameters, credentials):
         if source == 'official':
+            if compound and operation == 'stock_daily_quotes':
+                calls.append(operation)
+                raise ContractError('受控行情来源不可用')
             assert operation == 'release_catalog'
             return actual(task, source, operation, parameters, credentials)
         assert source == 'ifind'
@@ -286,7 +290,7 @@ def test_ordinary_directory_uses_one_permitted_public_page(tmp_path, case, publi
               patch.object(agent.collector, 'external', side_effect=supply),
               patch.object(agent.collector, '_http_json', side_effect=ifind_http),
               patch('researchhelper.source_transport.official_announcement', side_effect=official)):
-            final = session.draft(task['id']) if case == 'compound_skill' else agent.start(task['id'])
+            final = session.draft(task['id']) if compound else agent.start(task['id'])
             if resumable:
                 assert final['status'] == '已取消'
                 cancelled_dispatches = deepcopy(final['ledger']['dispatches'])
@@ -307,7 +311,7 @@ def test_ordinary_directory_uses_one_permitted_public_page(tmp_path, case, publi
         assert final['delivery'] and final['ledger']['used']['model_calls'] == 0
         assert calls.count('report_query') == 1
         draft = final['draft_report']
-        directory = draft['filing_directories'][0] if case == 'compound_skill' else draft['filing_directory']
+        directory = draft['filing_directories'][0] if compound else draft['filing_directory']
         if public_state is None:
             assert calls == ['report_query'] and 'official' not in directory
             expected = {'primary_returned': 'returned', 'confirmed_empty': 'empty'}
@@ -317,8 +321,9 @@ def test_ordinary_directory_uses_one_permitted_public_page(tmp_path, case, publi
             assert directory['official']['complete'] is (public_state == 'complete')
             assert len(directory['official']['rows']) == (2 if public_state == 'complete' else 30)
             assert directory['status'] == ('returned' if public_state == 'complete' else 'partial')
-            if case == 'compound_skill':
-                assert calls[3:] == ['cmd_history_quotation']
+            if compound:
+                expected = ['cmd_history_quotation'] if case == 'compound_ifind' else []
+                assert calls[3:] == [*expected, 'stock_daily_quotes']
                 assert final['status'] == '部分完成' and not draft['facts']
                 assert any('行情' in gap or '来源不可用' in gap for gap in final['gaps'])
             elif public_state == 'complete':
@@ -328,7 +333,7 @@ def test_ordinary_directory_uses_one_permitted_public_page(tmp_path, case, publi
                     reference, = final['questions'][0]['provenance_records']
                     assert reference['response_recovery']['dispatch_batch'] == 1
                     assert reference['response_recovery']['recovered_batch'] == 2
-            if case in ('unavailable', 'confirmed_auth_failure', 'cached_resume', 'offline_resume', 'local_finish', 'compound_skill'):
+            if compound or case in ('unavailable', 'confirmed_auth_failure', 'cached_resume', 'offline_resume', 'local_finish'):
                 resolved, = final['resolved_gap_records']
                 assert resolved['resolution']['source_refs'] == directory['official']['source_refs']
             if case in ('first_page', 'offline_partial'):

@@ -9,6 +9,7 @@ from unittest.mock import patch
 from tests import ROOT
 from tests import test_draft_first_workflow as financial
 from tests import test_draft_identity_scope as identity
+from tests.market_observation_fixtures import simulated_two_day_ohlc
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import ContractError,canonical,charge,fingerprint,now
 from researchhelper.draft_sources import observations,source_context,source_issues,writing_context
@@ -160,15 +161,11 @@ class ActiveFinancialUpdateTests(unittest.TestCase):
 
 
 class ActiveHongKongUpdateTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        identity.DraftIdentityScopeTests.setUpClass()
-        import gzip
-        with gzip.open(ROOT/'result/acceptance/source-matrix-20261031/followup/sources.json.gz','rt') as stream:cls.sources=json.load(stream)
-        if isinstance(cls.sources,dict):cls.sources=cls.sources['source_records']
     def setUp(self):
         self.control=identity.DraftIdentityScopeTests();self.control.setUp();self.addCleanup(self.control.doCleanups)
-        self.control.sources=deepcopy(self.control.sources);self.agent=self.control.agent;self.calls=[]
+        self.quote = simulated_two_day_ohlc('0700.HK')
+        self.agent = self.control.agent
+        self.calls = []
         base=self.control.transport
         def transport(task,source,operation,params,credentials):
             self.calls.append(dict(version=task['version'],operation=operation))
@@ -178,7 +175,8 @@ class ActiveHongKongUpdateTests(unittest.TestCase):
                                  ('212200', '2026-10-29', '2026-10-30'))
                 payload = dict(errorcode=0, tables=dict(time=['2026-10-29', '2026-10-30']))
             else:
-                payload=deepcopy(next(row['snapshot'] for row in self.sources if row['operation']==operation))
+                self.assertEqual((operation, params), (self.quote['operation'], self.quote['parameters']))
+                payload = deepcopy(self.quote['snapshot'])
             charge(task['ledger'],'data_requests',1);record=snapshot_record(task,source,operation,params,payload)
             event=dict(kind='data_requests',source=source,operation=operation,batch=task['batch'],fingerprint=record['request_hash'],status='成功',time=now(),transport_isolated=True,network_request_started=True,network_worker_reaped=True,synthetic_test_transport=True)
             task['ledger']['dispatches'].append(event);_record_current_acquisition(task,record,event);return record
@@ -186,7 +184,7 @@ class ActiveHongKongUpdateTests(unittest.TestCase):
     def model(self,task,messages,*,phase,delivery=False,**options):
         charge(task['ledger'],'model_calls',1,delivery=delivery)
         if phase=='draft_plan':
-            params=deepcopy(next(row['parameters'] for row in self.sources if row['operation']=='cmd_history_quotation'))
+            params = deepcopy(self.quote['parameters'])
             return canonical(dict(data_requests=[dict(id='hk_quote',source='ifind',operation='cmd_history_quotation',parameters=params,question_ids=[task['questions'][0]['id']],selection_reason='按实际映射核对两日行情。')]))
         return canonical(dict(title='港股行情观察',conclusion='只讨论已取得交易日的原始行情。',logics=[dict(title='价格窗口',analysis='价格变化不等于经营改善。')]))
     def test_model_updates_refresh_mapping_before_the_quote_and_keep_eight_observations(self):
@@ -212,8 +210,7 @@ class ActiveHongKongUpdateTests(unittest.TestCase):
         self.assertEqual(sum(row['operation']=='get_thscode' for row in self.calls),2)
         self.assertEqual(sum(row['status']=='代码映射已核验' for row in identity_resolutions(done)),1)
     def test_current_no_match_is_reused_without_guessing_or_repeating_requests(self):
-        for source in self.control.sources:
-            if source['parameters']['functionpara']['mode']=='seccode':source['snapshot']['tables']=[]
+        self.control.number_matches.clear()
         first=self.control.acquire('seccode','00700');second=self.control.acquire('seccode','00700')
         self.assertEqual(len(self.calls),1);self.assertEqual(identity_resolutions(second)[0]['status'],'无匹配')
         self.assertEqual(first['ledger']['used']['data_requests'],second['ledger']['used']['data_requests'])

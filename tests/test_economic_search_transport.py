@@ -1,12 +1,12 @@
 """The ordinary isolated transport preserves EDB's actual text wire format."""
 import importlib
 import io
-from pathlib import Path
 import time
 import unittest
 from unittest.mock import patch
 
 from researchhelper.source_transport import _source_worker
+from tests.market_observation_fixtures import retained_cpi_run
 
 _prefix = __package__+'.' if __package__ else ''
 base = importlib.import_module(_prefix+'test_ifind_metadata_transport')
@@ -25,7 +25,9 @@ class EconomicSearchTransportTests(unittest.TestCase):
         return connection.messages
 
     def test_actual_text_is_retained_without_json_repair(self):
-        text = (Path(__file__).resolve().parents[1]/'result/acceptance/ifind-economic-discovery-20261023-v1/3-search_edb.txt').read_text()
+        task, _ = retained_cpi_run()
+        record, = (row for row in task['source_records'] if row['operation'] == 'search_edb')
+        text = record['snapshot']['text']
         messages = self.execute(text.encode())
         returned = [row for row in messages if row.get('kind') == 'response']
         self.assertEqual(len(returned), 1)

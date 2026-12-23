@@ -1,7 +1,7 @@
 """Replay an explicit two-scope question from the DMG and independent Skill."""
 from tests.accept_discovery_navigation_package import run,WORKER_SETUP
 from tests.test_financial_visual_cohorts import run_cohort_research
-from tests.test_draft_discovery_navigation import retained_inputs
+from tests.market_observation_fixtures import retained_limit_policy
 
 WORKER=WORKER_SETUP+r"""
 import csv,io,unicodedata,zipfile
@@ -72,7 +72,7 @@ Path(destination).write_text(json.dumps(result,ensure_ascii=False,indent=2))
 
 
 def configuration():
-    return dict(runner=run_cohort_research,inputs=[retained_inputs()[3]['snapshot']],worker=WORKER,
+    return dict(runner=run_cohort_research,inputs=[retained_limit_policy()],worker=WORKER,
         output_folder='report-cohorts-20261105',browser_case='comparison',
         required_report_text='分口径经营观察',browser_script='tests/accept_financial_visual_cohorts_app.mjs')
 

@@ -19,6 +19,7 @@ from researchhelper.draft_workflow import direct_readout
 from researchhelper.engine import ResearchAgent
 from researchhelper.evidence import _record_current_acquisition, snapshot_record, validate_source_request
 from researchhelper.official_sources import validate_request
+from researchhelper.pdf_material import TABLE_VERSION
 from researchhelper.report_designer import design
 from researchhelper.stock_quality import OPEN_COMPANY_POLICY, catalogue_request, resolved_study_scope, study_scope
 from researchhelper.stock_quality_readout import verified_stock_quality_answer
@@ -120,6 +121,201 @@ def _parse(omit_adjusted, *, shared_currency=None):
         return dict(name=name, status='已解析', hash=sha256(payload).hexdigest(), format='PDF',
                     obtained_at=now(), parts=deepcopy(parts), extract_version='pdf-tables-7')
     return parse
+
+
+@pytest.mark.parametrize(('reconciled', 'revenue_case', 'market_case'), (
+    (True, 'comparison', None), (False, 'comparison', None),
+    (True, 'reconciled', None), (True, 'breakdown_only', None), (True, 'incompatible', None),
+    (True, 'parent_only', None),
+    (True, 'reconciled', 'exact_day'), (True, 'reconciled', 'missing_day'),
+    (True, 'reconciled', 'missing_pe'), (True, 'reconciled', 'open_target'),
+))
+def test_annual_cash_attribution_uses_the_exact_revenue_and_consolidated_cash(tmp_path, reconciled, revenue_case, market_case):
+    from researchhelper.annual_cash_flow import DEPOSITS, INTERBANK, REVENUE_COMPONENTS
+    from researchhelper.mainland_quotes import STOCK_DAILY, parse_daily_snapshot
+    from researchhelper.stock_quality import CASH, CASH_IN, CASH_OUT, REVENUE, frozen_locations
+
+    query = '研究000333.SZ在2024年和2025年年报合并口径营业收入和经营现金流，为什么两者变动幅度不同？'
+    if revenue_case != 'comparison':
+        query = '研究000333.SZ在2024年和2025年年报合并口径，分别解释营业收入和经营现金流为什么下滑？'
+    if market_case:
+        followup = ('最近交易日的收盘价和PE(TTM)' if market_case == 'missing_pe'
+                    else '在2026年11月20日的收盘价和较上一交易日涨跌幅')
+        query = query.removesuffix('？')+'，再核对000333.SZ'+followup+'。'
+        if market_case == 'open_target':
+            query += '进一步判断股价还有多少空间并给目标价。'
+    header = '项目\t附注\t2025年度\t2024年度'
+    unit = '单位：元 币种：人民币'
+    scope_lines = f'2025年1—12月\n{unit}\n项目 附注 2025年度 2024年度'
+    parts = []
+
+    def page(number, caption, rows, *, first=None):
+        locator = f'第{number}页'
+        table = locator + '表1'
+        parts.extend((dict(locator=locator, text=f'{caption}\n{scope_lines}' if caption else '现金流量表（续）'),
+                      dict(locator=table, text='\n'.join(rows), pdf_table=dict(
+                          version=TABLE_VERSION, page=number, group=first or table, geometry_only=True))))
+
+    page(60, '合并利润表', [header, '一、营业总收入\t\t12000000000\t10000000000',
+                          '其中：营业收入\t44\t9900000000\t10000000000'])
+    page(64, '合并现金流量表', [header, '一、经营活动产生的现金流量：\t\t\t',
+                               '销售商品、提供劳务收到的现金\t\t9500000000\t9400000000',
+                               '客户存款和同业存放款项净增加额\t\t-100000000\t900000000'])
+    page(65, None, ['经营活动现金流入小计\t\t10000000000\t10600000000',
+                    '存放中央银行和同业款项净增加额\t\t1100000000\t100000000',
+                    '经营活动现金流出小计\t\t8400000000\t7200000000',
+                    f'经营活动产生的现金流 量净额\t\t{1600000000 if reconciled else 1599999999}\t3400000000',
+                    '二、投资活动产生的现金流量：\t\t\t'], first='第64页表1')
+    page(66, '母公司现金流量表', [header, '一、经营活动产生的现金流量：\t\t\t',
+                                   '经营活动产生的现金流量净额\t\t100000000\t110000000'])
+    if revenue_case != 'comparison':
+        valid = revenue_case != 'incompatible'
+        prior_total = '10000000000' if valid else '10000000001'
+        explanation = ('营业收入变动原因说明：主要受主营产品销售结构变化影响。'
+                       if revenue_case not in ('breakdown_only', 'parent_only') else '')
+        notes_scope = '母公司财务报表主要项目注释' if revenue_case == 'parent_only' else '合并财务报表项目注释'
+        parts.extend((
+            dict(locator='第9页', text=f'利润表及现金流量表相关科目变动分析表\n{unit}\n'
+                 f'科目 本期数 上年同期数 变动比例（%）\n营业收入 9900000000 {prior_total} -1\n{explanation}'),
+            dict(locator='第9页表1', text=f'科目\t本期数\t上年同期数\t变动比例（%）\n'
+                 f'营业收入\t9900000000\t{prior_total}\t-1', pdf_table=dict(
+                     version=TABLE_VERSION, page=9, group='第9页表1', geometry_only=True)),
+            dict(locator='第100页', text=f'七、{notes_scope}'),
+            dict(locator='第107页', text=f'44、营业收入和营业成本\n(1).营业收入和营业成本情况\n{unit}\n'
+                 '项目 本期发生额 上期发生额\n收入 成本 收入 成本'),
+            dict(locator='第107页表1', text=f'项目\t本期发生额\t\t上期发生额\t\n\t收入\t成本\t收入\t成本\n'
+                 f'主营业务\t9500000000\t7500000000\t9900000000\t7500000000\n'
+                 f'其他业务\t400000000\t100000000\t100000000\t100000000\n'
+                 f'合计\t9900000000\t7600000000\t{prior_total}\t7600000000',
+                 pdf_table=dict(version=TABLE_VERSION, page=107, group='第107页表1', geometry_only=True)),
+        ))
+
+    def network(task, parameters, phase, started, timeout, event, *, selected=None, **options):
+        event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
+        if phase == 'lookup':
+            return _json(ISSUERS)
+        if phase == 'catalogue':
+            assert parameters['code'] == '000333.SZ'
+            assert parameters['keyword'] == '2025年年度报告'
+            raw = json.loads(_catalogue())
+            raw['announcements'] = [row for row in raw['announcements'] if row['pageColumn'] != 'SZJJ']
+            raw['totalAnnouncement'] = len(raw['announcements'])
+            for row in raw['announcements']:
+                row['announcementTitle'] = row['announcementTitle'].replace('2026年半年度报告', '2025年年度报告')
+            return _json(raw)
+        assert selected['code'] == '000333.SZ' and selected['provider_id'] == '3'
+        return PDF_BYTES
+
+    def parse(task, name, payload, timeout, event, **options):
+        assert payload == PDF_BYTES
+        return dict(name=name, status='已解析', hash=sha256(payload).hexdigest(), format='PDF',
+                    obtained_at=now(), parts=deepcopy(parts), extract_version='pdf-tables-7')
+
+    def quote(task, operation, code, started, timeout, event, **options):
+        assert market_case is not None and (operation, code) == (STOCK_DAILY, '000333.SZ')
+        event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
+        days = [('20261119', '12.5000')]
+        if market_case != 'missing_day':
+            days.append(('20261120', '12.7500'))
+        wire = _json(dict(code='0', data=dict(code=code[:6], picupdata=[
+            [day, None, price, None, None, None, None, None, '10000'] for day, price in days])))
+        return parse_daily_snapshot(operation,code,wire)
+
+    archive = ResearchArchive(tmp_path)
+    agent = ResearchAgent(archive, ROOT, offline=False, draft_first=True, require_argument_support=True, isolate_sources=True)
+    try:
+        with (patch('researchhelper.engine.now', return_value=CUTOFF),
+              patch('researchhelper.source_transport.official_announcement', side_effect=network),
+              patch('researchhelper.source_transport.IsolatedEvidenceCollector._parse_official_material', side_effect=parse),
+              patch('researchhelper.source_transport.official_stock_trading', side_effect=quote),
+              patch('socket.socket.connect', side_effect=AssertionError('Fixtures only'))):
+            first = agent.create(query, research_mode='current')
+            if market_case:
+                direct = direct_readout(first)
+                assert (direct[0] if direct else None) == (None if market_case == 'open_target' else 'compound')
+            task = agent.start(first['id'])
+        saved = agent.export(task['id'])
+        draft = saved['content']['draft']
+        assert task['ledger']['used']['model_calls'] == 0
+        assert task['ledger']['used']['data_requests'] == (4 if market_case else 3)
+        complete = reconciled and revenue_case in ('comparison', 'reconciled') and market_case in (None, 'exact_day')
+        assert task['status'] == ('已完成' if complete else '部分完成')
+        facts = draft['facts']
+        assert next(row['raw_value'] for row in facts
+                    if row['period'] == '2025-12-31' and row['field'] == REVENUE) == '9900000000'
+        assert '营业收入同比下降1%' in draft['conclusion']
+        assert frozen_locations(saved['content'], facts).keys() == {
+            row['id'] for row in facts if row.get('source_operation') == 'release_original'}
+        assert facts[0]['id'] not in frozen_locations(saved['content'], [dict(facts[0], raw_value='123'), *facts[1:]])
+        standard = design(saved['content'], ROOT)
+        detailed = design(saved['content'], ROOT, profile='detailed')
+        assert detailed['document']['dataset'] == standard['document']['dataset']
+        tree = html.document_fromstring(detailed['html'])
+        main = tree.find('.//main')
+        tables = main.xpath('.//table[contains(@class,"statement-comparison")]')
+        includes_breakdown = revenue_case in ('reconciled', 'breakdown_only')
+        assert len(tables) == 2 + includes_breakdown
+        assert all(table.xpath('parent::div/parent::div[contains(@class,"publication-detail-unit")]/div[@class="statement-calculation-basis"]')
+                   for table in tables)
+        assert sum(bool(table.xpath('parent::div/parent::div/h3[text()="数据依据"]')) for table in tables) == 2
+        assert not main.xpath('.//section[@id="logic-1" or @id="logic-2"]//h3[text()="单位依据" or text()="原始来源"]')
+        if not market_case:
+            assert not main.xpath('.//div[contains(@class,"argument-observations")]')
+        rows = {row['id']: row for row in facts if row.get('source_operation') == 'release_original'}
+        linked = [link for table in tables
+                  for link in table.xpath('.//td[not(@data-calculation-ref)]/a[@data-inspection-observation]')]
+        assert {link.get('data-inspection-observation') for link in linked} == set(rows)
+        assert len(linked) == len(rows)
+        for link in linked:
+            assert link.text_content().replace(',', '') == rows[link.get('data-inspection-observation')]['raw_value']
+            assert len(tree.xpath('//*[@id=$id]', id=link.get('href')[1:])) == 1
+        calculations = {calc['id']: calc['data_refs'] for calc in draft['calculations']}
+        visible = {cell['id']: cell['data_refs'] for block in detailed['document']['blocks']
+                   for cell in block.get('calculation_cells', [])}
+        assert visible.keys() == {ref for section in draft['logics'] if section.get('stock_quality_readout')
+                                   for ref in section['calculation_refs']}
+        assert all(refs == calculations[ref] for ref, refs in visible.items())
+        assert tree.xpath('//main/*[@id="risk"]/following-sibling::footer')
+        body = ' '.join(row['analysis'] for row in draft['logics'])
+        component_fields = {field for field, _ in REVENUE_COMPONENTS.values()}
+        assert ({row['field'] for row in facts} & component_fields) == (component_fields if includes_breakdown else set())
+        assert ('主营产品销售结构变化' in body) == (revenue_case == 'reconciled')
+        if includes_breakdown:
+            assert '主营业务收入减少4亿元，其他业务收入增加3亿元' in body
+            assert '原件第107页' in main.text_content()
+        if revenue_case in ('incompatible', 'breakdown_only', 'parent_only'):
+            assert any('无法区分销量、售价与产品组合' in note for note in draft['readout_gaps'])
+        assert bool(verified_stock_quality_answer(task, draft)) == complete
+        if market_case:
+            for profile in (standard,detailed):
+                presentation = html.document_fromstring(profile['html'])
+                summary = presentation.get_element_by_id('summary')
+                assert bool(summary.xpath('.//a[text()="12.75"]')) == (market_case != 'missing_day')
+                if market_case in ('exact_day','open_target'):
+                    assert summary.xpath('.//a[@data-calculation-ref and contains(text(),"2")]')
+                    assert not presentation.xpath('//main//h2[contains(text(),"传导逻辑") and contains(text(),"行情数据")]')
+            if market_case == 'exact_day':
+                market = task['questions'][0]['stock_quality_answer']['market']
+                assert [cell['day'] for cell in market['cells']] == ['2026-11-20']
+                assert market['returns'][0]['session_basis']['kind'] == 'published_exchange_schedule'
+                altered = deepcopy(draft)
+                altered['quantity_links']['conclusion']['links'][0]['data_refs'] = ['different']
+                assert verified_stock_quality_answer(task, altered) is None
+            elif market_case == 'missing_pe':
+                assert any('PE(TTM)' in note for note in draft['readout_gaps'])
+        if reconciled:
+            assert {row['field'] for row in facts} >= {DEPOSITS, INTERBANK, CASH, CASH_IN, CASH_OUT}
+            assert all(term in body for term in ('客户存款及同业存放款项拖累10亿元',
+                                                '存放央行及同业款项拖累10亿元', '其余收支合计贡献2亿元'))
+            figure, = [row for row in logic_figure_plan(saved['content']) if row.get('kind') == 'annual_cash_bridge']
+            amounts = figure['data']
+            assert amounts['start'] + sum(row['value'] for row in amounts['steps']) == pytest.approx(amounts['end'])
+            assert len(figure['point_refs']) == len(amounts['steps']) + 2
+        else:
+            assert {row['field'] for row in facts} == {REVENUE, CASH}
+            assert not any(term in body for term in ('客户存款及同业存放款项', '其余收支合计'))
+    finally:
+        agent.close_runtime()
 
 
 @pytest.mark.parametrize('reconciled', [True, False])
@@ -352,9 +548,9 @@ def test_plain_question_acquires_own_a_share_filing_and_tests_conversion(tmp_pat
             visible = set(detailed.xpath('//main//table//*[@data-observation-id]/@data-observation-id'))
             assert visible == {row['id'] for row in draft['facts']}
             proofs = {row['id']: row['data_refs'] for row in draft['calculations']}
-            groups = detailed.xpath('//main//table[.//th[text()="计算项"]]')
-            assert groups and any(len(group.xpath('.//tr[@data-calculation-ref]')) >= 3 for group in groups)
-            for row in detailed.xpath('//main//table[.//th[text()="计算项"]]//tr[@data-calculation-ref]'):
+            groups = detailed.xpath('//main//table[.//*[@data-calculation-ref and @data-calculation-inputs]]')
+            assert groups and any(len(group.xpath('.//*[@data-calculation-ref]')) >= 3 for group in groups)
+            for row in detailed.xpath('//main//table//*[@data-calculation-ref and @data-calculation-inputs]'):
                 assert row.get('data-calculation-inputs').split() == proofs[row.get('data-calculation-ref')]
         for index, phrase in enumerate(('毛利率每变动0.1个百分点', '外汇净损益', '按同一合并现金流量表'), 1):
             section = detailed.get_element_by_id(f'logic-{index}')

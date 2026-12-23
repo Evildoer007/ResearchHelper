@@ -15,6 +15,7 @@ from researchhelper.contracts import ContractError, canonical, fingerprint
 from researchhelper import archive_codec as codec
 from researchhelper.archive_codec import STORAGE_KEY
 from researchhelper.reports import stage_pending_html
+from tests import read_frozen_delivery
 
 
 class DeliveryStorageCompactionTests(unittest.TestCase):
@@ -60,6 +61,20 @@ class DeliveryStorageCompactionTests(unittest.TestCase):
         self.assertEqual(report['content'], self.content)
         self.assertEqual(report['html'], self.html)
         self.assertEqual(report['digest'], fingerprint(self.content))
+
+    def test_acceptance_reads_the_checked_delivery_without_rewriting_the_archive(self):
+        done = self.deliver()
+        before = self.archive.path.read_bytes()
+        report = read_frozen_delivery(self.archive.path, done['id'], 1)
+        self.assertEqual(report['content'], self.content)
+        self.assertEqual(report['html'], self.html)
+        self.assertEqual(self.archive.path.read_bytes(), before)
+        with self.assertRaises(ContractError):
+            read_frozen_delivery(self.archive.path, done['id'], 2)
+        with self.archive.connect() as db:
+            db.execute('DELETE FROM archive_values')
+        with self.assertRaises(ContractError):
+            read_frozen_delivery(self.archive.path, done['id'], 1)
 
     def test_delivery_uses_existing_content_addressed_values(self):
         self.deliver()

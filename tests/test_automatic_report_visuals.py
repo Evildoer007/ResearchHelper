@@ -1,23 +1,19 @@
 """Auto selection contracts for both delivered report routes, without network."""
 import copy
-import json
 import socket
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 from tests import ROOT
+from tests.report_visual_fixture import financial_report, macro_report, quote_report
+from researchhelper.contracts import fingerprint
 from researchhelper.visual_selection import select_figures,ledger_html,report_chart_supported
 from researchhelper.drafts import render,draft_figures
 from researchhelper.draft_visuals import comparison_figures,catalogue_figures,ohlc_figures,logic_figure_plan
 from researchhelper.archive import ResearchArchive
 from researchhelper.engine import ResearchAgent
 
-SOURCES={'financial':'one-sentence-research-vgjkyxq9','macro':'one-sentence-research-lfu94vrd','quote':'one-sentence-research-_kw2k9ap'}
-
-
-def actual(kind):
-    return json.loads((ROOT/'result/acceptance'/SOURCES[kind]/'report.json').read_text())
+REPORTS = {'financial': financial_report, 'macro': macro_report, 'quote': quote_report}
 
 
 def plan(content):
@@ -26,8 +22,8 @@ def plan(content):
 
 
 class AutomaticReportVisualTests(unittest.TestCase):
-    def test_saved_actual_financial_candidates_preserve_growth_pairs_and_margin_bridge(self):
-        content=actual('financial');before=copy.deepcopy(content);figures=plan(content)
+    def test_financial_candidates_preserve_growth_pairs_and_margin_bridge(self):
+        content=financial_report();before=copy.deepcopy(content);figures=plan(content)
         self.assertEqual([row['auto_visual']['scheme'] for row in figures],
                          ['diverging_bar', 'grouped_bar', 'waterfall', 'grouped_bar'])
         self.assertEqual(figures[0]['auto_visual']['ledger']['rows'][0]['values'][2],content['draft']['calculations'][0]['value'])
@@ -40,8 +36,8 @@ class AutomaticReportVisualTests(unittest.TestCase):
                 self.assertAlmostEqual(d['value'],d['inputs'][1]-d['inputs'][0])
                 self.assertEqual(d['unit'],'个百分点' if row['unit']=='%' else row['unit'])
 
-    def test_macro_alignment_preserves_all_27_cells_and_actual_dates(self):
-        content=actual('macro');before=copy.deepcopy(content);figures=plan(content)
+    def test_macro_alignment_preserves_all_27_cells_and_dates(self):
+        content=macro_report();before=copy.deepcopy(content);figures=plan(content)
         self.assertEqual([row['auto_visual']['scheme'] for row in figures],['multi_line','heatmap'])
         left,right=[row['auto_visual']['data'] for row in figures]
         self.assertEqual(right['matrix'],[row['values'] for row in left['series']])
@@ -49,7 +45,7 @@ class AutomaticReportVisualTests(unittest.TestCase):
         self.assertEqual(content,before)
 
     def test_close_only_quote_is_line_not_candles(self):
-        figures=plan(actual('quote'));self.assertEqual(len(figures),1)
+        figures=plan(quote_report());self.assertEqual(len(figures),1)
         self.assertEqual(figures[0]['auto_visual']['scheme'],'line')
         self.assertEqual(len(figures[0]['auto_visual']['data']['values']),5)
 
@@ -87,11 +83,11 @@ class AutomaticReportVisualTests(unittest.TestCase):
             with self.subTest(scheme=scheme):
                 self.assertEqual(report_chart_supported({'scheme': scheme, 'data': data}), expected)
 
-    def test_retained_quote_reuses_the_exact_chart_and_keeps_all_logics_and_evidence(self):
+    def test_five_session_quote_reuses_the_exact_chart_and_keeps_all_logics_and_evidence(self):
         from lxml import html
         from researchhelper.report_designer import design
 
-        content = actual('quote')
+        content = quote_report()
         before = copy.deepcopy(content)
         for profile in ('standard', 'detailed'):
             with self.subTest(profile=profile):
@@ -106,19 +102,30 @@ class AutomaticReportVisualTests(unittest.TestCase):
                 self.assertEqual(len(report['document']['dataset']['rows']), 5)
         self.assertEqual(content, before)
 
-    def test_retained_report_uses_same_source_paths_and_sparse_original_tables(self):
-        from lxml import html
-        from researchhelper.report_designer import design
-        cpi = actual('macro')
-        for profile in ('standard', 'detailed'):
-            merged, = [spec for spec in logic_figure_plan(cpi, report_profile=profile)
+    def test_macro_paths_preserve_cells_in_current_and_legacy_reports(self):
+        cpi = macro_report()
+        legacy = copy.deepcopy(cpi)
+        legacy['draft'].pop('visual_design_version')
+        legacy.pop('content_hash')
+        legacy['content_hash'] = fingerprint(legacy)
+        for content, profile, scheme in (
+            (legacy, 'standard', 'multi_line'), (legacy, 'detailed', 'multi_line'),
+            (cpi, 'standard', 'small_multiples'), (cpi, 'detailed', 'multi_line'),
+        ):
+            merged, = [spec for spec in logic_figure_plan(content, report_profile=profile)
                        if spec['paper_logic'] == 'logic-4']
-            self.assertEqual(merged['auto_visual']['scheme'], 'multi_line')
-            rows = {row['id']: row for row in cpi['draft']['facts']}
+            self.assertEqual(merged['auto_visual']['scheme'], scheme)
+            rows = {row['id']: row for row in content['draft']['facts']}
+            self.assertEqual(set(merged['data_refs']), set(rows))
             for points, series in zip(merged['series_point_refs'], merged['auto_visual']['data']['series'], strict=True):
                 self.assertEqual([rows[ref]['value'] for ref, in points], series['values'])
                 self.assertEqual([rows[ref]['period'] for ref, in points], merged['data']['labels'])
-        byd = actual('financial')
+
+    def test_two_period_report_uses_same_source_paths_and_sparse_original_tables(self):
+        from lxml import html
+        from researchhelper.report_designer import design
+
+        byd = financial_report()
         result = design(byd, ROOT)
         section = html.document_fromstring(result['html']).get_element_by_id('logic-3')
         self.assertFalse(section.xpath('.//*[@class="chart"]'))
@@ -140,9 +147,9 @@ class AutomaticReportVisualTests(unittest.TestCase):
 
     def test_selection_and_html_never_use_network_or_mutate_frozen_content(self):
         with patch.object(socket.socket,'connect',side_effect=AssertionError('No network allowed')):
-            for kind in SOURCES:
+            for kind, make_report in REPORTS.items():
                 from lxml import html as html_tree
-                content=actual(kind);before=copy.deepcopy(content)
+                content=make_report();before=copy.deepcopy(content)
                 for profile in ('standard','detailed'):
                     with self.subTest(kind=kind,profile=profile):
                         paper=render(content,ROOT,report_profile=profile)

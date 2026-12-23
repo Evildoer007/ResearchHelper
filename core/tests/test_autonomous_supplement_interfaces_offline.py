@@ -74,9 +74,9 @@ def mock_host_review(case, agent):
 
 class SupplementInterfacesTests(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(prefix="supplement-interface-", dir=ROOT / "result/acceptance")
+        folder = tempfile.TemporaryDirectory(prefix="researchhelper-supplement-interface-")
         self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
+        self.root = Path(folder.name).resolve()
         connect = socket.socket.connect
         def loopback(sock, address):
             if not isinstance(address, tuple) or address[0] not in ("127.0.0.1", "::1"):
@@ -103,13 +103,13 @@ class SupplementInterfacesTests(unittest.TestCase):
         self.login("admin")
 
     def stop(self):
-        for worker in self.server.agent.workers.values():
-            worker.join(10)
-            self.assertFalse(worker.is_alive())
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(5)
         self.assertFalse(self.thread.is_alive())
+        for worker in tuple(self.server.agent.workers.values()):
+            worker.join(10)
+            self.assertFalse(worker.is_alive())
 
     def request(self, route, payload=None):
         headers = {"Content-Type": "application/json"}

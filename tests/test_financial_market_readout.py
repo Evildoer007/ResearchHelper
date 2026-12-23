@@ -12,6 +12,8 @@ from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import ContractError, charge, fingerprint
 from researchhelper.draft_workflow import direct_readout
 from researchhelper.engine import ResearchAgent
+from researchhelper.mainland_quotes import ETF_DAILY, STOCK_DAILY
+from researchhelper.sse_financial_overview import OPERATION as SSE_FINANCE
 from tests import ROOT
 from tests.market_observation_fixtures import ETF_CLOSES, INDEX_CAPTURES, read_captures, simulated_ifind_response
 
@@ -23,6 +25,7 @@ DATED_QUESTION = FINANCIAL_QUERY + '；' + DATED_QUERY + '。'
 PRICE_DAY = '2026-10-16'
 EARLIER_DAY = '2026-10-15'
 EARLIER_QUERY = DATED_QUERY.replace('16日', '15日')
+REPLAY_CREDENTIALS = {'ifind': {'access_token': 'fixture'}}
 
 
 def retained_inputs():
@@ -77,12 +80,23 @@ def test_single_submit_keeps_both_scopes_or_reports_the_actual_missing_side(tmp_
     question = FINANCIAL_QUERY + '；' + market_clause
     archive_inputs = retained_inputs()
     archive = ResearchArchive(tmp_path)
-    agent = ResearchAgent(archive, ROOT, offline=False, require_argument_support=True, draft_first=True)
+    agent = ResearchAgent(archive, ROOT, offline=False, require_argument_support=True, draft_first=True,
+                          source_credentials=REPLAY_CREDENTIALS)
     session = Session.__new__(Session)
     session.agent, session.archive = agent, archive
     calls = []
+    alternate_calls = []
+    alternate_quotes = []
 
     def reply(task, source, operation, parameters, _credentials):
+        if (source, operation) == ('official', SSE_FINANCE):
+            alternate_calls.append(deepcopy(parameters))
+            charge(task['ledger'], 'data_requests')
+            raise ContractError('本次回放未留存相应报告期的上交所概览。')
+        if (source, operation) == ('official', STOCK_DAILY):
+            alternate_quotes.append(deepcopy(parameters))
+            charge(task['ledger'], 'data_requests')
+            raise ContractError('本次回放未留存上交所历史行情。')
         assert source == 'ifind'
         calls.append((operation, deepcopy(parameters)))
         quote = operation == 'cmd_history_quotation'
@@ -115,6 +129,11 @@ def test_single_submit_keeps_both_scopes_or_reports_the_actual_missing_side(tmp_
         assert completed.get('delivery'), completed.get('error')
         assert completed['run_mode'] == 'direct' and completed['ledger']['used']['model_calls'] == 0
         assert [op for op, _ in calls][:3] == ['get_limit_policy', 'basic_data_service', 'cmd_history_quotation']
+        assert len(alternate_calls) == int(missing == 'basic_data_service')
+        assert alternate_quotes == ([{'ts_code': '600519.SH'}]
+                                    if missing == 'empty_cutoff_day' else [])
+        if alternate_calls:
+            assert set(alternate_calls[0]['fields_by_period']) == {'20260630'}
         assert len({fingerprint(call) for call in calls}) == len(calls)
         assert {'get_limit_policy', 'basic_data_service', 'cmd_history_quotation', 'get_trade_dates'} >= {op for op, _ in calls}
         if market_clause == DATED_QUERY + '；' + LATEST_QUERY:
@@ -174,7 +193,7 @@ ETF_DIRECTORY_QUERY = '用iFinD列出510300.SH从2026年7月1日至10月22日的
     (ETF_CLOSE_QUERY + '；' + ETF_NAV_REFERENT, 'etf_pcf'),
 ])
 def test_etf_dated_close_and_exchange_nav_share_a_report(tmp_path, nav_query, unavailable):
-    session = Session(tmp_path, allow_network=True, source_credentials={})
+    session = Session(tmp_path, allow_network=True, source_credentials=REPLAY_CREDENTIALS)
     agent = session.agent
     prices = read_captures(ETF_CLOSES.read_bytes(), grouped=False)
     calendar = json.loads((ROOT / 'tests/fixtures/ifind-sse-calendar-202610.json').read_text())
@@ -193,6 +212,10 @@ def test_etf_dated_close_and_exchange_nav_share_a_report(tmp_path, nav_query, un
         if operation == 'etf_pcf':
             assert source == 'official' and parameters == {'ts_code': '510300.SH'}
             return external(task, source, operation, parameters, credentials)
+        if (source, operation) == ('official', ETF_DAILY):
+            assert parameters == {'ts_code': '510300.SH'}
+            charge(task['ledger'], 'data_requests')
+            raise ContractError('本次回放未留存上交所ETF日行情。')
         assert source == 'ifind'
         response = scoped_retained_reply(({}, prices, calendar), operation, parameters)
         return simulated_ifind_response(task, operation, parameters, response)
@@ -216,6 +239,8 @@ def test_etf_dated_close_and_exchange_nav_share_a_report(tmp_path, nav_query, un
         expected_requests = [('ifind', 'cmd_history_quotation')]
         if unavailable != 'cmd_history_quotation':
             expected_requests.append(('ifind', 'get_trade_dates'))
+        else:
+            expected_requests.append(('official', ETF_DAILY))
         expected_requests.append(('official', 'etf_pcf'))
         assert [(source, operation) for source, operation, _ in requests] == expected_requests
         saved = agent.export(task['id'])
@@ -247,12 +272,16 @@ def test_etf_catalogue_and_dated_close_share_a_report(tmp_path, outcome):
     assert fingerprint(fixture['response']) == fixture['provenance']['business_snapshot_sha256']
     prices = read_captures(ETF_CLOSES.read_bytes(), grouped=False)
     calendar = json.loads((ROOT / 'tests/fixtures/ifind-sse-calendar-202610.json').read_text())
-    session = Session(tmp_path, allow_network=True, source_credentials={})
+    session = Session(tmp_path, allow_network=True, source_credentials=REPLAY_CREDENTIALS)
     agent = session.agent
     calls = []
 
     def replay(task, source, operation, parameters, _credentials):
         calls.append((source, operation))
+        if (source, operation) == ('official', ETF_DAILY):
+            assert parameters == {'ts_code': '510300.SH'}
+            charge(task['ledger'], 'data_requests')
+            raise ContractError('本次回放未留存上交所ETF日行情。')
         assert source == 'ifind'
         if operation == 'report_query':
             assert parameters == fixture['request']
@@ -280,6 +309,8 @@ def test_etf_catalogue_and_dated_close_share_a_report(tmp_path, outcome):
         expected_calls = [('ifind', 'report_query'), ('ifind', 'cmd_history_quotation')]
         if outcome != 'missing_price':
             expected_calls.append(('ifind', 'get_trade_dates'))
+        else:
+            expected_calls.append(('official', ETF_DAILY))
         assert calls == expected_calls
         assert not any(q.get('provenance_integrity') or q['status'] == '已回答' for q in done['questions'])
 

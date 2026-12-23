@@ -5,6 +5,93 @@ const D=box.window.RHResearchData;
 const task=()=>({id:'current',version:2,source_records:[{id:'S',name:'原始记录'}],draft_report:{facts:['2026-10-26','2026-10-27','2026-10-28','2026-10-29'].flatMap((period,i)=>[{id:'P'+i,code:'TEST.SH',field:'close',raw_value:[0,-2,1.5,3][i],unit:'元',period,artifact_id:'S'},{id:'E'+i,code:'TEST.SH',field:'ths_pe_ttm_stock',raw_value:20+i/10,unit:'倍',period,artifact_id:'S'}])}});
 const groups=t=>D.groups(D.observations(t.draft_report.facts),t);
 const group=t=>groups(t)[0];
+function historyTask(count){
+ const t=task();
+ t.draft_report.facts=Array.from({length:count},(_,i)=>['close','volume','amount'].map((field,m)=>({
+  id:field+i,field,unit:['元','股','元'][m],code:'600519.SH',artifact_id:'S',raw_value:i*10+m,
+  period:new Date(Date.UTC(2024,0,i+1)).toISOString().slice(0,10),axis_role:'time'
+ }))).flat();
+ return t;
+}
+test('original field labels are exact, scoped and do not translate arbitrary keys',()=>{
+ const source={source:'ifind',operation:'cmd_history_quotation'};
+ assert.equal(D.sourceFieldLabel(source,'close'),'收盘价');
+ assert.equal(D.sourceFieldLabel(source,'time'),'交易日');
+ assert.equal(D.sourceFieldLabel({...source,operation:'date_sequence'},'time'),'观测日期');
+ assert.equal(D.sourceFieldLabel({...source,operation:'basic_data_service'},'ths_revenue_stock'),'营业收入');
+ assert.equal(D.sourceFieldLabel({...source,source:'official'},'close'),'');
+ assert.equal(D.sourceFieldLabel({...source,operation:'report_query'},'close'),'');
+ assert.equal(D.sourceFieldLabel(source,'constructor'),'');
+});
+test('only long comparable histories open as trends in the workpaper',()=>{
+ const t=historyTask(13);
+ t.draft_report.facts=t.draft_report.facts.filter(f=>f.field==='close');
+ const markup=()=>D.grid(group(t),t,{esc},{compact:true});
+ assert.match(markup(),/data-default-view="chart"/);
+ assert.doesNotMatch(D.grid(group(t),t,{esc}),/data-default-view="chart"/);
+ const first=t.draft_report.facts[0];
+ first.raw_value=null;
+ assert.doesNotMatch(markup(),/data-default-view="chart"/);
+ first.raw_value=0;
+ t.draft_report.facts.forEach(f=>f.unit='未知');
+ assert.doesNotMatch(markup(),/data-default-view="chart"/);
+ t.draft_report.facts.forEach(f=>{f.unit='元';f.raw_value=1});
+ assert.doesNotMatch(markup(),/data-default-view="chart"/);
+});
+test('long history uses one date index and keeps all originals in both directions',()=>{
+ const t=historyTask(500),data=group(t),before=JSON.stringify(t);
+ let reads=0;
+ for(const item of data.items){
+  const date=item.period;
+  Object.defineProperty(item,'period',{get(){reads++;return date}});
+ }
+ const markup=D.grid(data,t,{esc},{compact:true});
+ assert.ok(reads<=data.items.length*4,'repeated date scans: '+reads);
+ assert.equal((markup.match(/data-observation=/g)||[]).length,1500);
+ assert.equal((markup.match(/data-draft-source=/g)||[]).length,1500);
+ assert.match(markup,/observation-scroll--history/);
+ assert.ok(markup.indexOf('data-draft-source="close499"')<markup.indexOf('data-draft-source="close0"'));
+ const trend=D.seriesData(data);
+ assert.equal(trend.series[0].points[0].key,'draft:close0');
+ assert.equal(trend.series[0].points.at(-1).key,'draft:close499');
+ assert.equal(JSON.stringify(t),before);
+ t.source_records[0].research_version=1;
+ assert.doesNotMatch(D.grid(data,t,{esc}),/data-draft-source=/);
+});
+test('same-day duplicates, missing values and change links survive long tables',()=>{
+ const t=historyTask(12),facts=t.draft_report.facts;
+ facts.push({...facts.at(-3),period:facts.at(-3).period.replaceAll('-',''),id:'same-day',raw_value:29});
+ facts.find(f=>f.id==='volume9').raw_value=null;
+ const g=group(t),calculation={id:'delta',method:'raw_change_v1',data_refs:['close0','close11'],display:'1'};
+ const markup=D.grid(g,t,{esc},{results:true,calculations:[calculation]});
+ assert.equal(D.seriesData(g),null);
+ assert.match(markup,/data-draft-calculation="delta"/);
+ assert.match(markup,/data-draft-source="same-day"/);
+ assert.match(markup,/data-draft-source="volume9"/);
+ assert.match(markup,/未返回/);
+ assert.doesNotMatch(markup,/data-evidence-series/);
+});
+test('a full-window column never borrows a one-day change or reverses its basis',()=>{
+ const t=historyTask(20),g=group(t);
+ const daily={id:'daily',method:'raw_change_v1',data_refs:['close18','close19']};
+ const reversed={...daily,id:'reversed',data_refs:['close19','close0']};
+ const complete={...daily,id:'whole',data_refs:['close0','close19']};
+ const display=calculations=>D.grid(g,t,{esc},{results:true,calculations});
+ assert.doesNotMatch(display([daily,reversed]),/期间变化/);
+ const header=display([daily,reversed,complete]);
+ assert.match(header,/data-draft-calculation="whole"/);
+ assert.doesNotMatch(header,/data-draft-calculation="daily"|data-draft-calculation="reversed"/);
+});
+test('sparse requests keep distinct scopes and avoid a rectangular grid of empty cells',()=>{
+ const t=historyTask(40);
+ t.source_records=Array.from({length:10},(_,i)=>({id:'s'+i,source:'ifind',operation:'cmd_history_quotation'}));
+ t.draft_report.facts.forEach((f,i)=>{f.artifact_id='s'+Math.floor(i/12)});
+ const markup=D.grid(group(t),t,{esc});
+ assert.equal((markup.match(/scope="rowgroup"/g)||[]).length,30);
+ assert.equal((markup.match(/<tbody>/g)||[]).length,30);
+ assert.equal((markup.match(/data-draft-source=/g)||[]).length,120);
+ assert.doesNotMatch(markup,/observation-missing|data-evidence-series/);
+});
 const esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
 test('market and valuation trends retain distinct units, values and source keys',()=>{
  const t=task(),[market,valuation]=groups(t);

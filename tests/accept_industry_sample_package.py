@@ -1,6 +1,6 @@
 """Actual packaged industry sampling; financial numbers are explicit fixtures."""
 from tests.test_industry_sample_workflow import run_industry_sample
-from tests.test_draft_discovery_navigation import retained_inputs
+from tests.market_observation_fixtures import industry_sample_inputs
 from tests.accept_discovery_navigation_package import run,WORKER_SETUP
 
 WORKER=WORKER_SETUP+r'''
@@ -45,8 +45,7 @@ Path(destination).write_text(json.dumps(dict(cases=result,loaded_frozen_modules=
 
 
 def configuration():
-    inputs=retained_inputs()
-    return dict(runner=run_industry_sample,inputs=[inputs[3],inputs[0]],worker=WORKER,
+    return dict(runner=run_industry_sample,inputs=industry_sample_inputs(),worker=WORKER,
         output_folder='industry-sample-20261105',browser_case='sample',
         required_report_text='盈利与现金兑现',browser_options=dict(logic_count=3,inspect_navigation=True))
 

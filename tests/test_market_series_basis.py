@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from tests import ROOT
 from tests.test_market_calendar_coverage import append_calendar_fixture_record
-from tests.test_series_batch import SeriesBatchTests
+from tests.market_observation_fixtures import retained_etf_week
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import fingerprint
 from researchhelper.draft_sources import observations, market_observation_basis, VERSION
@@ -15,15 +15,9 @@ from researchhelper.report_designer import design
 
 
 def market_basis_fixture():
-    fixture = SeriesBatchTests()
-    fixture.setUp()
-    try:
-        table = fixture.payload['tables'][0]
-        return dict(code=table['thscode'], days=table['time'], columns=table['table'],
-                    parameters=dict(fixture.params,codes=table['thscode']))
-    finally:
-        fixture.tearDown()
-        fixture.doCleanups()
+    parameters, payload = retained_etf_week()
+    table, = payload['tables']
+    return dict(code=table['thscode'], days=table['time'], columns=table['table'], parameters=parameters)
 
 
 def replay_market_basis(agent, submit, fixture, scenario, *, owner_account=None, historical=False):

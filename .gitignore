@@ -73,3 +73,14 @@ dist/
 **/obj/
 **/bin/
 .DS_Store
+
+# Local replay inputs are not redistributable test sources. Admit only
+# reviewed examples, synthetic inputs and deterministic formatting vectors.
+/tests/result/
+/tests/fixtures/*
+!/tests/fixtures/README.md
+!/tests/fixtures/synthetic-*
+!/tests/fixtures/chart-reading-numbers.json
+!/tests/fixtures/broker-visual-inputs.json
+!/tests/fixtures/saved-draft-status.json
+!/tests/fixtures/native_report_fee_terms.txt

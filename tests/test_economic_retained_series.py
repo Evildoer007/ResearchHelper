@@ -1,26 +1,20 @@
 """Independent current-code replay of real search and nine original points."""
 from decimal import Decimal
-import hashlib
-import json
-from pathlib import Path
 import unittest
 
-from researchhelper.contracts import ContractError, fingerprint
+from researchhelper.contracts import fingerprint
 from researchhelper.economic_sources import discovered_indicators, validate_economic_request
-
-ROOT = Path(__file__).resolve().parents[1]
-FOLDER = ROOT/'result/acceptance/economic-discovery-live-20261023-v1'
+from tests.market_observation_fixtures import CPI_ARCHIVE, retained_cpi_run
 
 
 class EconomicRetainedSeriesTests(unittest.TestCase):
     def setUp(self):
-        self.original = (FOLDER/'task.json').read_bytes()
-        self.task = json.loads(self.original)
-        self.receipt = json.loads((FOLDER/'receipt.json').read_text())
+        self.original = CPI_ARCHIVE.read_bytes()
+        self.task, self.receipt = retained_cpi_run(self.original)
         self.series = next(row for row in self.task['source_records'] if row['operation'] == 'edb_service')
 
     def tearDown(self):
-        self.assertEqual((FOLDER/'task.json').read_bytes(), self.original)
+        self.assertEqual(CPI_ARCHIVE.read_bytes(), self.original)
 
     def test_actual_search_to_series_has_task_bound_original_snapshots(self):
         self.assertEqual(self.receipt['status'], 'search_to_raw_series_returned')

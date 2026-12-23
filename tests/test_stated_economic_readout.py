@@ -1,6 +1,5 @@
 """Exercise model-free macro reads through the ordinary research entry."""
 from copy import deepcopy
-import gzip
 import json
 import socket
 from types import SimpleNamespace
@@ -15,7 +14,7 @@ from researchhelper.draft_workflow import direct_readout
 from researchhelper.economic_sources import research_economic_scopes, research_economic_searches
 from researchhelper.report_designer import render_html
 from tests import ROOT
-from tests.market_observation_fixtures import INDEX_OHLC, read_captures, simulated_ifind_response
+from tests.market_observation_fixtures import INDEX_OHLC, read_captures, retained_cpi_run, simulated_ifind_response
 from tests.test_financial_market_readout import scoped_retained_reply
 
 
@@ -33,8 +32,8 @@ YIELD_FIXTURE = 'L000000018'
 
 
 def retained_economic_inputs():
-    fixture = ROOT/'tests/fixtures/ifind-cpi-catalogue-and-values.json.gz'
-    originals = json.loads(gzip.decompress(fixture.read_bytes()))['records']
+    task, _ = retained_cpi_run()
+    originals = {row['operation']: row for row in task['source_records']}
     assert set(originals) == {'get_limit_policy', 'search_edb', 'edb_service'}
     for row in originals.values():
         assert fingerprint(row['snapshot']) == row['hash']

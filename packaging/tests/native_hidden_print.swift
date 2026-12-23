@@ -85,7 +85,7 @@ struct HiddenPrintProbe {
         if let failure = failure { throw failure }
         return result
     }
-    static let chartCounts = ["reports/semi.html": 5, "reports/ipo.html": 1, "reports/broker.html": 1,
+    static let chartCounts = ["reports/semi.html": 4, "reports/ipo.html": 1, "reports/broker.html": 1,
         "reports/consumer.html": 2, "reports/medicine.html": 1, "reports/internet.html": 2, "reports/retained.html": 5]
     static func run(_ base: URL, _ output: URL, route: String = "reports/semi.html") throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
@@ -151,6 +151,16 @@ struct HiddenPrintProbe {
         try check("all \(chartCount) actual offline charts rendered in WebKit", chartReady)
         try check("owned report remains hidden", !window.isVisible && NSApp.keyWindow == nil)
         try check("controller accepts the same actual report URL", owner.isReportURL(target))
+        if route == "reports/semi.html" {
+            try check("both revenue estimates and units are visible as readings", (try evaluate(view, """
+                [...document.querySelectorAll('main .example-readings p')].map(n=>n.textContent).join('|') === 'OpenAI30十亿美元|Anthropic9十亿美元'
+                """) as? Bool) == true)
+            try check("revenue caption opens the disclosed data", (try evaluate(view, """
+                document.querySelector('main a[href="#example-data-1"]').click();
+                document.querySelector('#report-inspector .inspection-content #example-data-1 tbody').rows.length === 2
+                """) as? Bool) == true)
+            _ = try evaluate(view, "document.getElementById('report-inspector').close()")
+        }
         let mainText = try evaluate(view, "document.querySelector('main').innerText") as? String ?? ""
         try mainText.write(to: output.appendingPathComponent("main-text.txt"), atomically: true, encoding: .utf8)
         let blocks = try evaluate(view, "JSON.stringify([...document.querySelector('main').querySelectorAll('h1,h2,h3,p,figcaption')].filter(n=>n.getClientRects().length).map(n=>n.textContent))") as? String ?? "[]"

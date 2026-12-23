@@ -1,0 +1,147 @@
+{
+  "title": "券商板块投资机会",
+  "date": "2026年7月",
+  "cutoff": "2026年6至7月",
+  "source_type": "user_provided_strategy_pdf",
+  "source_sha256": "8cc8f405e7ee56ddf120e34dd4da2a67c966dcd5c927d86f15249f5bd4ed7154",
+  "source_label": "券商板块投资机会，2026年7月",
+  "palette": "research",
+  "figure_source_status": "原材料列示，未新增联网复核",
+  "authoring_mode": "offline_strategy_case_reconstruction",
+  "sectors": [
+    {
+      "name": "证券Ⅱ",
+      "price": -17.13,
+      "revenue": 30.72,
+      "quote": "证券Ⅱ -17.13% +30.72%"
+    },
+    {
+      "name": "通信设备",
+      "price": -17.46,
+      "revenue": 20.48,
+      "quote": "通信设备 -17.46% +20.48%"
+    },
+    {
+      "name": "商贸零售",
+      "price": -22.55,
+      "revenue": 4.87,
+      "quote": "商贸零售 -22.55% +4.87%"
+    },
+    {
+      "name": "电力",
+      "price": -6.32,
+      "revenue": 31.7,
+      "quote": "电力 -6.32% +31.70%"
+    },
+    {
+      "name": "电子",
+      "price": 37.98,
+      "revenue": 28.69,
+      "quote": "电子 +37.98% +28.69%"
+    },
+    {
+      "name": "房地产",
+      "price": -8.57,
+      "revenue": -23.3,
+      "quote": "房地产 -8.57% -23.30%"
+    }
+  ],
+  "heads": [
+    {
+      "name": "中信证券",
+      "revenue": 69.0
+    },
+    {
+      "name": "华泰证券",
+      "revenue": 52.0
+    },
+    {
+      "name": "广发证券",
+      "revenue": 41.0
+    }
+  ],
+  "reduction": {
+    "trillion": 1.5,
+    "completion": "九成以上",
+    "status": "原材料估计"
+  },
+  "valuation": {
+    "pb": 1.37,
+    "percentile": 27,
+    "percentile_qualifier": "约",
+    "window": "2016年以来",
+    "roe": [
+      10,
+      13
+    ]
+  },
+  "profit": {
+    "name": "中信证券",
+    "period": "2026H1",
+    "growth": 69.59,
+    "status": "材料业绩预告口径"
+  },
+  "dividends": {
+    "year": 2025,
+    "cash": 735,
+    "cash_unit": "亿元",
+    "cash_growth": 32,
+    "payout": 33,
+    "payout_change_pp": 4,
+    "a": [
+      1.8,
+      1.9
+    ],
+    "h": [
+      3.8,
+      4.0
+    ]
+  },
+  "instrument": {
+    "name": "券商ETF",
+    "code": "512000.SH"
+  },
+  "selling_observations": [
+    {
+      "name": "非银",
+      "observation": "持有规模最大，减持最重"
+    },
+    {
+      "name": "医药",
+      "observation": "减持明显"
+    },
+    {
+      "name": "食品饮料",
+      "observation": "减持较多"
+    },
+    {
+      "name": "地产",
+      "observation": "减持明显"
+    },
+    {
+      "name": "银行",
+      "observation": "减持温和"
+    }
+  ],
+  "sector_characteristics": [
+    "量价背离最显著",
+    "同样背离",
+    "股价超跌",
+    "营收强但未涨",
+    "量价同步（正面）",
+    "量价双杀"
+  ],
+  "head_price_observation": {
+    "decline_pct": [
+      10,
+      20
+    ],
+    "period": "原材料所称同期，未给出逐只价格与期间明细"
+  },
+  "dividend_observations": [
+    "A股低于银行，但边际改善",
+    "H股券商已接近银行的红利水位"
+  ],
+  "model_calls": 0,
+  "data_requests": 0
+}

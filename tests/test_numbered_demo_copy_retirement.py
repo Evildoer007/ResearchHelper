@@ -4,8 +4,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from maintenance.retire_numbered_demo_copies import inventory,apply_inventory
+from maintenance.retire_numbered_demo_copies import inventory, apply_inventory, verified_copies, check_copy
 
 
 class NumberedDemoCopyTests(unittest.TestCase):
@@ -31,6 +32,50 @@ class NumberedDemoCopyTests(unittest.TestCase):
 
     def plan(self):return inventory(self.project,(self.demo,))
     def apply(self,plan):return apply_inventory(plan,project=self.project,roots=(self.demo,),recovery=self.recovery)
+
+    def verified(self, accepted=True, tracked=b'', status=0):
+        current = {'manifest.json': self.hash((self.demo/'manifest.json').read_bytes()),
+                   'index.html': self.hash(self.current)}
+        with patch('maintenance.retire_numbered_demo_copies.subprocess.run') as git:
+            git.return_value.stdout = tracked
+            git.return_value.returncode = status
+            return verified_copies(self.project, (self.demo,), current, lambda path: accepted)
+
+    def test_permanent_retirement_requires_accepted_history_and_untracked_copy(self):
+        self.assertEqual(self.verified(accepted=False), [])
+        self.assertEqual(self.verified(tracked=b'index 2.html\0'), [])
+        self.assertEqual(self.verified(status=1), [])
+        target, = self.verified()
+        self.assertEqual(target['category'], 'numbered_demo')
+        path = self.demo/'index 2.html'
+        check_copy(path, target['record'])
+        path.write_text('custom')
+        with self.assertRaises(RuntimeError):
+            check_copy(path, target['record'])
+        self.assertEqual(path.read_text(), 'custom')
+
+    def test_linked_files_and_historical_reports_are_never_permanent_targets(self):
+        report = self.demo/'app/data/reports/index 2.html'
+        report.parent.mkdir(parents=True)
+        report.write_bytes(self.old)
+        (self.folder/'independent').hardlink_to(self.demo/'index 2.html')
+        self.assertEqual(self.verified(), [])
+
+    def test_cloud_only_authority_does_not_trigger_a_download(self):
+        from maintenance.retire_numbered_demo_copies import SF_DATALESS
+        from types import SimpleNamespace
+
+        path=self.project/'result/build-candidates/old/demo-manifest.json'
+        stat,read=Path.stat,Path.read_bytes
+        def attributes(item,*args,**kwargs):
+            if item==path and not kwargs:
+                return SimpleNamespace(st_flags=SF_DATALESS)
+            return stat(item,*args,**kwargs)
+        def checked(item):
+            self.assertNotEqual(item,path)
+            return read(item)
+        with patch.object(Path,'stat',attributes),patch.object(Path,'read_bytes',checked):
+            self.assertFalse(self.plan()['targets'])
 
     def test_only_known_previous_copy_moves_and_current_demo_stays_identical(self):
         plan=self.plan();self.assertEqual(len(plan['targets']),1)

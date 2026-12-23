@@ -39,6 +39,11 @@ def ordinary_path(path, root):
             not any(item.is_symlink() for item in (path, *path.parents) if item != root))
 
 
+def is_local_release_record(path, root):
+    """Only read complete local records when establishing cleanup authority."""
+    return ordinary_path(path, root) and path.is_file() and not _is_cloud_placeholder(path)
+
+
 def _tracked_paths(root):
     def git_output(*args):
         try:
@@ -84,6 +89,8 @@ def previous_macos_release(root, record, identity, replaced):
     if (path == record or path.parent.parent != root / 'result/build-candidates' or
             path.name != 'candidate.json' or path.resolve() != path or not ordinary_path(manifest, root)):
         raise RuntimeError('旧候选路径未绑定发布目录')
+    if not all(is_local_release_record(item, root) for item in (path, manifest)):
+        raise RuntimeError('旧候选回执或发布清单未完整下载，暂缓清理旧交付物')
     candidate = json.loads(path.read_bytes())
     raw = manifest.read_bytes()
     release = json.loads(raw)
@@ -204,8 +211,8 @@ def inventory(root, record, *, include_old_demos=False, include_test_images=Fals
             if old_record.resolve() == record:
                 continue
             try:
-                if not ordinary_path(old_record, root):
-                    raise RuntimeError('linked receipt')
+                if not is_local_release_record(old_record, root):
+                    raise RuntimeError('旧候选回执无法在本地核验，保留旧Demo')
                 old = predecessor[1] if predecessor else json.loads(old_record.read_text())
                 if not isinstance(old,dict):raise RuntimeError('candidate receipt is not an object')
                 if replaced_images is not None and old.get('artifacts', {}).get('dmg', {}).get('path') not in replaced_images:
@@ -289,6 +296,10 @@ def _bound_app_manifest(root,source):
     from app.macos.install_app import recorded_manifest,verify_bundle
     for candidate in sorted((root/'result/build-candidates').glob('*/candidate.json')):
         try:
+            if not all(is_local_release_record(path, root) for path in (
+                    candidate, candidate.with_name('release-manifest.json'),
+                    candidate.with_name('app-manifest.json'))):
+                continue
             manifest=recorded_manifest(candidate,root=root)
             verify_bundle(source,manifest)
             return manifest
@@ -328,13 +339,15 @@ def _delete_known_tree(source,files,*,links=None):
 def _bound_demo(root,source,expected):
     candidate=source.parent/'candidate.json';release_path=source.parent/'release-manifest.json'
     try:
-        if not all(ordinary_path(path,root) for path in (candidate,release_path)):return False
-        record=json.loads(candidate.read_text());release=json.loads(release_path.read_text())
+        if not all(is_local_release_record(path,root) for path in (candidate,release_path)):return False
+        record=json.loads(candidate.read_text())
+        raw=release_path.read_bytes()
+        release=json.loads(raw)
         if not isinstance(record,dict) or not isinstance(release,dict):return False
         if not all(isinstance(row.get('directory_artifacts'),dict) for row in (record,release)):return False
         return (record.get('schema')=='researchhelper.current-build.v1'
             and record.get('status')=='built_local_candidate'
-            and digest(release_path)==record.get('manifest_sha256')
+            and hashlib.sha256(raw).hexdigest()==record.get('manifest_sha256')
             and record.get('directory_artifacts',{}).get('demo')==expected
             and release.get('directory_artifacts',{}).get('demo')==expected)
     except (OSError,ValueError,TypeError):return False
@@ -514,7 +527,7 @@ def _accepted_current_candidate(root,record):
     """Require the completed, same-candidate offline receipt before auto-delete."""
     try:
         record=Path(record)
-        if not ordinary_path(record,root):return False
+        if not is_local_release_record(record,root):return False
         candidate=json.loads(record.read_text())
         if (not isinstance(candidate,dict) or candidate.get('schema')!='researchhelper.current-build.v1'
                 or candidate.get('status')!='built_local_candidate'
@@ -522,8 +535,10 @@ def _accepted_current_candidate(root,record):
         binding=candidate.get('postbuild_acceptance')
         if not isinstance(binding,dict) or binding.get('status')!='scoped_passed':return False
         path=Path(binding['path'])
-        if not ordinary_path(path,root/'result/acceptance') or digest(path)!=binding['sha256']:return False
-        accepted=json.loads(path.read_text())
+        if not is_local_release_record(path,root/'result/acceptance'):return False
+        raw=path.read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=binding['sha256']:return False
+        accepted=json.loads(raw)
         return (isinstance(accepted,dict) and accepted.get('status')=='scoped_passed'
             and accepted.get('candidate')==str(record)
             and accepted.get('manifest_sha256')==candidate.get('manifest_sha256')

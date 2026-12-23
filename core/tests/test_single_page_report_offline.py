@@ -44,11 +44,13 @@ class SinglePageReportTests(unittest.TestCase):
             record = tree.xpath('//*[@id=$ident]', ident='ev-' + item['id'])
             self.assertEqual(len(record), 1)
             self.assertIn(item['text'], record[0].text_content())
-        for item in content['theses']:
-            for key in ('title', 'investment_meaning', 'limitation'):
-                self.assertIn(item[key], main.text_content())
+        thesis, = content['theses']
+        self.assertIn('基准现值8.64元/股，较参考价溢价15.15%', main.text_content())
+        self.assertIn(thesis['investment_meaning'], main.text_content())
+        self.assertIn('压力收款减少20百万元时现值6.82元/股；不赋予情景概率。', main.text_content())
         for item in content['calculations']:
-            self.assertEqual(len(tree.xpath('//*[@id=$ident]', ident=item['id'])), 1)
+            record, = tree.xpath('//*[@id=$ident]', ident=item['id'])
+            self.assertEqual(record.xpath('.//@data-raw-value'), [str(item['output']['value'])])
         self.assertEqual(content, before)
         self.assertEqual(self.fixture.agent.export(done['id']), frozen)
 

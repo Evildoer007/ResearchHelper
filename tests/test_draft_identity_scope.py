@@ -1,6 +1,5 @@
 """Vendor HK mappings and staged acquisition share one research scope."""
 import copy
-import gzip
 import json
 from pathlib import Path
 import socket
@@ -15,22 +14,17 @@ from researchhelper.engine import ResearchAgent
 from researchhelper.evidence import (snapshot_record, _record_current_acquisition, identity_query_parameters,
     identity_resolutions, identity_candidates, available_security_codes, validate_source_request, IDENTITY_CANDIDATE_PROFILE)
 
-SOURCE = ROOT/'result/acceptance/ifind-hk-code-mapping-tzf8uskq/sources.json.gz'
-
 
 class DraftIdentityScopeTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        with gzip.open(SOURCE, 'rt') as stream:
-            cls.sources = json.load(stream)['source_records']
-
     def setUp(self):
-        guard = patch.object(socket.socket, 'connect', side_effect=AssertionError('Offline identity replay'))
+        guard = patch.object(socket.socket, 'connect', side_effect=AssertionError('Offline identity contract'))
+        self.number_matches = ['0700.HK']
         guard.start(); self.addCleanup(guard.stop)
         folder = tempfile.TemporaryDirectory(prefix='rh-identity-scope-');self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
         self.agent = ResearchAgent(ResearchArchive(self.folder/'current'), ROOT, offline=False,
             require_argument_support=True, draft_first=True)
+        self.addCleanup(self.agent.close_runtime)
         self.agent.collector.external = self.transport
         self.task = self.agent.create('核对腾讯控股00700.HK的实际供应商代码和日行情。',
             objects=['腾讯控股', '00700.HK'], research_mode='current')
@@ -38,10 +32,13 @@ class DraftIdentityScopeTests(unittest.TestCase):
     def transport(self, task, source, operation, params, credentials):
         self.assertEqual(operation, 'get_thscode')
         query_mode = params['functionpara']['mode']
-        prototype = next(row for row in self.sources if row.get('parameters', {}).get('functionpara', {}).get('mode') == query_mode)
-        payload = copy.deepcopy(prototype['snapshot'])
-        if query_mode == 'seccode' and params['seccode'] == '0700':
-            payload['tables'][0]['seccode'] = '0700'
+        if query_mode == 'seccode':
+            self.assertIn(params['seccode'], ('00700', '0700'))
+            tables = [dict(seccode=params['seccode'], table=dict(thscode=self.number_matches.copy()))] if self.number_matches else []
+        else:
+            self.assertEqual((query_mode, params['secname']), ('secname', '腾讯控股'))
+            tables = [dict(secname='腾讯控股', table=dict(thscode=['0700.HK,TCTZF.PQ']))]
+        payload = dict(errorcode=0, inputParams=dict(mode=query_mode, isexact=int(query_mode == 'seccode')), tables=tables)
         charge(task['ledger'], 'data_requests', 1)
         result = snapshot_record(task, source, operation, params, payload)
         event = dict(kind='data_requests', source=source, operation=operation, batch=task['batch'],
@@ -54,7 +51,7 @@ class DraftIdentityScopeTests(unittest.TestCase):
         params = identity_query_parameters(mode, query, profile) if profile else identity_query_parameters(mode, query)
         need = dict(id='mapping_' + mode + '_' + str(self.agent.archive.get(self.task['id'])['batch']),
             source='ifind', operation='get_thscode', parameters=params,
-            question_ids=[self.task['questions'][0]['id']], selection_reason='离线实际响应回放。')
+            question_ids=[self.task['questions'][0]['id']], selection_reason='离线代码映射模拟。')
         result = self.agent.start(self.task['id'], dict(draft_report=None, data_requests=[need]), defer_delivery=True)
         self.assertEqual(result['status'], '待开始', result.get('error'))
         return result

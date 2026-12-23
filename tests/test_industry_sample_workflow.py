@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import ROOT
-from tests.test_draft_discovery_navigation import retained_inputs
+from tests.market_observation_fixtures import industry_sample_inputs
 
 
 def run_industry_sample(folder, resources, inputs, *, wrong_financial_code=False, missing_period=False, periods=None, question=None, include_profit=False):
@@ -110,7 +110,7 @@ class IndustrySampleWorkflowTests(unittest.TestCase):
     def setUp(self):
         temporary=tempfile.TemporaryDirectory(prefix='rh-industry-sample-');self.folder=Path(temporary.name);self.addCleanup(temporary.cleanup)
         guard=patch.object(socket.socket,'connect',side_effect=AssertionError('No real network'));guard.start();self.addCleanup(guard.stop)
-        data=retained_inputs();self.inputs=[data[3],data[0]]
+        self.inputs = industry_sample_inputs()
 
     def run_case(self,**options):return run_industry_sample(self.folder,ROOT,self.inputs,**options)
 

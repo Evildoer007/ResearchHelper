@@ -11,7 +11,7 @@ extension NSWindow {
 
 @main
 struct NativeWorkspacePrintProbe {
-    static func run(_ base: URL, _ output: URL, _ etf: String, _ updated: String) throws {
+    static func run(_ base: URL, _ output: URL, _ etf: String, _ updated: String, _ valuation: String) throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         NSApp.finishLaunching()
         let windowMethod = class_getInstanceMethod(NSWindow.self, #selector(NSWindow.makeKeyAndOrderFront(_:)))!
@@ -46,6 +46,18 @@ struct NativeWorkspacePrintProbe {
         func until(_ script: String) throws {
             try HiddenPrintProbe.wait(25, until: { (try? evaluate(script)) as? Bool == true })
         }
+        func waitForInlineFees() throws {
+            try until("""
+                (() => {
+                  const request = window.ResearchHelperNative?.printRequest();
+                  const doc = document.querySelector('#report-frame')?.contentDocument;
+                  return request?.url.endsWith('/api/tasks/\(etf)/report/1?profile=standard') === true
+                    && doc?.readyState === 'complete'
+                    && !!doc.querySelector('main figure[data-presentation=inline]')
+                    && !doc.querySelector('main .chart');
+                })()
+                """)
+        }
         func next(_ predicate: @escaping () -> Bool) throws {
             try HiddenPrintProbe.wait(20, until: predicate)
         }
@@ -78,7 +90,7 @@ struct NativeWorkspacePrintProbe {
         try check("the real File menu cannot print from Chat", owner.reportWindows.isEmpty && PrintCapture.calls == 0)
 
         _ = try evaluate("document.querySelector('[data-mode=desk]').click();document.querySelector('#view-3').click()")
-        try until("!!window.ResearchHelperNative.printRequest()")
+        try waitForInlineFees()
         let printURL = try evaluate("window.ResearchHelperNative.printRequest().url") as? String
         let target = URL(string: printURL ?? "")
         let digest = try evaluate("window.ResearchHelperNative.printRequest().digest") as? String
@@ -120,14 +132,45 @@ struct NativeWorkspacePrintProbe {
             (try? String(contentsOf: output.appendingPathComponent("fault-hit.txt"), encoding: .utf8)) == "slow-document"
                 && owner.reportWindows.count == 2
         }
+        // The previous document still answers printRequest() during provisional
+        // navigation. Wait for the replacement page and its own report frame.
+        _ = try evaluate("window.rhBeforePrintReload = true")
         view.reload()
         try next { owner.reportWindows.count == 1 }
-        try until("!!window.ResearchHelperNative.printRequest()")
-        settle()
+        try until("!window.rhBeforePrintReload && document.readyState === 'complete'")
+        try waitForInlineFees()
         try check("workspace reload cancels an in-flight print and preserves the reader",
                   PrintCapture.calls == priorPrints && owner.reportWindows.count == 1 && reader.url == readerURL && !reader.isHidden)
         try fault("normal")
+        try printPDF("fees")
+        try check("two ETF fee readings print without a chart or visual profile",
+                  PrintCapture.state["printed_path"] as? String == "/api/tasks/\(etf)/report/1" &&
+                    PrintCapture.state["printed_profile"] == nil)
 
+        // Measure the new frame before resizing. A later layout can hide the
+        // initial WebKit zoom mismatch. Do not change the saved user setting.
+        let originalZoom = view.pageZoom
+        view.pageZoom = 0.9
+        _ = try evaluate("document.querySelector('#task-list [data-task=\"\(valuation)\"]').click()")
+        try until("selected?.id === '\(valuation)' && !selectingTaskId")
+        _ = try evaluate("document.querySelector('#view-3').click()")
+        try until("""
+            window.ResearchHelperNative.printRequest()?.url.endsWith('/api/tasks/\(valuation)/report/1?profile=standard') === true
+              && document.querySelector('#report-frame')?.contentWindow.RHVisuals?.contexts().some(row =>
+                 row.compatible.some(scheme => scheme !== row.scheme)) === true
+            """)
+        let fits = try evaluate("""
+            (() => {
+              const frame = document.querySelector('#report-frame');
+              const root = frame.contentDocument.documentElement;
+              const paper = root.querySelector('main').getBoundingClientRect();
+              return !frame.inert && root.clientWidth > 0 && root.scrollWidth <= root.clientWidth + 1
+                && paper.left >= -1 && paper.width > 0 && paper.right <= root.clientWidth + 1;
+            })()
+            """) as? Bool
+        try check("new report fits its frame at 90% zoom before resizing", fits == true)
+        view.pageZoom = originalZoom
+        settle()
         let selection = try evaluate("""
             const visuals = document.querySelector('#report-frame').contentWindow.RHVisuals;
             const item = visuals.contexts().find(row=>row.compatible.some(scheme=>scheme!==row.scheme));
@@ -184,7 +227,7 @@ struct NativeWorkspacePrintProbe {
         try check("printing an independent report keeps its original sheet owner",
                   PrintCapture.state["sheet_path"] as? String == readerURL.path && reader.url == readerURL)
         try check("only normal native print jobs were intercepted",
-                  PrintCapture.originalPanels == [true, true, true, true] &&
+                  PrintCapture.originalPanels == [true, true, true, true, true] &&
                     PrintCapture.state["panel_suppression_verified"] as? Bool == true &&
                     PrintCapture.state["pdf_save_disposition_verified"] as? Bool == true &&
                     NSApp.activationPolicy() == .prohibited)
@@ -194,10 +237,10 @@ struct NativeWorkspacePrintProbe {
         var status = "failed"
         var error: String?
         do {
-            guard CommandLine.arguments.count == 5, let base = URL(string: CommandLine.arguments[1]),
+            guard CommandLine.arguments.count == 6, let base = URL(string: CommandLine.arguments[1]),
                   base.scheme == "http", base.host == "127.0.0.1" else { throw NSError(domain: "Loopback workbench required", code: 1) }
             try run(base, URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true),
-                    CommandLine.arguments[3], CommandLine.arguments[4])
+                    CommandLine.arguments[3], CommandLine.arguments[4], CommandLine.arguments[5])
             status = "passed"
         } catch let failure { error = String(describing: failure) }
         var result: [String: Any] = ["status": status, "checks": HiddenPrintProbe.checks,

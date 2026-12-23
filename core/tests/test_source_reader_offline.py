@@ -28,9 +28,9 @@ BODY = "材料示例政策\n\n发布日期：2026年7月19日。\n\n" + BACKGROU
 
 class SourceReaderTests(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(prefix="source-reader-", dir=ROOT / "result/acceptance")
+        folder = tempfile.TemporaryDirectory(prefix="researchhelper-source-reader-")
         self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
+        self.root = Path(folder.name).resolve()
         self.agent = ResearchAgent(ResearchArchive(self.root / "store"), ROOT, offline=False)
         self.settings = ModelSettings(self.root / "store")
         self.settings.save({"endpoint": "https://example.invalid/model", "model": "fabricated-reader-model", "api_key": "fabricated-only"})

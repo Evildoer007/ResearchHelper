@@ -78,9 +78,11 @@ class ReportVisualSelectionTests(unittest.TestCase):
         self.assertEqual(content, before)
         self.assertEqual(paper, saved['html'])
         tree = dom.document_fromstring(paper)
-        self.assertIn('0.3623%', tree.text_content())
+        reading, = tree.xpath('//main//a[@class="quantity-link" and @href="#calc_main"]')
+        self.assertEqual(reading.text_content(), '0.36%')
         for record in content['calculations']:
-            self.assertIsNotNone(tree.get_element_by_id(record['id']))
+            self.assertEqual(tree.get_element_by_id(record['id']).xpath('.//@data-raw-value'),
+                             [str(record['output']['value'])])
         for record in content['evidence']:
             self.assertIsNotNone(tree.get_element_by_id('ev-' + record['id']))
 

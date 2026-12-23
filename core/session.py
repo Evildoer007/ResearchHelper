@@ -156,9 +156,21 @@ class Session:
                     result['direct_financial_report'] = direct_financial_requests(task, result['acquisition_coverage'], scope)
                 else:
                     requests = stated_financial_supplements(task, result['acquisition_coverage'])
+                    if not self.agent.offline:
+                        from researchhelper.financial_sources import recent_financial_catalog_requests
+                        requests.extend(recent_financial_catalog_requests(task))
                     if requests:
                         result['stated_financial_requests'] = requests
                 requests = stated_window_requests(task, include_financial=False)
+                if not self.agent.offline:
+                    from researchhelper.market_series import (PE_TTM_INDICATOR, stock_panel_requests, stock_panel_scope,
+                                                               valuation_history_requests, valuation_history_scope)
+                    panel = stock_panel_scope(task)
+                    if panel:
+                        requests.extend(stock_panel_requests(task, panel))
+                    if (result['acquisition_coverage'].get('valuation_history', {}).get('start')
+                            and (not panel or PE_TTM_INDICATOR not in panel['fields'])):
+                        requests.extend(valuation_history_requests(task, valuation_history_scope(task)))
                 if requests:
                     result['stated_window_requests'] = requests
                 requests = stated_latest_requests(task, result['acquisition_coverage'])

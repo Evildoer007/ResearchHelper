@@ -67,7 +67,11 @@ global.RHReportReader={create(pane,{onAuthenticationRequired=()=>{},onReady=()=>
  function state(frame,next){
   if(!current(frame))return;phase=next;
   const panel=pane.querySelector('#report-reader-state');
-  frame.hidden=next!=='ready';frame.setAttribute('aria-busy',String(next==='loading'));
+  // A display:none iframe can miss WebKit's page zoom on its first layout.
+  // Reserve the reader width during loading, without exposing unverified content.
+  frame.hidden=next==='error';
+  frame.inert=next!=='ready';
+  frame.setAttribute('aria-busy',String(next==='loading'));
   syncPrintControls();
   if(!panel)return;
   const focused=document.activeElement;

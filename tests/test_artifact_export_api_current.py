@@ -65,6 +65,17 @@ class ArtifactExportAPICurrent(unittest.TestCase):
     def export(self,profile):
         request=urllib.request.Request(self.base+'/api/export',data=json.dumps(profile).encode(),headers={'Content-Type':'application/json','X-ResearchHelper-Token':self.token})
         with urllib.request.urlopen(request,timeout=20) as response:return json.load(response)
+    def test_export_before_preview_uses_the_selected_edition_default(self):
+        content = self.server.agent.export(self.task['id'])['content']
+        for profile in ('standard', 'detailed'):
+            with self.subTest(profile=profile):
+                preview = design(content, ROOT, profile=profile)
+                result = self.export(dict(task_id=self.task['id'], version=1, profile=profile, format='html'))
+                self.assertEqual(result['visual_profile'], preview['document']['visual_profile'])
+                self.assertEqual(result['default_visual_theme'], result['visual_profile']['theme'])
+                self.assertEqual(base64.b64decode(result['content_base64'], validate=True),
+                                 preview['html'].encode('utf-8'))
+
     def test_all_formats_retain_version_profile_and_complete_visual_choice(self):
         before=self.server.agent.archive.get(self.task['id'])
         for format,prefix in [('html',b'<!doctype html>'),('pdf',b'%PDF-'),('docx',b'PK'),('xlsx',b'PK'),('csv',None)]:

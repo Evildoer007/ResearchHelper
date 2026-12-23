@@ -37,10 +37,17 @@ def seed_requests(task):
     return material, catalogue, quote, requests
 
 
-def check_historical_acquisition(task, material, catalogue, quote):
+def check_historical_acquisition(task, material, catalogue, quote, *, filtered_at_planning=False):
     attempts = {row['encoded']['id']: row for row in task['draft_source_attempts']}
-    assert attempts['original']['status'] == '时点不适用'
-    assert '原件请求未派发' in attempts['original']['error']
+    if filtered_at_planning:
+        # A fresh model plan cannot schedule an original outside the offered tools.
+        planned = task['draft_acquisition_checkpoint']['requests']
+        assert [request['id'] for request in planned] == ['browse_directory', 'price']
+        assert set(attempts) == {'browse_directory', 'price'}
+    else:
+        # Explicit and previously persisted plans still need the dispatch-time check.
+        assert attempts['original']['status'] == '时点不适用'
+        assert '原件请求未派发' in attempts['original']['error']
     assert attempts['price']['status'] == '已提交'
     assert not any(row.get('operation') in ('filing_original', 'release_original')
                    for row in task.get('source_attempts', {}).values())
@@ -179,7 +186,7 @@ def test_model_stops_after_catalogue_and_structured_data_without_planning_a_down
             archive.save(task)
             agent.collector.external = transport
             saved = agent.start(task['id'])
-            check_historical_acquisition(saved, material, catalogue, quote)
+            check_historical_acquisition(saved, material, catalogue, quote, filtered_at_planning=not resume)
             assert phases == (['draft_report'] if resume else ['draft_plan', 'draft_report'])
             assert transported == ['report_query']
             assert 'browse_directory' in saved['draft_acquisition_coverage']['complete_request_ids']

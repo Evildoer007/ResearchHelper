@@ -25,6 +25,11 @@
 .example-figures:has(figure:only-child){grid-template-columns:1fr}
 .example-figures figure{margin:0;padding:6px 0 0;min-width:0;border:0;border-top:1px solid #BCC9D7;background:transparent;break-inside:avoid}
 .example-figures figcaption{font-size:12px;margin-bottom:5px;line-height:1.5;color:#28496F}
+.example-readings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0 6px}
+.example-readings p{margin:0;font-size:12px;line-height:1.45;color:var(--muted)}
+.example-readings p+p{padding-left:12px;border-left:1px solid var(--rule)}
+.example-readings span{display:block;color:var(--ink)}
+.example-readings strong{margin-right:4px;font-size:20px;font-variant-numeric:tabular-nums;color:var(--ink)}
 .inspection-content th,.inspection-content td{min-width:0;padding:8px}
 .example-chart{height:190px;width:100%;min-width:0}
 .chart-dense .example-chart{height:260px}

@@ -1,8 +1,8 @@
 """Real retained cells fill chart context, without becoming submitted evidence."""
 from copy import deepcopy
-import json
 import unittest
 from tests import ROOT
+from tests.market_observation_fixtures import INDEX_CAPTURES, read_captures
 from researchhelper.contracts import canonical,fingerprint
 from researchhelper.draft_sources import observations
 from researchhelper.draft_analysis import analyze
@@ -11,23 +11,41 @@ from researchhelper.draft_visuals import logic_figure_plan
 from researchhelper.report_designer import design
 
 
-def fixture():
-    task=dict(id='window-fixture',version=1,input_hash='window-input',cutoff='2026-10-31T16:00:00+08:00',
-        question='比较观察窗口内的价格与PE',entry='个股',intent='解释变化',objects=['600519.SH'],synthetic=True,
-        source_records=[],materials=[],questions=[],evidence=[],calculations=[],knowledge={})
-    for ident,field,values,operation in [('prices','close',[10,12,None,11,15],'cmd_history_quotation'),
-        ('valuation','ths_pe_ttm_stock',[20,24,22,23,25],'date_sequence')]:
-        dates=['2026-10-'+str(day) for day in range(26,31)]
-        params=dict(codes='600519.SH',functionpara=dict(Currency='RMB',CPS='1'))
-        snapshot=dict(errorcode=0,tables=[dict(thscode='600519.SH',time=dates,table={field:values})])
-        task['source_records'].append(dict(id=ident,task_id=task['id'],research_version=1,kind='api',source='ifind',
-            operation=operation,parameters=params,snapshot=snapshot,status='成功待核验',hash=fingerprint(snapshot),
-            request_hash=fingerprint(dict(source='ifind',operation=operation,parameters=params))))
-    facts=observations(task);task['draft_analysis']=analyze(task,facts)
-    draft=normalize_report(dict(title='窗口观察',conclusion='描述已取得的窗口，不判断长期估值高低。',
-        logics=[dict(title='价格与PE同窗观察',analysis='比较实际价格与PE读数，保留缺失点。',
-            data_refs=['D1','D5','D6','D10'],calculation_refs=['A1'])]),task,facts)
-    task['draft_report']=dict(draft,facts=facts,calculations=task['draft_analysis']['results'],source_binding=source_binding(task))
+def fixture(prices=None):
+    task = dict(id='window-fixture', version=1, input_hash='window-input', cutoff='2026-10-31T16:00:00+08:00',
+        question='比较观察窗口内的价格与PE', entry='个股', intent='解释变化', objects=['600519.SH'], synthetic=True,
+        source_records=[], materials=[], questions=[], evidence=[], calculations=[], knowledge={})
+
+    def add(ident, operation, params, snapshot):
+        task['source_records'].append(dict(id=ident, task_id=task['id'], research_version=1, kind='api', source='ifind',
+            operation=operation, parameters=params, snapshot=snapshot, status='成功待核验', hash=fingerprint(snapshot),
+            request_hash=fingerprint(dict(source='ifind', operation=operation, parameters=params))))
+
+    if prices:
+        task.update(objects=prices['parameters']['codes'].split(','), question='核对贵州茅台的收盘价区间')
+        add('prices', 'cmd_history_quotation', prices['parameters'], prices['snapshot'])
+    else:
+        dates = ['2026-10-'+str(day) for day in range(26, 31)]
+        for ident, field, values, operation in [('prices', 'close', [10, 12, None, 11, 15], 'cmd_history_quotation'),
+                ('valuation', 'ths_pe_ttm_stock', [20, 24, 22, 23, 25], 'date_sequence')]:
+            params = dict(codes='600519.SH', functionpara=dict(Currency='RMB', CPS='1'))
+            add(ident, operation, params, dict(errorcode=0, tables=[
+                dict(thscode='600519.SH', time=dates, table={field: values})]))
+    facts = observations(task)
+    task['draft_analysis'] = analyze(task, facts)
+    results = task['draft_analysis']['results']
+    if prices:
+        scope = [row['id'] for row in facts if row['code'] == '600519.SH']
+        bounds, = [row['id'] for row in results if row['method'] == 'raw_range_v1' and row['code'] == '600519.SH']
+        proposal = dict(title='贵州茅台收盘价区间', conclusion='比较样本区间与期末收盘价。',
+            logics=[dict(title='期末收盘价在区间中的位置', analysis='按实际交易日核对区间和最后一日的收盘价。',
+                         data_refs=scope, calculation_refs=[bounds])])
+    else:
+        proposal = dict(title='窗口观察', conclusion='描述已取得的窗口，不判断长期估值高低。',
+            logics=[dict(title='价格与PE同窗观察', analysis='比较实际价格与PE读数，保留缺失点。',
+                         data_refs=['D1', 'D5', 'D6', 'D10'], calculation_refs=['A1'])])
+    draft = normalize_report(proposal, task, facts)
+    task['draft_report'] = dict(draft, facts=facts, calculations=results, source_binding=source_binding(task))
     return compose(task)
 
 
@@ -113,6 +131,7 @@ class ObservedWindowVisualTests(unittest.TestCase):
         frozen=etree.tostring(tree);_table_sections(tree);self.assertEqual(etree.tostring(tree),frozen)
 
     def test_standard_and_detailed_keep_the_same_ten_rows_and_point_addresses(self):
+        from lxml import html
         standard=design(self.content,ROOT);detailed=design(self.content,ROOT,profile='detailed')
         self.assertEqual(standard['document']['dataset'],detailed['document']['dataset'])
         self.assertEqual(len(standard['document']['dataset']['rows']),10)
@@ -120,24 +139,37 @@ class ObservedWindowVisualTests(unittest.TestCase):
             coverage=result['document']['figure_coverage']['logic-1']
             self.assertEqual(set(coverage['argument_data_refs']),{'D1','D5','D6','D10'})
             self.assertEqual(len(coverage['context_data_refs']),6)
-        basis=[block for block in detailed['document']['blocks'] if block['kind']=='table' and
-            block['rows'][0]==['对象与指标','观测期间','原值','单位']]
-        self.assertEqual(len(basis),1)
-        self.assertEqual(len(basis[0]['rows']),5)
+            page=html.document_fromstring(result['html'])
+            basis=page.get_element_by_id('draft-basis-1')
+            self.assertEqual(basis.xpath('.//tr/@data-observation-id'),['D1','D5','D6','D10'])
+        # The detailed report formats readings and keeps original values in the inspector.
+        basis,=[block for block in detailed['document']['blocks'] if block['kind']=='table' and
+            block['rows'][0]==['对象与指标','观测期间','读数','单位']]
+        self.assertEqual([(row[1],float(row[2])) for row in basis['rows'][1:]],
+            [('2026-10-26',10),('2026-10-30',15),('2026-10-26',20),('2026-10-30',25)])
+        self.assertCountEqual(page.xpath('//main//*[@data-observation-id]/@data-observation-id'),
+                              [f'D{index}' for index in range(1,11)])
         for spec in selected(self.content).values():
             for refs in spec['point_refs']:self.assertEqual(len(refs),1)
             self.assertEqual(len(spec['data_refs']),5)
 
     def test_real_sample_range_preserves_every_reading_and_exact_endpoint(self):
-        source = ROOT/'result/reports/gui-maotai-20261029/client-content.json'
+        source = INDEX_CAPTURES
         original = source.read_bytes()
-        content = json.loads(original)
+        prices = read_captures(original, grouped=True)['prices']
+        content = fixture(prices)
+        self.assertTrue(any(plot.get('kind') == 'market_observed_range' for plot in logic_figure_plan(content)))
+        # The legacy reader without a visual policy must not acquire new figures.
+        content['draft'].pop('visual_design_version')
         self.assertFalse(any(plot.get('kind') == 'market_observed_range' for plot in logic_figure_plan(content)))
         content['draft']['visual_design_version'] = 1
         plots = logic_figure_plan(content)
         sample, = [plot for plot in plots if plot.get('kind') == 'market_observed_range']
         data = sample['auto_visual']['data']
-        expected = [row for row in content['draft']['facts'] if row['field'] == 'close']
+        expected = [row for row in content['draft']['facts'] if row['field'] == 'close' and row['code'] == '600519.SH']
+        table, = [entry for entry in prices['snapshot']['tables'] if entry['thscode'] == '600519.SH']
+        self.assertEqual([row['value'] for row in expected], table['table']['close'])
+        self.assertEqual([row['period'] for row in expected], table['time'])
         self.assertEqual(data['samples'], [dict(date=row['period'],value=row['value']) for row in expected])
         self.assertEqual(data['latest'], expected[-1]['value'])
         self.assertEqual(sample['series_point_refs'][2], [[expected[-1]['id']]])

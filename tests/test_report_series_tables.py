@@ -34,6 +34,29 @@ def visible_records(main,headers):
 
 
 class ReportSeriesTablesTests(unittest.TestCase):
+    def test_adaptive_daily_series_fit_each_date_value_pair_without_losing_tail_cells(self):
+        for value, bands in [('5059.6582', 5), ('228,862,508', 4), ('12345678901234567890.123400', 2)]:
+            with self.subTest(value=value):
+                facts, headers, rows = fixture(241, value=value)
+                main = paper(facts, headers, rows)
+                original = visible_records(main, headers)
+                _compact_series_tables(main, facts, adaptive=True)
+                table, = main.xpath('.//table[@data-numeric-series]')
+                self.assertEqual(int(table.get('data-series-bands')), bands)
+                self.assertEqual(len(table.xpath('./tbody/tr')), math.ceil(len(facts) / bands))
+                self.assertTrue(all(len(row) == 2 * bands for row in table.xpath('./tbody/tr')))
+                self.assertEqual(visible_records(main, headers), original)
+
+    def test_irregular_readings_keep_conservative_widths_in_both_editions(self):
+        for value in ['暂缺', '产量约100.125吨', '9' * 120]:
+            with self.subTest(value=value):
+                facts, headers, rows = fixture(value=value)
+                old = paper(facts, headers, rows)
+                new = deepcopy(old)
+                _compact_series_tables(old, facts)
+                _compact_series_tables(new, facts, adaptive=True)
+                self.assertEqual(etree.tostring(old), etree.tostring(new))
+
     def test_every_period_value_and_record_survives_once_in_source_order(self):
         facts,headers,rows=fixture();main=paper(facts,headers,rows)
         before=visible_records(main,headers);frozen=deepcopy(facts)

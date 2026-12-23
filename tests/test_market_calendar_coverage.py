@@ -340,8 +340,9 @@ class MarketCalendarTests(unittest.TestCase):
                 self.assertEqual(need['parameters'], self.params)
                 before = analyze(task, observations(task))
                 gap, = before['quote_interval_gaps']
-                self.assertTrue(gap['calendar_unverified'])
-                self.assertEqual(gap['window_start'], days[0])
+                # The bundled SSE calendar already covers these dated sessions.
+                self.assertEqual(gap, dict(code='600519.SH', window_start=days[0], window_end=days[-1],
+                                           missing_close_dates=days[:1]))
                 self.assertFalse(any(row['method']=='raw_change_v1' and not row.get('comparison_kind')
                                      for row in before['results']))
                 append_calendar_fixture_record(task, 'get_trade_dates', self.params,
@@ -406,8 +407,8 @@ class MarketCalendarTests(unittest.TestCase):
                 if missing:
                     self.assertEqual(intervals, [])
                     gap, = result['quote_interval_gaps']
-                    self.assertEqual((gap['window_start'],gap['window_end']), (first,last))
-                    self.assertTrue(gap['calendar_unverified'])
+                    self.assertEqual(gap, dict(code='600519.SH', window_start=first, window_end=last,
+                                               missing_close_dates=[last]))
                 else:
                     self.assertEqual([(row['window_start'],row['window_end'],row['display']) for row in intervals],
                                      [(first,last,'9.52')])

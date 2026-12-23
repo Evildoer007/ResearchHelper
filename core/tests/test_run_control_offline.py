@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -252,7 +253,14 @@ class RunControlTransportTests(unittest.TestCase):
         agent.model = IsolatedModelService(self.settings, offline=False, journal=agent._journal, active=agent._check_run_control)
         agent.model.worker_target = transport.model_fixture_worker
         self.addCleanup(agent.close_runtime)
-        agent.model.MAX_WAIT_SECONDS = .8
+        agent.model.MAX_WAIT_SECONDS = 30
+        deadline_reached = threading.Event()
+
+        def transport_time():
+            if deadline_reached.is_set():
+                return time.monotonic() + agent.model.MAX_WAIT_SECONDS
+            return time.monotonic()
+
         references = []
         original = agent.model.reason
         def capture(task, *args, **kwargs):
@@ -260,30 +268,35 @@ class RunControlTransportTests(unittest.TestCase):
             return original(task, *args, **kwargs)
         agent.model.reason = capture
         task = agent.create("测试网络时限，不生成投资结论", objects=["fixture"])
-        agent.start(task["id"], asynchronous=True)
-        database = None
-        try:
-            self.assertTrue(entered.wait(3), "Fixture transport never connected")
-            database = sqlite3.connect(archive.path, timeout=1)
-            database.execute("BEGIN EXCLUSIVE")
-            began = time.monotonic()
-            event = references[0]["ledger"]["dispatches"][0]
-            stop_flags = ("network_worker_reaped", "transport_sender_stopped", "transport_receiver_stopped")
-            while not all(event.get(key) for key in stop_flags) and time.monotonic() - began < 1.4:
-                time.sleep(.02)
-            self.assertTrue(event.get("network_worker_reaped"), "Archive lock held network controller")
-            self.assertEqual(event["failure_code"], "response_deadline_exceeded")
-            self.assertTrue(event["transport_sender_stopped"])
-            self.assertTrue(event["transport_receiver_stopped"])
-            # Persistence is deliberately still blocked: stopping the network
-            # must not masquerade as a committed result or waive archive gates.
-            self.assertTrue(agent.workers[task["id"]].is_alive())
-        finally:
-            if database is not None:
-                database.rollback()
-                database.close()
-            agent.workers[task["id"]].join(5)
-            self.assertFalse(agent.workers[task["id"]].is_alive())
+        # Expire the controller only after the real local request and the
+        # SQLite lock are in place, independent of process startup time.
+        with patch("researchhelper.transport.time", SimpleNamespace(monotonic=transport_time)):
+            agent.start(task["id"], asynchronous=True)
+            database = None
+            try:
+                self.assertTrue(entered.wait(15), "Fixture transport never connected")
+                database = sqlite3.connect(archive.path, timeout=1)
+                database.execute("BEGIN EXCLUSIVE")
+                began = time.monotonic()
+                deadline_reached.set()
+                event = references[0]["ledger"]["dispatches"][0]
+                stop_flags = ("network_worker_reaped", "transport_sender_stopped", "transport_receiver_stopped")
+                while not all(event.get(key) for key in stop_flags) and time.monotonic() - began < 1.4:
+                    time.sleep(.02)
+                self.assertTrue(event.get("network_worker_reaped"), "Archive lock held network controller")
+                self.assertEqual(event["failure_code"], "response_deadline_exceeded")
+                self.assertTrue(event["transport_sender_stopped"])
+                self.assertTrue(event["transport_receiver_stopped"])
+                # Persistence is deliberately still blocked: stopping the network
+                # must not masquerade as a committed result or waive archive gates.
+                self.assertTrue(agent.workers[task["id"]].is_alive())
+            finally:
+                deadline_reached.set()
+                if database is not None:
+                    database.rollback()
+                    database.close()
+                agent.workers[task["id"]].join(5)
+                self.assertFalse(agent.workers[task["id"]].is_alive())
         stored = archive.get(task["id"])
         self.assertEqual(stored["status"], "失败")
         self.assertEqual(stored["ledger"]["used"]["model_calls"], 1)

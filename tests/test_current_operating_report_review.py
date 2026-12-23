@@ -4,12 +4,10 @@ The UI/backend are current source, not the installed native App. This certifies
 the requested facts and saved report, not investment logic or all asset types.
 """
 import hashlib
-import gzip
 from html.parser import HTMLParser
-import json
 import unittest
 
-from tests import ROOT
+from tests import ROOT, read_retained_json
 from tests.test_asset_data_acceptance_review import verify_source
 from researchhelper.contracts import fingerprint,validate_evidence
 from researchhelper.reports import check_content,compose
@@ -19,10 +17,7 @@ FOLDER=ROOT/'result/acceptance/one-sentence-research-vnmk1a5e'
 
 
 def retained_json(name):
-    path=FOLDER/name
-    if path.is_file():return json.loads(path.read_text())
-    with gzip.open(FOLDER/(name+'.gz'),'rt',encoding='utf-8') as incoming:
-        return json.load(incoming)
+    return read_retained_json(FOLDER/name)
 
 
 class CustomerReportText(HTMLParser):

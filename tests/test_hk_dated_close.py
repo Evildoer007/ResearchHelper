@@ -18,12 +18,93 @@ from researchhelper.market_series import stated_latest_cutoff
 from researchhelper.draft_workflow import direct_readout
 from researchhelper.model import ModelService, ModelSettings
 from tests import ROOT
-from tests.test_retained_event_and_industry_readouts import hkex_report_fixture
+from tests.test_retained_event_and_industry_readouts import SEPTEMBER, fomc_transport, hkex_report_fixture
 
 
 DAY = '2026-10-29'
 CODES = ['00700.HK', '02800.HK']
 QUESTION = '核对00700.HK和02800.HK在2026年10月29日的收盘价'
+
+
+@pytest.mark.parametrize('case', ['exchange', 'missing_last', 'mixed'])
+def test_policy_trend_uses_the_listed_exchange_for_its_own_sessions(tmp_path, case):
+    from researchhelper.event_market import TREND_RETURN, replay_price_trends
+
+    days = ['2026-09-16', '2026-09-17', '2026-09-18']
+    tencent = dict(zip(days, ['400.00', '404.00', '408.00']))
+    pingan = dict(zip(days[:2], ['56.00', '57.00']))
+    seen = []
+    missing_last = case == 'missing_last'
+    fomc = fomc_transport()
+
+    def fed(task, url, started, timeout, event, **options):
+        event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
+        body = fomc(task, url, started, timeout, event, **options)
+        if url.endswith(SEPTEMBER):
+            body = body.replace(b'<p>The Committee', b'<p>For release at 2:00 p.m. EDT</p><p>The Committee', 1)
+        return body
+
+    def exchange(_task, params, _started, _timeout, event, **_options):
+        event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
+        seen.append((params['day'], tuple(params['codes'])))
+        rows = []
+        for code, series in [('00700.HK', tencent), ('02318.HK', pingan)]:
+            if code not in params['codes'] or params['day'] not in series:
+                continue
+            if code == '00700.HK' and missing_last and params['day'] == days[-1]:
+                continue
+            price = series[params['day']]
+            rows.extend([f'{int(code[:5])} STOCK HKD {price} {price} {price} 200',
+                         f'           {price} {price} {price} 80,000'])
+        return snapshot_from_original(hkex_report_fixture(params['day'], rows), params)
+
+    def ifind(_task, request, _timeout, event):
+        params = json.loads(request.data)
+        event.update(transport_isolated=True, network_request_started=True, network_worker_reaped=True)
+        if event['operation'] == 'get_trade_dates':
+            return dict(errorcode=0, tables=dict(sequencedate=[day for day in days if params['startdate'] <= day <= params['enddate']]))
+        assert event['operation'] == 'cmd_history_quotation'
+        assert params['functionpara']['Currency'] == 'GHB'
+        code = params['codes']
+        series = pingan if code == '02318.HK' else {day: tencent[day] for day in (days[0], days[2])}
+        return dict(errorcode=0, inputParams=dict(Currency='GHB'), tables=[
+            dict(thscode=code, time=list(series), table=dict(close=list(series.values())))])
+
+    agent = ResearchAgent(ResearchArchive(tmp_path), ROOT, offline=False, draft_first=True, require_argument_support=True)
+    try:
+        if case == 'mixed':
+            agent.source_credentials = {'ifind': {'access_token': 'offline-fixture'}}
+        with (patch('researchhelper.engine.now', return_value='2026-09-18T18:00:00+08:00'),
+              patch('researchhelper.source_transport.official_html', side_effect=fed),
+              patch('researchhelper.source_transport.official_hkex_day_close', side_effect=exchange),
+              patch.object(agent.collector, '_http_json', side_effect=ifind),
+              patch('socket.socket.connect', side_effect=AssertionError('Offline fixture only'))):
+            question = ('2026年9月16日美联储议息后，核对02318.HK首个当地交易日未复权收盘涨跌幅。'
+                        '另查看00700.HK最近三个交易日的收盘走势。')
+            result = agent.start(agent.create(question, research_mode='current')['id'])
+        trend_days = [day for day, codes in seen if codes == ('00700.HK',)]
+        event_days = {day for day, codes in seen if codes == ('02318.HK',)}
+        assert trend_days == ([days[1]] if case == 'mixed' else days)
+        assert event_days == (set() if case == 'mixed' else set(days[:2]))
+        assert result['ledger']['used']['model_calls'] == 0
+        assert result['status'] == ('部分完成' if missing_last else '已完成')
+        content = agent.archive.report(result['id'], result['version'])['content']
+        draft = content['draft']
+        change, = [row for row in draft['calculations'] if row.get('comparison_kind') == TREND_RETURN]
+        assert change['code'] == '00700.HK' and change['complete_window'] is not missing_last
+        assert change['inputs'] == dict(a='400.00', b='404.00' if missing_last else '408.00')
+        assert change['display'] == ('1.00' if missing_last else '2.00')
+        replay = replay_price_trends(content, draft['facts'])
+        assert bool(replay) is not missing_last
+        if replay:
+            rows, = replay.values()
+            assert [row['period'] for row in rows] == days
+            assert len({row['artifact_id'] for row in rows}) == (2 if case == 'mixed' else 3)
+            for profile in ('standard', 'detailed'):
+                page = html.document_fromstring(render_html(content, ROOT, profile=profile))
+                assert change['id'] in page.xpath('//main//a/@data-calculation-ref')
+    finally:
+        agent.close_runtime()
 
 
 @pytest.mark.parametrize('route', ['ifind', 'official', 'named', 'parenthesized', 'wrong_currency', 'no_currency',
@@ -291,6 +372,8 @@ def test_hk_dated_price_does_not_discard_other_question_content(tmp_path, questi
     ('missing','核对00700.HK最近一个交易日的收盘价。', '2026-02-16T12:09:59+08:00', '2026-02-13'),
     ('missing','核对00700.HK最近一个交易日的收盘价。', '2026-02-16T12:10:00+08:00', '2026-02-16'),
     ('missing','核对00700.HK最近一个交易日的收盘价。', '2026-02-17T18:00:00+08:00', '2026-02-16'),
+    ('missing','核对00700.HK最近一个交易日的收盘价和PE(TTM)。', '2026-10-30T18:00:00+08:00', '2026-10-30'),
+    ('missing','核对00700.HK最近一个交易日的收盘价和PE(TTM)，仅用iFinD。', '2026-10-30T18:00:00+08:00', None),
     ('missing','核对腾讯控股（00700.HK）最近一个交易日的收盘价，仅用iFinD。', '2026-10-30T18:00:00+08:00', None),
     ('401','核对00700.HK最近一个交易日的收盘价。', '2026-10-30T18:00:00+08:00', '2026-10-30'),
     ('403','核对00700.HK最近一个交易日的收盘价。', '2026-10-30T18:00:00+08:00', None),
@@ -334,10 +417,23 @@ def test_latest_hk_close_after_unavailable_credentials(tmp_path, route, question
         assert requests == ([dict(codes=['00700.HK'], day=expected, currency='HKD')] if expected else [])
         assert len(ifind_calls) == (1 if route in ('401', '403') else 0)
         if expected and route in ('missing', '401'):
+            content = agent.archive.report(result['id'], result['version'])['content']
+            if 'PE(TTM)' in question:
+                assert result['status'] == '部分完成'
+                assert result['ledger']['used']['model_calls'] == 0
+                close, = content['draft']['facts']
+                assert (close['code'], close['period'], close['raw_value'], close['unit']) == (
+                    '00700.HK', expected, '377.60', '港元')
+                for profile in ('standard', 'detailed'):
+                    document = html.document_fromstring(render_html(content, ROOT, profile=profile))
+                    summary = document.get_element_by_id('summary')
+                    assert 'PE(TTM)尚未取得' in summary.text_content()
+                    link, = summary.xpath('.//a[@data-observation-id]')
+                    assert '377.60' in document.get_element_by_id(link.get('href')[1:]).text_content()
+                return
             assert result['status'] == '已完成', result['gaps']
             cell, = result['questions'][0]['market_close_answer']['cells']
             assert (cell['code'], cell['day'], cell['raw_value'], cell['unit']) == ('00700.HK', expected, '377.60', '港元')
-            content = agent.archive.report(result['id'], result['version'])['content']
             check_frozen_close_links(content, ('377.60',))
         else:
             assert not result['questions'][0].get('market_close_answer')

@@ -2,13 +2,14 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const frontend=fs.readFileSync(path.join(__dirname,'../frontend/workspace.js'),'utf8');
 const {functionSource}=require('./function_source.cjs');
-const leave=['leaveWorkspace','cancelTaskSelection','closeArchivedFiles'].map(name=>functionSource(frontend,name)).join('\n');
+const leave=['leaveWorkspace','cancelTaskSelection','closeArchivedFiles','stopTaskIndex'].map(name=>functionSource(frontend,name)).join('\n');
 const transition=fs.readFileSync(path.join(__dirname,'../frontend/ui/conversation-transition.js'),'utf8');
 function context(bridge){
   const events=[],element={value:'sensitive draft',inert:false,style:{},
     replaceChildren(){events.push('cleared')},close(){},removeAttribute(name){events.push('removed '+name)}};
   const destroy=name=>({destroy(){events.push('destroyed '+name)}});
   const value={leaving:false,draftKey:'',draftSaveTimer:null,clearTimeout,taskSelectionGeneration:0,stopWatching(){events.push('stopped watching')},
+    indexTimer:null,indexController:{abort(){events.push('index read aborted')}},
     artifactExport:{cancelPreparation(){events.push('report export cancelled')}},
     tasks:[1],selected:{},historical:{},queuedMaterials:[1],pendingSubmission:{},composerMemory:new Map(),draft:{},
     reportChoices:new Map(),reportVersionDialog:null,pendingTaskView:{mode:'desk'},selectingTaskId:'pending-task',$(){return element},
@@ -26,6 +27,7 @@ test('identity invalidation notifies native host before clearing and redirecting
   value.leaveWorkspace();assert.equal(messages[0].action,'signed_out');assert.equal(value.tasks.length,0);assert.equal(value.selected,null);assert.equal(value.events.at(-1),'/login/index.html');
   assert.equal(value.selectingTaskId,'');assert.equal(value.pendingTaskView,null);
   assert.equal(value.archiveFilePanel,null);assert.ok(value.events.includes('archived-file read aborted'));
+  assert.equal(value.indexController,null);assert.ok(value.events.includes('index read aborted'));
   assert.equal(value.taskSelectionGeneration,2);
   assert.ok(value.events.includes('destroyed workspaceModeMotion'));
   assert.equal(value.events.filter(event=>event.startsWith('destroyed ')).length,10);
@@ -34,16 +36,21 @@ test('identity invalidation notifies native host before clearing and redirecting
 test('offline browser needs no native bridge',()=>{const value=context(undefined);value.leaveWorkspace();assert.equal(value.leaving,true);assert.equal(value.selected,null)});
 test('native bridge failure cannot retain sensitive workspace',()=>{const value=context({postMessage(){throw Error('host closed')}});value.leaveWorkspace();assert.equal(value.tasks.length,0);assert.equal(value.events.at(-1),'/login/index.html')});
 const csharp=fs.readFileSync(path.join(__dirname,'../desktop/windows/Program.cs'),'utf8');
-const source=csharp.match(/\$"(\(\(\)=>\{\{if\(window\.top[^\n]+)"/)[1].replaceAll('{{','{').replaceAll('}}','}').replaceAll('{material}','fallback').replaceAll('{scale}','1');
-function bootstrap(root,frame=false){
+const bootstrapTemplate=csharp.match(/AddScriptToExecuteOnDocumentCreatedAsync\(\s*\$\$"""([\s\S]*?)"""\s*\)/);
+assert.ok(bootstrapTemplate,'Windows原生壳应提供可执行的工作区启动脚本');
+const source=bootstrapTemplate[1].replaceAll('{{material}}','fallback').replaceAll('{{scale}}','1');
+function bootstrap(root,frame=false,pathname='/'){
   let handler;const messages=[],document={documentElement:root,addEventListener(name,callback){assert.equal(name,'DOMContentLoaded');handler=callback}},window={chrome:{webview:{postMessage(value){messages.push(value)}}}};window.top=frame?{}:window;
-  const value={window,document,location:{pathname:'/',href:'http://127.0.0.1:43123/'},URL};vm.runInNewContext(source,value);return {window,document,messages,ready:()=>handler()};
+  const value={window,document,location:{pathname,href:'http://127.0.0.1:43123'+pathname},URL};vm.runInNewContext(source,value);return {window,document,messages,ready:()=>handler()};
 }
 test('Windows bridge is registered even before documentElement exists',()=>{
   const value=bootstrap(null);value.window.webkit.messageHandlers.researchhelper.postMessage({action:'signed_out'});assert.equal(value.messages[0].action,'signed_out');assert.equal(value.messages[0].type,'researchhelper_action');
   value.document.documentElement={dataset:{},classList:{add(){}}};value.ready();assert.equal(value.document.documentElement.dataset.nativeShell,'windows');
 });
-test('bootstrap never gives report subframes a native bridge',()=>{const value=bootstrap(null,true);assert.equal(value.window.webkit,undefined)});
+test('bootstrap never gives report pages or subframes a native bridge',()=>{
+  assert.equal(bootstrap(null,true).window.webkit,undefined);
+  assert.equal(bootstrap(null,false,'/api/tasks/a/report/1').window.webkit,undefined);
+});
 test('both native shells clear report windows on identity invalidation',()=>{
   const swift=fs.readFileSync(path.join(__dirname,'../desktop/macos/ResearchHelperApp.swift'),'utf8');
   assert.match(csharp,/requestedAction == "signed_out"\) LeaveWorkspace\(\)/);

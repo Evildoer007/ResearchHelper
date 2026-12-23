@@ -60,6 +60,13 @@
 .workspace-shell[data-workspace-shell] button.observation-value,#dialog-content button.observation-value{display:block;width:100%;min-height:32px;padding:3px 0;border:0;border-radius:0;background:transparent;color:var(--ink);font:inherit;font-weight:400;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;text-decoration:underline;text-decoration-color:var(--color-rule-strong);text-decoration-style:dotted;text-underline-offset:4px;cursor:pointer}
 .workspace-shell[data-workspace-shell] button.observation-value:hover,#dialog-content button.observation-value:hover{background:transparent;color:var(--red);text-decoration-style:solid;text-decoration-color:currentColor}
 .observation-missing{color:var(--muted)}
+.observation-scroll--history{max-height:min(42vh,320px);scroll-padding-top:76px}
+.workspace-shell .observation-scroll--history thead th{position:sticky;top:0;z-index:2}
+.workspace-shell .observation-scroll--history th:first-child{position:sticky;left:0;z-index:1;white-space:nowrap;background:var(--surface)}
+.workspace-shell .observation-scroll--history thead th:first-child{z-index:3;background:var(--color-ground)}
+.workspace-shell .observation-scroll--history tbody th[scope=rowgroup]{vertical-align:top;white-space:normal}
+.workspace-shell .observation-scroll--history th time{font-variant-numeric:tabular-nums;color:var(--muted);font-size:13px}
+@media print{.observation-scroll--history{max-height:none;overflow:visible}}
 .source-citations{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;margin-top:10px;color:var(--muted);font-size:13px;line-height:1.6}
 .source-citations>span:first-child{color:var(--muted)}
 .observation-scroll--composition{max-height:52vh;max-height:min(52vh,560px)}
@@ -353,6 +360,7 @@
 .report-reader-state p{font-size:14px;line-height:1.7;margin:0;color:var(--muted)}
 .report-reader-state p:empty{display:none}
 .report-reader-state[hidden],.rh-artifacts .report-frame[hidden]{display:none}
+.rh-artifacts .report-frame[aria-busy="true"]{visibility:hidden;max-height:1px}
 /* macOS uses the native titlebar toggle for both opening and closing. */
 html[data-native-shell="macos"] #task-context .drawer-close{display:none}
 #task-context .drawer-close:focus-visible{outline:1px solid var(--muted);outline-offset:2px}

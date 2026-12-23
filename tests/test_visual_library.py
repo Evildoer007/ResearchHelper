@@ -1,5 +1,5 @@
 """Versioned visual choices never mutate research or fabricate chart inputs."""
-import copy,hashlib,json,tempfile,unittest
+import copy,json,tempfile,unittest
 from pathlib import Path
 from urllib.parse import urlsplit
 from types import SimpleNamespace
@@ -9,20 +9,21 @@ from researchhelper.visual_catalog import catalogue,browser_catalogue,theme
 from researchhelper.draft_visuals import catalogue_figures,ohlc_figures
 from researchhelper.drafts import render,draft_figures
 from core.session import Session
-from researchhelper.contracts import ContractError,canonical
+from researchhelper.contracts import ContractError, canonical
 
-MACRO=ROOT/'result/acceptance/one-sentence-research-lfu94vrd/report.json'
-HK=ROOT/'result/acceptance/one-sentence-research-_kw2k9ap/report.json'
+from tests.report_visual_fixture import macro_report, quote_report
+
 
 class VisualLibraryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.macro=json.loads(MACRO.read_text());cls.hk=json.loads(HK.read_text())
-        cls.hashes={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (MACRO,HK)}
+        cls.macro = macro_report()
+        cls.hk = quote_report()
+        cls.original = canonical([cls.macro, cls.hk])
 
     @classmethod
     def tearDownClass(cls):
-        assert all(hashlib.sha256(p.read_bytes()).hexdigest()==h for p,h in cls.hashes.items())
+        assert canonical([cls.macro, cls.hk]) == cls.original
 
     def test_single_catalogue_matches_browser_derived_file(self):
         self.assertEqual(browser_catalogue(),(ROOT/'products/app/frontend/visual-catalog-data.js').read_text())
@@ -47,7 +48,7 @@ class VisualLibraryTests(unittest.TestCase):
         self.assertIsNone(theme('unknown'));p=theme('research');p['colors'].clear()
         self.assertGreater(len(theme('research')['colors']),0)
 
-    def test_macro_comparison_and_heatmap_preserve_all_actual_cells(self):
+    def test_macro_comparison_and_heatmap_preserve_all_cells(self):
         content=copy.deepcopy(self.macro);before=copy.deepcopy(content)
         figures=catalogue_figures(content,draft_figures(content['draft']['facts']))
         self.assertEqual([r['scheme'] for r in figures],['multi_line','heatmap'])
@@ -144,23 +145,35 @@ class VisualLibraryTests(unittest.TestCase):
         self.assertNotIn('previous-close', candle['data_refs'])
         self.assertEqual(len(candle['data']['values']), 5)
 
-    def test_actual_close_only_report_never_becomes_ohlc(self):
+    def test_close_only_report_never_becomes_ohlc(self):
         original=draft_figures(self.hk['draft']['facts'])
         self.assertEqual(ohlc_figures(self.hk,original),original)
 
     def test_profile_only_changes_presentation_and_content_stays_frozen(self):
         from lxml import html
-        content=copy.deepcopy(self.macro);before=canonical(content)
-        original=html.document_fromstring(render(content,ROOT))
-        styled=render(content,ROOT,visual_profile={'theme':'porcelain'})
-        tree=html.document_fromstring(styled)
-        self.assertEqual(json.loads(tree.get_element_by_id('rh-visual-profile').text),{'theme':'porcelain'})
-        # A theme changes presentation only. Per-logic figures need not use
-        # the independent catalogue's global macro heatmap.
-        self.assertEqual(tree.xpath('//main')[0].text_content(),original.xpath('//main')[0].text_content())
-        self.assertEqual(tree.xpath('//*[@data-raw-value]/text()'),original.xpath('//*[@data-raw-value]/text()'))
-        self.assertEqual(len(tree.xpath('//*[@data-raw-value]')),27)
-        self.assertEqual(canonical(content),before)
+        content = copy.deepcopy(self.macro)
+        before = canonical(content)
+        facts = content['draft']['facts']
+        self.assertEqual(len(facts), 27)
+        for edition in ('standard', 'detailed'):
+            with self.subTest(edition=edition):
+                original = html.document_fromstring(render(content, ROOT, report_profile=edition))
+                styled = html.document_fromstring(render(content, ROOT, report_profile=edition,
+                                                        visual_profile={'theme': 'porcelain'}))
+                self.assertEqual(json.loads(styled.get_element_by_id('rh-visual-profile').text),
+                                 {'theme': 'porcelain'})
+                self.assertEqual(styled.find('.//main').text_content(), original.find('.//main').text_content())
+                for tree in (original, styled):
+                    if edition == 'standard':
+                        rows = tree.get_element_by_id('complete-report-data').xpath('.//tbody/tr')
+                        fields = ('code', 'label', 'period', 'raw_value', 'unit')
+                        self.assertCountEqual([row.xpath('./td/text()') for row in rows],
+                                              [[fact[key] for key in fields] for fact in facts])
+                    else:
+                        cells = tree.xpath('//main//td[@data-raw-value]')
+                        self.assertCountEqual([(cell.get('data-raw-value'), cell.text_content()) for cell in cells],
+                                              [(fact['id'], fact['raw_value']) for fact in facts])
+                self.assertEqual(canonical(content), before)
 
     def test_skill_style_export_keeps_archived_body_and_default_export(self):
         from core.session import Session

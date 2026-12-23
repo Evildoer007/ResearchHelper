@@ -57,19 +57,26 @@ class ActualNativeApp:
             raise NativeSessionUnavailable('macOS交互桌面不可用；锁屏或用户切换时不启动原生验收、不发送输入。')
         return state
 
-    def prepare(self):
+    def build_accessibility_probe(self):
         spec = importlib.util.spec_from_file_location('rh_ax_build_options', ROOT / 'packaging/app/build_app.py')
         builder = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(builder)
-        builder.OUTPUT = self.output / 'compile'
-        builder.OUTPUT.mkdir()
-        self.binary = builder.OUTPUT / 'native-app-accessibility'
-        built = subprocess.run(['xcrun', 'swiftc', *builder.swift_options(), str(PROBE),
-                                '-framework', 'AppKit', '-framework', 'ApplicationServices',
-                                '-o', str(self.binary)], capture_output=True, text=True, timeout=120)
-        (self.output / 'compiler.log').write_text(built.stdout + built.stderr)
-        if built.returncode:
-            raise RuntimeError('Accessibility helper compilation failed; see compiler.log')
+        probe_directory = self.output / 'compile'
+        probe_directory.mkdir()
+        binary = probe_directory / 'native-app-accessibility'
+        log = self.output / 'compiler.log'
+        try:
+            with tempfile.TemporaryDirectory(prefix='swift-build-', dir=probe_directory) as workspace, log.open('w') as stream:
+                builder.OUTPUT = Path(workspace)
+                command = ['xcrun', 'swiftc', *builder.swift_options(), str(PROBE),
+                           '-framework', 'AppKit', '-framework', 'ApplicationServices', '-o', str(binary)]
+                builder.run_logged(command, cwd=ROOT, stdout=stream, timeout=builder.SWIFT_COMPILE_TIMEOUT_SECONDS)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            raise RuntimeError(f'Accessibility helper compilation failed. See {log}') from error
+        return binary
+
+    def prepare(self, *, probe=None):
+        self.binary = self.build_accessibility_probe() if probe is None else probe.resolve(strict=True)
         if self.control('trusted')['trusted'] is not True:
             raise RuntimeError('Accessibility unavailable; no permission popup or global-input fallback')
         self.require_interactive_console()
@@ -110,8 +117,8 @@ class ActualNativeApp:
         policy = '(version 1)(allow default)'
         self.record['normal_native_gui_services_allowed'] = True
         for path in (ROOT / 'core', ROOT / 'modules', ROOT / 'products', Path('/opt/anaconda3'),
-                     Path('/Users/haoranxu/Desktop/OptionHelper'), Path('/Users/haoranxu/Desktop/DataFetcher'),
-                     Path('/Users/haoranxu/Library/Application Support/ResearchHelper')):
+                     (Path.home() / 'Desktop/OptionHelper'), (Path.home() / 'Desktop/DataFetcher'),
+                     (Path.home() / 'Library/Application Support/ResearchHelper')):
             policy += '(deny file-read* file-write* (subpath ' + json.dumps(str(path)) + '))'
         policy += '(deny file-write* (subpath ' + json.dumps(str(Path.home() / 'Downloads')) + '))'
         installed = json.dumps('/Applications/ResearchHelper.app')
@@ -164,16 +171,23 @@ class ActualNativeApp:
         (self.output / (label + '.json')).write_text(json.dumps(data, ensure_ascii=False, indent=2))
         return data
 
+    def _snapshot_while_running(self, selector):
+        """A slow WebKit read can be repeated. Input and button actions cannot."""
+        try:
+            return self.control('snapshot')
+        except subprocess.TimeoutExpired:
+            if self.process.poll() is not None:
+                raise RuntimeError('Actual native App exited before ' + selector) from None
+            return None
+
     def wait_control(self, selector, timeout=30):
         deadline = time.monotonic() + timeout
         data = None
         while time.monotonic() < deadline:
-            try:
-                data = self.control('snapshot')
-            except subprocess.TimeoutExpired:
-                if self.process.poll() is not None:
-                    raise RuntimeError('Actual native App exited before ' + selector) from None
+            snapshot = self._snapshot_while_running(selector)
+            if snapshot is None:
                 continue
+            data = snapshot
             if any((any(selector[1:] in item[key] for key in ('id', 'title', 'description')) if selector.startswith('~')
                     else selector in (item['id'], item['title'], item['description'])) and item['enabled']
                    for item in data['items']):
@@ -186,17 +200,38 @@ class ActualNativeApp:
         raise RuntimeError('Actual App control unavailable: ' + selector)
 
     def login(self):
-        state = self.control('snapshot')
-        if any(item['title'] == '任务要求' for item in state['items']):
-            return
-        self.wait_control('登录')
-        self.control('set', '账号', 'admin')
-        self.control('set', '密码', '66666666')
-        self.control('press', '登录')
-        self.wait_control('收起任务栏')
-        self.control('activate')
-        time.sleep(1.5)
-        self.wait_control('收起任务栏')
+        """Wait for a restored workspace or the whole usable WebKit form."""
+        deadline = time.monotonic() + 35
+        submitted = False
+        state = None
+        while time.monotonic() < deadline:
+            snapshot = self._snapshot_while_running('workspace')
+            if snapshot is None:
+                continue
+            state = snapshot
+            enabled = [item for item in state['items'] if item.get('enabled', True)]
+            buttons = {item[key] for item in enabled if 'AXPress' in item['actions']
+                       for key in ('title', 'description')}
+            if {'ResChat', 'ResDesk'} <= buttons:
+                return state
+            fields = {item[key] for item in enabled if item['role'] == 'AXTextField'
+                      for key in ('title', 'description')}
+            if not submitted and '登录' in buttons and {'账号', '密码'} <= fields:
+                # WebKit can rebuild its accessibility tree during the splash
+                # transition. Only a missing field is safe to locate again.
+                try:
+                    self.control('set', '账号', 'admin')
+                    self.control('set', '密码', '66666666')
+                except RuntimeError as exc:
+                    if not str(exc).startswith('native control: input unavailable:'):
+                        raise
+                else:
+                    self.control('press', '登录')
+                    submitted = True
+            time.sleep(.3)
+        if state:
+            self.observe('startup-unavailable', state)
+        raise RuntimeError('Native startup did not reach the research workspace')
 
     def press(self, label):
         self.wait_control(label)
@@ -220,7 +255,19 @@ class ActualNativeApp:
         if checked.returncode == 0 and destination.exists():
             self.record.setdefault('screens', []).append(str(destination))
 
-    def open_report(self, prefix, client, task):
+    def select_report_thread(self, task, *, sidebar_title=None):
+        """Find a saved version even when the sidebar changed after export."""
+        path = f"/api/tasks/{task['id']}/report/{task['delivery']['version']}"
+        state = self.control('snapshot')
+        if any(item.get('report_path') == path and item['role'] == 'AXLink'
+               and 'AXPress' in item['actions'] and item['enabled'] for item in state['items']):
+            return
+        title = sidebar_title or task['delivery'].get('title') or task['question'][:18]
+        self.press('~' + title)
+        # open_report also matches the exact versioned link before pressing it.
+
+    def open_report_window(self, prefix, task):
+        """Confirm the actual WebKit heading and version without a service request."""
         delivery = task['delivery']
         path = '/api/tasks/' + task['id'] + '/report/' + str(delivery['version'])
         title = delivery.get('title') or (task.get('draft_report') or {}).get('title') or '研究报告'
@@ -239,13 +286,17 @@ class ActualNativeApp:
         else:
             self.observe(prefix + '-report-unavailable')
             raise RuntimeError('Saved report did not open in actual App WebKit')
-        self.observe(prefix + '-report')
+        self.observe(prefix + '-report', state)
+        self.record[prefix + '_report_path'] = path
+        self.capture(prefix + '-report', frontmost=True)
+        return path
+
+    def open_report(self, prefix, client, task):
+        path = self.open_report_window(prefix, task)
         report = client.request(path.lstrip('/') + '?profile=standard', html=True)
         (self.output / (prefix + '-report.html')).write_text(report)
         self.record[prefix + '_report_sha256'] = hashlib.sha256(report.encode()).hexdigest()
         self.record[prefix + '_report_frozen'] = True
-        self.record[prefix + '_report_path'] = path
-        self.capture(prefix + '-report', frontmost=True)
         return report
 
     def save_panel_file(self, prefix, target):
@@ -295,8 +346,9 @@ class ActualNativeApp:
         filename = fields[0] if len(fields) == 1 else None
         if not filename or filename.startswith('.') or Path(filename).name != filename or '\x00' in filename:
             raise RuntimeError('Native panel did not show a safe suggested export filename')
-        if not filename.lower().endswith('.html'):
-            filename += '.html'
+        suffix = target.suffix.lower()
+        if not filename.lower().endswith(suffix):
+            filename += suffix
         selected_file = downloads / filename
         if selected_file.exists() or selected_file.is_symlink():
             raise RuntimeError('Native export target already exists; do not overwrite acceptance evidence')
@@ -464,7 +516,6 @@ def run():
             app.close()
             client = None
             app.launch()
-            app.wait_control('登录')
             app.login()
             client = PrivateAppClient(app.backend_url())
             reopened = client.request('api/tasks/' + task['id'])
@@ -473,7 +524,7 @@ def run():
             assert client.request(detail_path, html=True) == detail
             app.wait_control('详细报告')
             app.press('ResChat')
-            app.press('~' + example['title'])
+            app.select_report_thread(reopened, sidebar_title=example['title'])
             app.open_report('restart', client, reopened)
             record['checks'].append('actual App restart preserved the frozen report and budget ledger')
             app.control('quit')
@@ -495,7 +546,6 @@ def run():
             app.close()
             client = None
             app.launch()
-            app.wait_control('登录')
             app.login()
             client = PrivateAppClient(app.backend_url())
             app.press('新建任务')

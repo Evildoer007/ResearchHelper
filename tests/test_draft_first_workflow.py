@@ -5,7 +5,6 @@ App or production Store is used. Retained provider replies carry their original
 response hashes and are independent of disposable acceptance runs.
 """
 import copy
-import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -307,9 +306,10 @@ class DraftFirstWorkflowTests(unittest.TestCase):
         self.assertFalse(any(row.get('operation') == 'basic_data_service' for row in task['source_records']))
         self.assertTrue(paper['html'])
 
-    def test_outage_before_planning_collects_the_stated_close_window(self):
+    def test_model_outage_preserves_the_stated_close_window(self):
         from researchhelper.market_calendar import FUNCTION
         from researchhelper.evidence import IFIND_QUOTE_FUNCTION
+        from researchhelper.mainland_quotes import STOCK_DAILY
 
         first, last = '2026-10-19', '2026-10-22'
         dates = ['2026-10-19', '2026-10-20', '2026-10-21', '2026-10-22']
@@ -319,6 +319,10 @@ class DraftFirstWorkflowTests(unittest.TestCase):
         seen = []
 
         def transport(task, source, operation, params, credentials):
+            if source == 'official' and operation == STOCK_DAILY:
+                seen.append(operation)
+                charge(task['ledger'], 'data_requests')
+                raise ContractError('该测试的公开日报未覆盖指定区间。')
             self.assertEqual(source, 'ifind')
             self.assertEqual(params, {'cmd_history_quotation': quote, 'get_trade_dates': calendar}[operation])
             seen.append(operation)
@@ -338,15 +342,17 @@ class DraftFirstWorkflowTests(unittest.TestCase):
         settings = ModelSettings(Path(self.directory.name) / 'offline-provider')
         settings.save(dict(endpoint='https://fixture.invalid', model='fixture', api_key='TEST_ONLY'))
         self.agent.model = ModelService(settings, offline=False, journal=self.agent._journal)
+        self.agent.source_credentials = {'ifind': {'access_token': 'fixture'}}
         self.agent.collector.external = transport
-        task = self.agent.create(f'计算600519.SH在{first}至{last}的区间收盘涨跌幅。', research_mode='current')
+        task = self.agent.create(f'计算600519.SH在{first}至{last}的区间收盘涨跌幅。分析这段上涨能否持续。', research_mode='current')
+        self.assertFalse(self.agent.can_run_without_model(task))
         error = HTTPError('https://fixture.invalid/chat/completions', 402, 'offline', {}, None)
         with patch.object(self.agent.model, '_request_bytes', side_effect=error) as model:
             result = self.agent.start(task['id'])
         model.assert_called_once()
         self.assertEqual(result['ledger']['used']['model_calls'], 1)
-        self.assertEqual(result['ledger']['used']['data_requests'], 2)
-        self.assertEqual(seen, ['cmd_history_quotation', 'get_trade_dates'])
+        self.assertEqual(result['ledger']['used']['data_requests'], 3)
+        self.assertEqual(seen, ['get_trade_dates', 'cmd_history_quotation', STOCK_DAILY])
         draft = result['draft_report']
         self.assertEqual(draft['origin'], 'data_outline')
         self.assertEqual([row['value'] for row in draft['facts']], [100, 110])
@@ -404,7 +410,7 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                                    request['parameters']['startdate'], request['parameters']['enddate'])
                                   for request in requests}, expected)
 
-    def test_empty_plan_acquires_mixed_market_windows_with_one_missing_endpoint(self):
+    def test_direct_mixed_market_windows_preserve_a_missing_nav_endpoint(self):
         from io import BytesIO
         from zipfile import ZipFile
         from lxml import etree
@@ -417,12 +423,9 @@ class DraftFirstWorkflowTests(unittest.TestCase):
         nav_days = ['2026-10-29', '2026-10-30']
         question = ('核对600519.SH在2026-10-19至2026-10-22的区间收盘涨跌幅；'
                     '核对510300.SH在2026-10-29至2026-10-30的单位净值涨跌幅。')
+        self.agent.source_credentials = {'ifind': {'access_token': 'fixture'}}
         task = self.agent.create(question, research_mode='current')
-
-        def reply(task, messages, *, phase, delivery=False, **options):
-            self.model.calls.append(phase)
-            charge(task['ledger'], 'model_calls', 1, delivery=delivery)
-            return '{"data_requests":[]}' if phase == 'draft_plan' else '{"title":"收盘价及单位净值核对"}'
+        self.assertTrue(self.agent.can_run_without_model(task))
 
         snapshots = {
             'cmd_history_quotation:': dict(errorcode=0, tables=[
@@ -431,11 +434,11 @@ class DraftFirstWorkflowTests(unittest.TestCase):
             'date_sequence:': dict(errorcode=0, tables=[
                 dict(thscode='510300.SH', time=nav_days, table=dict(ths_unit_nvnf_fund=[4.1176, None]))]),
         }
-        with patch.object(self.model, 'reason', side_effect=reply), patch.dict(self.responses, snapshots):
+        with patch.dict(self.responses, snapshots):
             done = self.agent.start(task['id'])
-        self.assertEqual(self.model.calls, ['draft_plan', 'draft_report'])
+        self.assertEqual(self.model.calls, [])
         self.assertEqual([row['operation'] for row in done['source_records']],
-                         ['cmd_history_quotation', 'get_trade_dates', 'date_sequence'])
+                         ['get_trade_dates', 'cmd_history_quotation', 'date_sequence'])
         self.assertEqual(stated_window_requests(done), [])
         paper = self.agent.archive.report(task['id'], 1)
         self.assertTrue(paper['html_integrity_verified'])
@@ -573,14 +576,20 @@ class DraftFirstWorkflowTests(unittest.TestCase):
         periods = ('20250630', '20260630')
         self.missing_financial_fields = ('fixture_projection_only',)
         reason = self.model.reason
-        for plan in ('broken', 'empty', 'incomplete', 'partial_return', 'complete'):
-            with self.subTest(plan=plan):
+        cases = [(False, plan) for plan in ('broken', 'empty', 'incomplete', 'partial_return', 'complete')]
+        cases.extend((True, plan) for plan in ('incomplete', 'complete'))
+        for configured, plan in cases:
+            with self.subTest(configured=configured, plan=plan):
+                self.agent.source_credentials = {'ifind': {'access_token': 'fixture'}} if configured else {}
                 self.model.calls.clear()
                 calls = []
                 def reply(task, messages, *, phase, **options):
                     body = reason(task, messages, phase=phase, **options)
                     if phase != 'draft_plan':
                         return body
+                    if configured:
+                        coverage = json.loads(messages[-1]['content'])['acquisition_coverage']
+                        self.assertTrue(all(not row['missing_indicators'] for row in coverage['stated_financial_periods']))
                     if plan == 'broken':
                         return '{'
                     if self.model.calls.count('draft_plan') > 1 or plan == 'empty':
@@ -608,7 +617,7 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                 query_cells = [(item['indiparams'][0], item['indicator'])
                                for _, params in calls[1:] for item in params['indipara']]
                 self.assertCountEqual(query_cells, [(p,f) for p in periods for f in (revenue,profit)])
-                self.assertEqual(len(calls), 4 if plan=='incomplete' else 3)
+                self.assertEqual(len(calls), 4 if plan == 'incomplete' and not configured else 3)
                 self.assertEqual(self.model.calls, ['draft_plan', 'draft_report'])
                 coverage = acquisition_coverage(result)
                 self.assertFalse(stated_financial_supplements(result, coverage))
@@ -1020,9 +1029,20 @@ class DraftFirstWorkflowTests(unittest.TestCase):
         codes = ('600519.SH', '002594.SZ')
         periods = ('20250630', '20260630')
         fields = ('ths_revenue_stock', 'ths_np_atoopc_stock')
-        source = ROOT/'result/acceptance/source-matrix-20261031/current/sources.json.gz'
-        originals = {period(row['parameters']):row for row in json.loads(gzip.decompress(source.read_bytes()))
-                     if row['operation']=='basic_data_service'}
+        # The batch limit is a transport test. Keep the captured current period
+        # and build a distinct, explicitly synthetic prior period in memory.
+        raw = (ROOT/'tests/fixtures/ifind-two-company-20260630.json.gz').read_bytes()
+        current = read_captures(raw, grouped=False)['snapshot']
+        prior = copy.deepcopy(current)
+        for field in prior['inputParams']['params']:
+            for param in field['params']:
+                if param['name'] == 'FDREPORT':
+                    param['value'] = periods[0]
+        prior['tables'] = [
+            {'thscode': code, 'table': {fields[0]: [index * 1000], fields[1]: [index * 100]}}
+            for index, code in enumerate(codes, 1)
+        ]
+        snapshots = {periods[0]: prior, periods[1]: current}
         question = '比较贵州茅台600519.SH和比亚迪002594.SZ在2025年和2026年上半年合并报表的营业收入和归母净利润。'
 
         for limit, partial in ((None, False), (4, False), (2, False), (4, True)):
@@ -1043,7 +1063,7 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                         indicators = [row['indicator'] for row in params['indipara']]
                         self.assertEqual(indicators, list(fields))
                         requests.append((day, requested, indicators))
-                        payload = copy.deepcopy(originals[day]['snapshot'])
+                        payload = copy.deepcopy(snapshots[day])
                         payload['inputParams']['params'] = [row for row in payload['inputParams']['params']
                                                            if row['function'] in fields]
                         payload['tables'] = [row for row in payload['tables'] if row['thscode'] in requested]
@@ -1110,6 +1130,7 @@ class DraftFirstWorkflowTests(unittest.TestCase):
         from researchhelper.market_series import NAV_INDICATOR
         from researchhelper.report_designer import render_html
 
+        self.agent.source_credentials = {'ifind': {'access_token': 'fixture'}}
         cases = (
             ('600519.SH', '收盘价', 'close', '2026-08-05', '2026年8月5日', 110, [110], '为人民币110元'),
             ('000300.SH', '收盘点位', 'close', '2026-08-05', '2026/08/05', 4027.31, [4027.31], '为4,027.31点'),
@@ -1141,15 +1162,17 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                 created = self.agent.create(f'核对{code}在{literal}的{label}。',research_mode='current')
                 self.assertTrue(self.agent.can_run_without_model(created))
                 result = self.agent.start(created['id'])
-                self.assertEqual(seen, [main,'get_trade_dates'] if field=='close' else [main])
+                self.assertEqual(seen, [] if closed else [main,'get_trade_dates'] if field=='close' else [main])
                 self.assertEqual(self.model.calls, [])
                 self.assertTrue(result['delivery'])
                 draft = result['draft_report']
                 self.assertEqual([(row['period'],row['value']) for row in draft['facts']],[(day,value) for value in expected])
                 self.assertFalse(draft['calculations'])
-                raw = result['source_records'][0]['snapshot']['tables'][0]
-                self.assertEqual(raw['time'][0],'2026-08-04')
-                if not closed:
+                if closed:
+                    self.assertFalse(result['source_records'])
+                else:
+                    raw = result['source_records'][0]['snapshot']['tables'][0]
+                    self.assertEqual(raw['time'][0],'2026-08-04')
                     self.assertEqual(raw['table'][field][-1],price)
                 content = self.agent.archive.report(result['id'],1)['content']
                 for profile in ('standard','detailed'):
@@ -1159,34 +1182,39 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                     self.assertEqual(len(summary.xpath('.//a[@class="quantity-link"]')),int(price is not None))
 
     def test_dated_daily_return_uses_only_the_exact_prior_session_and_links_both_prices(self):
+        from datetime import date, timedelta
         from lxml import html
+        from researchhelper.mainland_quotes import STOCK_DAILY
         from researchhelper.report_designer import render_html
 
+        self.agent.source_credentials = {'ifind': {'access_token': 'fixture'}}
         cases = (
-            ('2026-08-10','2026-08-07',('2026-08-07','2026-08-10'),100,'收盘价和较上一交易日的涨跌幅',
-             '12.00%', 'exchange_calendar'),
-            ('2026-08-10','2026-08-07',('2026-08-07','2026-08-10'),None,'当日涨跌幅',
-             '上一交易日2026-08-07缺少收盘读数', None),
-            ('2026-08-08',None,('2026-08-07',),None,'涨跌幅',
-             '无当日涨跌幅', None),
-            ('2026-08-11','2026-08-10',None,100,'收盘涨跌幅',
-             '12.00%', 'consecutive_observed_dates'),
+            ('2026-08-10', '2026-08-07', 100, '收盘价和较上一交易日的涨跌幅', '12.00%', 'published_exchange_schedule', False),
+            ('2026-08-10', '2026-08-07', None, '当日涨跌幅', '上一交易日2026-08-07缺少收盘读数', None, False),
+            ('2026-08-08', None, None, '涨跌幅', '无当日涨跌幅', None, False),
+            ('2024-08-12', '2024-08-09', 100, '收盘涨跌幅', '12.00%', 'exchange_calendar', True),
+            ('2024-08-13', '2024-08-12', 100, '收盘涨跌幅', '12.00%', 'consecutive_observed_dates', True),
         )
-        for day, previous, sessions, base, metrics, statement, basis in cases:
+        for day, previous, base, metrics, statement, basis, calendar_call in cases:
             with self.subTest(day=day, base=base):
                 seen = []
+                ignored = (date.fromisoformat(previous or day) - timedelta(days=1)).isoformat()
 
                 def transport(task, source, operation, params, credentials):
+                    if source == 'official' and operation == STOCK_DAILY:
+                        seen.append((operation, None, day))
+                        charge(task['ledger'], 'data_requests')
+                        raise ContractError('该测试的公开日报未覆盖指定日期。')
                     self.assertEqual(source,'ifind')
                     seen.append((operation, params['startdate'], params['enddate']))
                     if operation == 'get_trade_dates':
-                        snapshot = (dict(errorcode=0,tables=dict(time=list(sessions)))
-                                    if sessions is not None else dict(errorcode=-1,errmsg='模拟日历不可用'))
+                        snapshot = (dict(errorcode=0,tables=dict(time=[previous, day]))
+                                    if basis == 'exchange_calendar' else dict(errorcode=-1,errmsg='模拟日历不可用'))
                     else:
                         self.assertEqual(operation,'cmd_history_quotation')
                         self.assertEqual((params['codes'],params['indicators']),('600519.SH','close'))
                         snapshot = dict(errorcode=0, tables=[dict(thscode='600519.SH',
-                            time=['2026-08-06', previous, day], table={'close':[60, base, 112]})])
+                            time=[ignored, previous, day], table={'close':[60, base, 112]})])
                     with patch.dict(self.responses,{operation+':':snapshot}):
                         return self.transport(task,source,operation,params,credentials)
 
@@ -1194,10 +1222,13 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                 created = self.agent.create(f'核对600519.SH在{day}的{metrics}。',research_mode='current')
                 self.assertTrue(self.agent.can_run_without_model(created))
                 done = self.agent.start(created['id'])
-                self.assertEqual([(operation, end) for operation, _, end in seen],
-                    [('get_trade_dates',day)]+([('cmd_history_quotation',day)] if previous else []))
+                expected = (['get_trade_dates'] if calendar_call else []) + (['cmd_history_quotation'] if previous else [])
+                if previous and base is None:
+                    expected.append(STOCK_DAILY)
+                self.assertEqual([(operation, end) for operation, _, end in seen], [(name, day) for name in expected])
                 if previous:
-                    self.assertEqual(seen[1][1],previous)
+                    quote, = [call for call in seen if call[0] == 'cmd_history_quotation']
+                    self.assertEqual(quote[1], previous)
                 self.assertEqual(self.model.calls, [])
                 self.assertTrue(done['delivery'])
                 draft = done['draft_report']
@@ -1216,7 +1247,7 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                     tree = html.document_fromstring(render_html(content,ROOT,profile=profile))
                     self.assertIn(statement,tree.xpath('//main')[0].text_content())
                     summary = tree.get_element_by_id('summary')
-                    self.assertNotIn('2026-08-06',summary.text_content())
+                    self.assertNotIn(ignored, summary.text_content())
                     if basis:
                         link, = summary.xpath('.//a[@class="quantity-link" and text()="12.00"]')
                         inspector = tree.get_element_by_id(link.get('href')[1:])
@@ -1226,6 +1257,8 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                                          [['上一交易日，'+previous,'100'],['指定日，'+day,'112']])
                         if basis == 'exchange_calendar':
                             self.assertIn('核对交易日：'+previous+'、'+day,inspector.text_content())
+                        elif basis == 'published_exchange_schedule':
+                            self.assertIn('2026年上交所休市安排', inspector.text_content())
                         self.assertIn(day, summary.text_content())
                         self.assertNotIn(previous, summary.text_content())
                         reading, = summary.xpath('.//a[@data-observation-id]')
@@ -1239,6 +1272,9 @@ class DraftFirstWorkflowTests(unittest.TestCase):
         from researchhelper.market_series import NAV_INDICATOR
         from researchhelper.report_designer import render_html
 
+        from researchhelper.mainland_quotes import STOCK_DAILY
+
+        self.agent.source_credentials = {'ifind': {'access_token': 'fixture'}}
         cases = (
             ('核对600519.SH在2026-08-10和2026-08-11的收盘价与各日涨跌幅。',
              '2026-08-07', None, 105, ['112','12.00','105','-6.25'], False),
@@ -1256,6 +1292,10 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                 seen = []
 
                 def transport(task, source, operation, params, credentials):
+                    if source == 'official' and operation == STOCK_DAILY:
+                        seen.append((operation, params['ts_code'], None, None))
+                        charge(task['ledger'], 'data_requests')
+                        raise ContractError('该测试的公开日报未覆盖指定日期。')
                     self.assertEqual(source,'ifind')
                     seen.append((operation,params.get('codes'),params['startdate'],params['enddate']))
                     all_closes = {'2026-08-07': 100, '2026-08-10': 112, '2026-08-11': final_price}
@@ -1277,16 +1317,17 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                 self.assertTrue(self.agent.can_run_without_model(task))
                 done = self.agent.start(task['id'])
                 self.assertTrue(done['delivery'])
-                expected = ['cmd_history_quotation', 'get_trade_dates'] if endpoint_pair else [
-                    'get_trade_dates', 'cmd_history_quotation']
+                expected = ['cmd_history_quotation', 'get_trade_dates'] if endpoint_pair else ['cmd_history_quotation']
                 if nav_day:
                     expected.append('date_sequence')
+                if final_price is None:
+                    expected.append(STOCK_DAILY)
                 self.assertEqual([name for name, *_ in seen], expected)
                 quote, = [call for call in seen if call[0] == 'cmd_history_quotation']
                 self.assertEqual(quote, ('cmd_history_quotation', '600519.SH', quote_start, '2026-08-11'))
                 self.assertEqual(done['ledger']['used']['data_requests'], len(expected))
                 if nav_day:
-                    self.assertEqual(seen[2],('date_sequence','510300.SH',nav_day,nav_day))
+                    self.assertIn(('date_sequence','510300.SH',nav_day,nav_day), seen)
                 self.assertEqual(self.model.calls,[])
                 content = self.agent.archive.report(done['id'],1)['content']
                 for profile in ('standard','detailed'):
@@ -1893,7 +1934,7 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                         link, = summary.xpath('.//a[@class="quantity-link" and @data-observation-id]')
                         self.assertEqual(link.text, '4.1856')
                         self.assertEqual(link.getparent().get('class'), 'quantity-with-unit')
-                        self.assertEqual(link.getparent().text_content(), '4.1856元')
+                        self.assertEqual(link.getparent().text_content(), '4.1856元。')
                         evidence = document.get_element_by_id(link.get('href')[1:]).text_content()
                         self.assertIn('2026-10-21', evidence)
                         self.assertIn('上交所', evidence)
@@ -2011,10 +2052,14 @@ class DraftFirstWorkflowTests(unittest.TestCase):
         code = '600519.SH'
         day, previous = '2026-10-30', '2026-10-29'
         question = f'核对{code}最近交易日的收盘价和PE(TTM)。'
-        for closes, values, expected in (([1354,1392.05],[20.24745592025,21.896008878325],['1,392.05','21.90']),
-                                         ([1354,1392.05],[20.24745592025,None],['1,392.05']),
-                                         ([1354,None],[20.24745592025,21.896008878325],['21.90'])):
-            with self.subTest(expected=expected):
+        for close, pe, ttm, has_unit in (
+                (1392.05, 21.896008878325, '100', True),
+                (1392.05, 21.896008878325, None, False),
+                (1392.05, 21.896008878325, '200', False),
+                (1392.05, None, '100', False),
+                (None, 21.896008878325, '100', True)):
+            with self.subTest(close=close, pe=pe, ttm=ttm):
+                expected = (['1,392.05'] if close is not None else []) + (['21.90'] if pe is not None else [])
                 calls = []
                 def transport(task, source, operation, params, credentials):
                     calls.append(operation)
@@ -2027,8 +2072,13 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                         self.assertEqual(params['codes'], code)
                         if field == PE_TTM_INDICATOR:
                             self.assertEqual(params['indipara'], [dict(indicator=field,indiparams=['','100'])])
+                        values = [1354, close] if field == 'close' else [20.24745592025, pe]
                         snapshot = dict(errorcode=0,tables=[dict(thscode=code,time=[previous,day],
-                            table={field: closes if field=='close' else values})])
+                            table={field: values})])
+                        if field == PE_TTM_INDICATOR and ttm is not None:
+                            arguments = dict(THSCODE='', FTRADEDATE='', TTMBD=ttm, FDIR='')
+                            snapshot['inputParams'] = dict(params=[dict(function=field, params=[
+                                dict(name=name, value=value) for name, value in arguments.items()])])
                     with patch.dict(self.responses, {operation+':'+period(params):snapshot}):
                         return self.transport(task,source,operation,params,credentials)
 
@@ -2039,6 +2089,7 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                 self.assertTrue(saved.get('delivery'),saved.get('error'))
                 self.assertEqual(calls,['cmd_history_quotation','get_trade_dates','date_sequence'])
                 self.assertEqual(self.model.calls,[])
+                self.assertEqual(saved['status'], '已完成' if close is not None and has_unit else '部分完成')
                 self.assertEqual(saved['draft_report']['title'], '600519.SH收盘价与PE(TTM)核对')
                 coverage = saved['draft_acquisition_coverage']['stated_latest_observations']
                 self.assertEqual([row['latest_sessions'] for row in coverage],[{code:day}]*2)
@@ -2048,12 +2099,30 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                     summary = tree.get_element_by_id('summary')
                     self.assertEqual(summary.xpath('.//a[@class="quantity-link"]/text()'),expected)
                     text = summary.text_content()
-                    self.assertEqual('PE(TTM)暂缺' in text,values[-1] is None)
-                    self.assertEqual('收盘读数暂缺' in text,closes[-1] is None)
-                    self.assertNotIn('21.90倍',text)
+                    self.assertEqual('PE(TTM)暂缺' in text, pe is None)
+                    self.assertEqual('收盘读数暂缺' in text, close is None)
+                    self.assertEqual('21.90倍' in text, has_unit)
+                    if close is not None and pe is not None:
+                        self.assertEqual(text.count(day), 1)
+                        self.assertEqual(text.count(code), 1)
+                        if profile == 'standard':
+                            cited = summary.xpath('.//a[@data-observation-id]/@data-observation-id')
+                            repeated = tree.xpath('.//main//section[starts-with(@id,"logic-")]'
+                                                  '//p[@class="measured-reading"]/span/@data-observation-id')
+                            self.assertFalse(set(cited).intersection(repeated))
+                        else:
+                            evidence = tree.xpath('.//main//h3[text()="数据依据"]/following-sibling::*[1]//tr')
+                            prices = [[cell.text_content() for cell in row.xpath('./td')]
+                                      for row in evidence if '收盘价' in row.text_content()]
+                            self.assertEqual([(row[1], row[2]) for row in prices],
+                                             [(day, str(close)), (previous, '1354')])
+                            self.assertTrue(all(row.xpath('.//a[@data-inspection-observation]')
+                                                for row in evidence if '收盘价' in row.text_content()))
                     for link in summary.xpath('.//a[@class="quantity-link"]'):
                         popup = tree.get_element_by_id(link.get('href')[1:])
                         self.assertIn(day,popup.text_content())
+                        if has_unit and link.text_content() == '21.90':
+                            self.assertIn('21.896008878325', popup.text_content())
 
     def test_stated_valuation_keeps_field_family_and_does_not_take_over_research(self):
         from researchhelper.draft_sources import acquisition_coverage, stated_latest_requests, stated_window_requests
@@ -2171,14 +2240,19 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                 self.assertTrue(detail.xpath('.//*[local-name()="math"]'))
                 rows = detail.xpath('.//tr[@data-observation-id]')
                 self.assertEqual([row.get('data-observation-id') for row in rows], item['data_refs'])
+                self.assertEqual(detail.text_content().count('未披露金额单位'), 1)
                 for row, ref in zip(rows, item['data_refs']):
-                    code, _, period_label, value, unit = row.xpath('./td/text()')
+                    code, _, period_label, value = row.xpath('./td/text()')
                     fact = facts[ref]
-                    self.assertEqual((code, float(value), unit), ('002594.SZ', fact['value'], fact['unit']))
+                    self.assertEqual((code, float(value), row.get('data-raw-unit')),
+                                     ('002594.SZ', fact['value'], fact['unit']))
                     self.assertIn(fact['period'], period_label.replace('-', ''))
             risk = tree.get_element_by_id('risk').text_content()
-            self.assertRegex(risk, r'若(?:报表披露口径不同|计量单位不一致)，同比(?:和比率|增速)(?:需重新计算|须统一口径后重算)。')
-            if profile == 'detailed':
+            if profile == 'standard':
+                self.assertRegex(risk, r'若(?:报表披露口径不同|计量单位不一致)，同比(?:和比率|增速)(?:需重新计算|须统一口径后重算)。')
+            else:
+                self.assertEqual(risk.count('跨期比较以单位一致为前提。'), 1)
+                self.assertNotIn('尚未核实', risk)
                 detail = tree.xpath('//main//*[@data-calculation-ref]')
                 self.assertEqual({node.get('data-calculation-ref') for node in detail}, set(calculations))
                 for node in detail:

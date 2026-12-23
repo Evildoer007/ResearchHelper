@@ -5,6 +5,7 @@ from pathlib import Path
 import time
 import sys
 
+from lxml import html as dom
 from pypdf import PdfReader
 ROOT=Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
@@ -85,7 +86,7 @@ def run():
     contents = [page.get_contents().get_data() for page in reader.pages]
     assert len(reader.pages) >= 2 and all(len(value) > 100 for value in contents), "Blank print output"
     text = "".join(page.extract_text() for page in reader.pages)
-    assert "8.6364" in text, "Frozen research figure missing from native PDF"
+    assert "8.64" in text, "Readable valuation missing from native PDF"
     record["pdf"] = {"path": str(pdf), "pages": len(reader.pages), "sha256": hashlib.sha256(pdf.read_bytes()).hexdigest()}
     native.control("closeWindow", index=native.find("研究报告", "AXWindow")["index"])
     assert not any(node["role"] == "AXWindow" and node["title"] == "研究报告" for node in native.nodes())
@@ -96,7 +97,9 @@ def run():
     native.press("保存HTML", "AXButton")
     html = native.OUT / ("native-port-" + suffix + ".html")
     save_panel(html)
-    assert "8.6364" in html.read_text()
+    page = dom.document_fromstring(html.read_bytes())
+    assert "基准现值8.64元/股" in page.xpath("//main")[0].text_content()
+    assert '8.636363636363635' in page.get_element_by_id('rh_calc_1').xpath('.//@data-raw-value')
     record["html"] = {"path": str(html), "sha256": hashlib.sha256(html.read_bytes()).hexdigest()}
     record["checks"].append("NSSavePanel实际保存完整HTML至已解析的本项目路径")
     native.press("ResChat")

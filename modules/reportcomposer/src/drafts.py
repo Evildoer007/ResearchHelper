@@ -174,10 +174,12 @@ def _market_point_gap(task, gap, *, nav=False):
             return f'{day}港交所按交易安排休市，{code}当日无收盘价。'
         if not hk_close_available_at_cutoff(task, day):
             return f'{code}在研究截止时点尚无{day}已确认的收盘价。'
-    if day > daily_market_as_of(task):
-        return f'{code}的指定日期{day}晚于本报告的日频数据截止日，{label}暂缺。'
     if gap.get('no_sessions'):
         return f'{day}交易所休市，{code}当天无{label}。'
+    if gap.get('pending_close'):
+        return f'{code}在研究截止时点尚无{day}已确认的{label}。'
+    if day > daily_market_as_of(task):
+        return f'{code}的指定日期{day}晚于本报告的日频数据截止日，{label}暂缺。'
     if gap.get('unit_conflict'):
         return f'{code}在{day}的{label}单位口径不一致，待核对。'
     if gap.get('conflicting'):
@@ -283,10 +285,44 @@ def _retained_report_title(task, observations, original_excerpts):
             or heading(subject + '披露原文核对') or '公开原文核对')
 
 
+def _latest_reading_rows(scope, facts_by_id):
+    refs = scope['current_observation_refs']
+    return [facts_by_id[refs[code]] for code in scope['as_of_by_code'] if refs.get(code) in facts_by_id]
+
+
+def _latest_reading_prose(readings):
+    """Share a date and subject only when the attribution is also the same."""
+    from .publication_content import observation_presentation
+
+    grouped = defaultdict(list)
+    for row, announced in readings:
+        reading = observation_presentation(row, exact_index_points=True)
+        grouped[reading['period'], row['code'], announced].append((row, reading))
+    text, links = '', []
+    for (period, code, announced), items in grouped.items():
+        if announced:
+            text += f'上交所{announced}申赎清单载明，{code}在{period}的'
+        else:
+            text += f'{period}，{code}'
+            if re.match(r'[A-Za-z]', items[0][0]['label']):
+                text += '的'
+        for index, (row, reading) in enumerate(items):
+            if index:
+                text += '，'
+            unit, amount = reading['unit'], reading['value']
+            text += row['label'] + ('为人民币' if unit == '人民币元' else '为')
+            suffix = '，单位待核对' if unit == '未确认' else '元' if unit == '人民币元' else unit
+            start = len(text)
+            links.append(dict(kind='observed_readout', start=start, end=start+len(amount), original=amount,
+                              data_refs=[row['id']], calculation_refs=[], row_hash=fingerprint(row)))
+            text += amount + suffix
+        text += '。'
+    return text, links
+
+
 def _latest_readout(scope, facts):
     """State only the current request's readings in the client conclusion."""
     from .market_series import NAV_INDICATOR, SERIES_LABELS
-    from .publication_content import observation_presentation
 
     codes = list(scope['as_of_by_code'])
     compared = len(codes) > 1
@@ -297,33 +333,14 @@ def _latest_readout(scope, facts):
         return label + '核对', stated_latest_subject_prompt(scope), 'fact', []
     subject = scope.get('name') or (codes[0] if len(codes) == 1 else '')
     title = subject + label + ('对照' if compared else '核对')
-    by_id = {row['id']: row for row in facts}
-    refs = scope['current_observation_refs']
-    rows = [by_id[refs[code]] for code in codes if refs.get(code) in by_id]
-    sentences, links = [], []
-    offset = 0
+    rows = _latest_reading_rows(scope, {row['id']: row for row in facts})
+    announcements = scope.get('official_announcements', {})
+    prose, links = _latest_reading_prose((row, announcements.get(row['code'])) for row in rows[:4])
+    sentences = [prose]
     unconfirmed = set(scope.get('unconfirmed_session_codes', ()))
-    for row in rows[:4]:
-        reading = observation_presentation(row, exact_index_points=True)
-        unit = reading['unit']
-        amount = reading['value']
-        announced = scope.get('official_announcements', {}).get(row['code'])
-        if announced:
-            lead = f'上交所{announced}申赎清单载明，{row["code"]}在{reading["period"]}的{row["label"]}为'
-        else:
-            lead = f'{reading["period"]}，{row["code"]}{row["label"]}为'
-        if unit == '人民币元':
-            lead += '人民币'
-        suffix = '，单位待核对' if unit == '未确认' else '元' if unit == '人民币元' else unit
-        start = offset + len(lead)
-        links.append(dict(kind='observed_readout', start=start, end=start+len(amount), original=amount,
-                          data_refs=[row['id']], calculation_refs=[], row_hash=fingerprint(row)))
-        sentence = lead + amount + suffix + '。'
-        sentences.append(sentence)
-        offset += len(sentence)
     if len(rows) > 4:
         sentences.append('其他标的见数据表。')
-    if not rows and not scope.get('suppress_missing_summary'):
+    if not rows:
         if scope.get('local_sources_only'):
             from .draft_sources import stated_latest_notes
 
@@ -728,6 +745,12 @@ def normalize_report(value, task, facts, *, retained_data_only=False, original_e
     direct_finance = direct_financial_scope(task) if data_readout else None
     compound = direct_compound_scope(task) if data_readout and direct_finance is None else None
     compound_finance = compound['financial'] if compound else None
+    from .annual_cash_flow import COMPOUND_VERSION, POLICY as ANNUAL_CASH_POLICY, study_scope as annual_cash_scope
+
+    annual_market = compound.get('annual_cash') if compound else None
+    if (not annual_market and data_readout and task.get(ANNUAL_CASH_POLICY) == COMPOUND_VERSION
+            and (scope := annual_cash_scope(task)) and not scope['whole_question']):
+        annual_market = scope
     directory_reports = []
     if compound and compound['directories']:
         from .draft_readout import filing_directory_report
@@ -907,25 +930,36 @@ def normalize_report(value, task, facts, *, retained_data_only=False, original_e
     weight_sheets = stated_weight_sheets(task)
     compound_sections = []
     compound_point_refs = set()
-    if compound:
+    market_rows = []
+    market_calculations = set()
+    if compound or annual_market:
+        from .market_calendar import stated_market_calculations, stated_market_points
         from .market_series import NAV_INDICATOR
         from .subject_scope import subject_key
 
-        financial_rows = direct_financial_observations(task, owned_observations, compound_finance) if compound_finance else []
-        admitted_points = compound['points'] - point_gaps
+        points = (compound['points'] if compound else
+                  {(code, day.isoformat(), field) for code, day, field, _ in stated_market_points(task)})
+        market_calculations = (compound.get('market_calculations', set()) if compound else
+            {(code, start.isoformat(), end.isoformat(), measure)
+             for code, start, end, measure, _ in stated_market_calculations(task)})
+        admitted_points = points - point_gaps
         compound_point_refs = {row['id'] for row in owned_observations if (
             subject_key(row['code']).upper(), row['period'],
             'unit_nav' if row['field'] == NAV_INDICATOR else row['field']) in admitted_points}
         latest_refs = {ref for item in mixed_latest for ref in item['current_observation_refs'].values()}
         market_refs = compound_point_refs | latest_refs
         market_rows = [row for row in owned_observations if row['id'] in market_refs]
+    if compound:
+        from .stock_quality import CELL_KIND
+
+        financial_rows = direct_financial_observations(task, owned_observations, compound_finance) if compound_finance else []
+        stock_rows = [row for row in owned_observations if annual_market and row.get('locator', {}).get('kind') == CELL_KIND]
         weight_rows = [row for row in owned_observations if row['field'] == 'weight'] if compound.get('weights') else []
         economic_source_ids = {row['id'] for row in task.get('source_records', [])
                                if (row.get('source'), row.get('operation')) == ('ifind', 'edb_service')}
         economic_rows = ([row for row in owned_observations if row['artifact_id'] in economic_source_ids]
                          if compound.get('economics') else [])
-        owned_observations = financial_rows + market_rows + economic_rows + weight_rows
-        market_calculations = compound.get('market_calculations', set())
+        owned_observations = stock_rows + financial_rows + market_rows + economic_rows + weight_rows
         for title, rows, requested in (('财务数据', financial_rows, set()),
                                        ('行情数据', market_rows, market_calculations),
                                        ('宏观数据', economic_rows, set())):
@@ -940,6 +974,8 @@ def normalize_report(value, task, facts, *, retained_data_only=False, original_e
                           and _market_calculation_scope(calc) in requested):
                         comparisons.append(ident)
                 section, = _direct_outline(organization, [row['id'] for row in rows], comparisons, concise=True)
+                if annual_market and rows is market_rows:
+                    section['display_heading'] = title
                 compound_sections.append(dict(section, title=title))
         seen_weight_sections = set()
         for sheet in weight_sheets:
@@ -959,6 +995,13 @@ def normalize_report(value, task, facts, *, retained_data_only=False, original_e
             compound_sections.append(dict(section, title=title))
     elif direct_finance:
         owned_observations = direct_financial_observations(task, owned_observations, direct_finance)
+    elif annual_market and market_rows:
+        refs = [row['id'] for row in market_rows if row['value'] is not None]
+        comparisons = [ident for ident, calc in calculations.items() if _market_calculation_scope(calc) in market_calculations
+                       and set(calc['data_refs']) <= fact_ids and not set(calc['data_refs']).isdisjoint(refs)]
+        if refs:
+            section, = _direct_outline('fact', refs, comparisons, concise=True)
+            compound_sections.append(dict(section, title='行情数据', display_heading='行情数据'))
     retained_observations = owned_observations
     if mixed_latest:
         from .market_series import NAV_INDICATOR
@@ -976,9 +1019,9 @@ def normalize_report(value, task, facts, *, retained_data_only=False, original_e
         item.get('id') in excerpt_refs and item.get('source') == '用户提供材料' for item in task.get('materials', []))
     data_outline = not logics and usable_observations
     submitted_conclusion = text(value.get('conclusion'))
-    from .draft_readout import (etf_product_readout, fomc_readout, index_weight_readout, industry_collection_readout,
+    from .draft_readout import (annual_valuation_readout, etf_product_readout, fomc_readout, index_weight_readout, industry_collection_readout,
                                 market_query_readout, peer_financial_readout, policy_transmission_sections, retained_argument_sections,
-                                retained_readout, segment_attribution_readout, valuation_research_readout)
+                                retained_readout, segment_attribution_readout, stock_window_readout, valuation_research_readout)
     from .provenance import collection_coverage
     collections = collection_coverage(task)
     raw_sources = {item['reference']['artifact_id'] for item in collections}
@@ -1022,6 +1065,10 @@ def normalize_report(value, task, facts, *, retained_data_only=False, original_e
         admitted = {row['id'] for row in analytical_observations}
         valuation_rows = [*analytical_observations, *(row for row in owned_observations if row['id'] in scenario_refs-admitted)]
         valuation_readout = valuation_research_readout(task, valuation_rows, calculations.values())
+        observed_comparison = valuation_readout
+    if observed_comparison is None and data_outline and not submitted_conclusion:
+        valuation_readout = (stock_window_readout(task, analytical_observations, calculations.values())
+                             or annual_valuation_readout(task, analytical_observations, calculations.values()))
         observed_comparison = valuation_readout
     collection = (industry_collection_readout(collections)
                   if collections and not logics and not submitted_conclusion and not observed_comparison else None)
@@ -1067,6 +1114,14 @@ def normalize_report(value, task, facts, *, retained_data_only=False, original_e
         retained_links = observed_comparison.get('links', [])
         if not observed_comparison.get('workpaper_only_gaps'):
             notes_for_readout.extend(observed_comparison.get('gaps', ()))
+    if annual_market and observed_comparison and not submitted_conclusion and compound_point_refs:
+        dated_rows = [row for row in market_rows if row['id'] in compound_point_refs]
+        dated_changes = [calc for calc in calculations.values() if _market_calculation_scope(calc) in market_calculations]
+        _, readings, links = retained_readout(task, dated_rows, dated_changes,
+            nav_readings=checked.get('nav_point_readings', ()), index_names=index_names)
+        offset = len(retained_conclusion)
+        retained_links.extend(dict(link, start=link['start']+offset, end=link['end']+offset) for link in links)
+        retained_conclusion += readings
     if readout and (event or collection) and not submitted_conclusion:
         retained_conclusion, retained_links = readout[1], readout[3]
     if event:
@@ -1117,19 +1172,21 @@ def normalize_report(value, task, facts, *, retained_data_only=False, original_e
     if mixed_latest and not submitted_conclusion and not valuation_readout:
         cited_points = {ref for link in retained_links if not link.get('calculation_refs')
                         for ref in link['data_refs'] if ref in compound_point_refs}
+        latest_facts = {row['id']: row for row in owned_observations if row['id'] not in cited_points}
+        readings = []
+        truncated = False
         for scope in mixed_latest:
-            reading_scope = dict(scope, missing_codes=[], unconfirmed_session_codes=[], suppress_missing_summary=True)
-            if cited_points:
-                reading_scope['current_observation_refs'] = {
-                    code: ref for code, ref in scope['current_observation_refs'].items() if ref not in cited_points}
-            _, reading, _, reading_links = _latest_readout(reading_scope, owned_observations)
-            if not reading_links:
-                continue
+            rows = _latest_reading_rows(scope, latest_facts)
+            announcements = scope.get('official_announcements', {})
+            readings.extend((row, announcements.get(row['code'])) for row in rows[:4])
+            truncated |= len(rows) > 4
+        reading, reading_links = _latest_reading_prose(readings)
+        if reading_links:
             if retained_conclusion and not retained_conclusion.endswith(('。', '！', '？', '\n')):
                 retained_conclusion += '。'
             offset = len(retained_conclusion)
             retained_links.extend(dict(item, start=item['start']+offset, end=item['end']+offset) for item in reading_links)
-            retained_conclusion += reading
+            retained_conclusion += reading + ('其他标的见数据表。' if truncated else '')
     observed_sections = []
     pending_judgment = False
     pending_mechanism = False
@@ -1159,7 +1216,8 @@ def normalize_report(value, task, facts, *, retained_data_only=False, original_e
                 organization = observed_comparison.get('organization') or organization or 'research'
             else:
                 organization = 'research'
-            logics = observed_sections = observed_comparison['sections']
+            logics = observed_sections = (observed_comparison['sections']+compound_sections if annual_market
+                                         else observed_comparison['sections'])
         elif event and policy_research:
             organization = 'mechanism'
             logics = policy_transmission_sections(task, event, analytical_observations, calculations.values())
@@ -1245,6 +1303,13 @@ def normalize_report(value, task, facts, *, retained_data_only=False, original_e
     risks = [text(item) for item in risks if text(item)] if isinstance(risks, list) else []
     if observed_comparison:
         risks.extend(observed_comparison.get('risks', ()))
+    if policy_basis:
+        from .draft_readout import event_observation_limits
+
+        event_risks, event_notes = event_observation_limits(task, analytical_observations, calculations.values())
+        risks.extend(event_risks)
+        if event_notes and logics:
+            logics[0].setdefault('workpaper_notes', []).extend(event_notes)
     retained_subject = ''
     if (pending_judgment or pending_mechanism) and not task.get('objects'):
         from .evidence import declared_security_codes
@@ -1253,7 +1318,12 @@ def normalize_report(value, task, facts, *, retained_data_only=False, original_e
         if len(codes) == 1:
             retained_subject = codes[0] + ('影响分析' if pending_mechanism else '研究')
     compound_title = ''
-    if compound:
+    if annual_market and (compound or market_rows):
+        issuer = next((row['object_label'] for row in owned_observations
+                       if row['code'] == annual_market['code'] and row.get('source_operation') == 'release_original'
+                       and row.get('object_label')), annual_market['code'])
+        compound_title = f'{issuer}{annual_market["year"]}年财务归因与行情核对'
+    elif compound:
         if compound_finance or directory_reports or compound.get('weights') or compound.get('economics'):
             from .evidence import declared_security_codes
 
@@ -1597,9 +1667,10 @@ def compose(task):
         content['draft_quote_scope_version'] = task['draft_quote_scope_version']
     from .hkex_schedule import POLICY as HKEX_SCHEDULE_POLICY
     from .mainland_schedule import POLICY as MAINLAND_SCHEDULE_POLICY
-    from .mainland_quotes import WINDOW_POLICY as MAINLAND_CLOSE_WINDOW_POLICY
+    from .mainland_quotes import (DATED_POLICY as MAINLAND_DATED_CLOSE_POLICY,
+                                  WINDOW_POLICY as MAINLAND_CLOSE_WINDOW_POLICY)
 
-    for policy in (HKEX_SCHEDULE_POLICY, MAINLAND_SCHEDULE_POLICY, MAINLAND_CLOSE_WINDOW_POLICY):
+    for policy in (HKEX_SCHEDULE_POLICY, MAINLAND_SCHEDULE_POLICY, MAINLAND_CLOSE_WINDOW_POLICY, MAINLAND_DATED_CLOSE_POLICY):
         if policy in task:
             content[policy] = task[policy]
     if 'draft_historical_daily_version' in task:
@@ -1622,9 +1693,10 @@ def compose(task):
         content[QUESTION_ARGUMENT_POLICY] = task[QUESTION_ARGUMENT_POLICY]
     from .intraday_quotes import POLICY as INTRADAY_POLICY
     from .market_calendar import (CLOSE_ANSWER_POLICY, LATEST_SESSION_CALCULATION_POLICY, LIQUIDITY_POLICY, POLICY as CALENDAR_POLICY,
-                                  QUOTE_ENDPOINT_POLICY, freeze_calendar_replay, market_date_reference,
+                                  MARKET_BRIEF_POLICY, QUOTE_ENDPOINT_POLICY, STOCK_ACTIVITY_POLICY, TRAILING_MARKET_POLICY,
+                                  freeze_calendar_replay, market_date_reference,
                                   quote_interval_enabled, stated_latest_session_calculation, stated_quote_enabled)
-    from .market_series import BATCH_POLICY, NAV_INTERVAL_POLICY, NAV_SOURCE_POLICY, STATED_LATEST_POLICY
+    from .market_series import BATCH_POLICY, DRAFT_SERIES_WINDOW_POLICY, NAV_INTERVAL_POLICY, NAV_SOURCE_POLICY, STATED_LATEST_POLICY
     from .economic_sources import CATALOGUE_READOUT_POLICY, DRAFT_PERIOD_POLICY, economic_period_scope
     from .index_sources import DRAFT_WEIGHT_POLICY, PROFILE_POLICY, weight_readout_enabled
     if weight_readout_enabled(task):
@@ -1640,12 +1712,20 @@ def compose(task):
         content['economic_discovery_version'] = task['economic_discovery_version']
         content['draft_acquisition_coverage'] = economic_scope
     from .hkex_quotes import WINDOW_POLICY as HK_CLOSE_WINDOW_POLICY
+    from .financial_sources import STATED_FINANCIAL_POLICY, STATED_FINANCIAL_VERSION
+    if task.get(STATED_FINANCIAL_POLICY) == STATED_FINANCIAL_VERSION:
+        content[STATED_FINANCIAL_POLICY] = STATED_FINANCIAL_VERSION
     for policy in (QUOTE_ENDPOINT_POLICY, CLOSE_ANSWER_POLICY, CATALOGUE_READOUT_POLICY, INTRADAY_POLICY, LIQUIDITY_POLICY,
-                   HK_CLOSE_WINDOW_POLICY):
+                   HK_CLOSE_WINDOW_POLICY, TRAILING_MARKET_POLICY, STOCK_ACTIVITY_POLICY, DRAFT_SERIES_WINDOW_POLICY,
+                   MARKET_BRIEF_POLICY):
         if policy in task:
             content[policy] = task[policy]
     if (referenced_window := market_date_reference(task)) is not None:
         content['market_date_reference'] = copy.deepcopy(referenced_window)
+    from .stock_names import freeze_lookup
+
+    if name_lookup := freeze_lookup(task):
+        content['market_name_replay'] = name_lookup
     if NAV_INTERVAL_POLICY in task:
         content[NAV_INTERVAL_POLICY] = task[NAV_INTERVAL_POLICY]
         if BATCH_POLICY in task:
@@ -1653,22 +1733,39 @@ def compose(task):
     if NAV_SOURCE_POLICY in task:
         content[NAV_SOURCE_POLICY] = task[NAV_SOURCE_POLICY]
     from .draft_analysis import (DAILY_NAV_PREMIUM_METHOD, PEER_NET_AFTER_GROSS, PEER_PROFIT_POLICY,
-                                 VALUATION_ATTRIBUTION, VALUATION_POSITION, VALUATION_SCENARIO)
-    from .market_series import VALUATION_ATTRIBUTION_POLICY, VALUATION_HISTORY_POLICY, valuation_history_scope
+                                 STOCK_BENCHMARK_SPREAD, VALUATION_ATTRIBUTION, VALUATION_POSITION, VALUATION_SCENARIO)
+    from .market_series import (VALUATION_ATTRIBUTION_POLICY, VALUATION_HISTORY_POLICY, VALUATION_HISTORY_VERSION,
+                                valuation_analysis_scope)
     kinds = {calc.get('comparison_kind') for calc in draft.get('calculations', ())}
     if any(calc['method'] == PEER_NET_AFTER_GROSS for calc in draft.get('calculations', ())):
         content[PEER_PROFIT_POLICY] = task[PEER_PROFIT_POLICY]
+    if STOCK_BENCHMARK_SPREAD in kinds:
+        from .evidence import current_query_reference, current_snapshot_reference
+        from .market_calendar import CALENDAR_EVENT_FIELDS
+        from .stock_quality import STRATEGY_POLICY
+
+        content[STRATEGY_POLICY] = task[STRATEGY_POLICY]
+        for policy in ('ifind_metadata_sources_version', 'economic_discovery_version'):
+            if policy in task:
+                content[policy] = task[policy]
+        readers = dict.fromkeys(('get_limit_policy', 'search_edb', 'edb_service'), current_query_reference)
+        readers['cmd_history_quotation'] = current_snapshot_reference
+        dispatches = task['ledger']['dispatches']
+        content['stock_benchmark_replay'] = dict(created_at=task['created_at'], events={
+            row['id']: {key: dispatches[row['acquisition']['dispatch_index']][key] for key in CALENDAR_EVENT_FIELDS}
+            for row in task['source_records'] if row.get('source') == 'ifind'
+            and row.get('operation') in readers and readers[row['operation']](task, row)})
     if kinds.intersection((VALUATION_POSITION, VALUATION_ATTRIBUTION, VALUATION_SCENARIO)):
         from .evidence import current_query_reference, current_snapshot_reference
         from .market_calendar import CALENDAR_EVENT_FIELDS
 
-        history_scope = valuation_history_scope(task)
+        history_scope = valuation_analysis_scope(task)
         dispatches = task['ledger']['dispatches']
         readers = {'date_sequence': current_query_reference}
         if VALUATION_ATTRIBUTION in kinds:
             readers['cmd_history_quotation'] = current_snapshot_reference
             content[VALUATION_ATTRIBUTION_POLICY] = task[VALUATION_ATTRIBUTION_POLICY]
-        if VALUATION_SCENARIO in kinds:
+        if VALUATION_SCENARIO in kinds or task.get(VALUATION_HISTORY_POLICY) == VALUATION_HISTORY_VERSION:
             content[VALUATION_HISTORY_POLICY] = task[VALUATION_HISTORY_POLICY]
         content['valuation_history_replay'] = dict(scope=history_scope, created_at=task['created_at'], events={
             row['id']: {key: dispatches[row['acquisition']['dispatch_index']][key] for key in CALENDAR_EVENT_FIELDS}
@@ -1742,6 +1839,10 @@ def compose(task):
 
     if STOCK_QUALITY_POLICY in task and any(row.get('locator', {}).get('kind') == STOCK_QUALITY_CELL for row in draft['facts']):
         content[STOCK_QUALITY_POLICY] = task[STOCK_QUALITY_POLICY]
+        from .annual_cash_flow import POLICY as ANNUAL_CASH_POLICY, SUPPORTED_VERSIONS
+
+        if task.get(ANNUAL_CASH_POLICY) in SUPPORTED_VERSIONS:
+            content[ANNUAL_CASH_POLICY] = task[ANNUAL_CASH_POLICY]
         if task.get(STOCK_STRATEGY_POLICY) == 1:
             content[STOCK_STRATEGY_POLICY] = 1
         if task.get(OPEN_COMPANY_POLICY) == COMPANY_SCOPE_VERSION:
@@ -1760,10 +1861,10 @@ def compose(task):
         if dispatch := freeze_catalogue_root_dispatch(task):
             content['monthly_catalogue_dispatch'] = dispatch
     latest_session_scope = stated_latest_session_calculation(task, for_report=True)
-    from .hkex_quotes import OPERATION as HKEX_CLOSE, latest_close_scope
+    from .hkex_quotes import OPERATION as HKEX_CLOSE, latest_close_scopes
 
     latest_hkex = (any(row.get('source_operation') == HKEX_CLOSE for row in draft['facts'])
-                   and latest_close_scope(task))
+                   and latest_close_scopes(task))
     if (latest_session_scope or latest_hkex or task.get(QUOTE_ENDPOINT_POLICY) == 1 or quote_interval_enabled(task)
             or any(row.get('session_basis', {}).get('kind') == 'exchange_calendar'
                    for row in draft.get('calculations', []))):
@@ -1773,6 +1874,10 @@ def compose(task):
             if latest_session_scope:
                 content[CALENDAR_POLICY] = task[CALENDAR_POLICY]
                 content[LATEST_SESSION_CALCULATION_POLICY] = task[LATEST_SESSION_CALCULATION_POLICY]
+    from .sse_financial_overview import freeze_replay as freeze_sse_financial_replay
+
+    if replay := freeze_sse_financial_replay(task):
+        content['sse_financial_replay'] = replay
     content['content_hash'] = fingerprint(content)
     return content
 
@@ -1943,11 +2048,12 @@ def _retail_original_urls(content, facts):
     return originals
 
 
-def render_with_note_reader(content, resources, visual_profile=None, report_profile='standard', *, figure_plan=None):
+def render_with_note_reader(content, resources, visual_profile=None, report_profile='standard', *,
+                            figure_plan=None, project_workpaper=False):
     """Use the existing client-paper style; workpaper diagnostics stay outside."""
     from .market_calendar import DAILY_CLOSE_RETURN_VERSIONS, QUOTE_ENDPOINT_POLICY
     from .reports import check_content, research_date_label, READER_VERSION
-    from .visual import inspection_link, inspection_surface, knowledge_sources, INSPECTION_SCRIPT
+    from .visual import inspection_link, inspection_surface, knowledge_sources, report_status_markup, INSPECTION_SCRIPT
     check_content(content)
     draft = content['draft']
     paper_title = draft['title']
@@ -1963,11 +2069,17 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
     visible_facts = [row for row in facts if not row.get('previous_close_for')] if scoped_points else facts
     source_labels = publication_source_labels(content)
     internal = report_profile == 'detailed'
-    from .event_market import asks_first_event_session, event_reading_enabled
+    from .event_market import PUBLISHED_EVENT_SESSIONS_VERSION, READING_POLICY, asks_first_event_session, event_reading_enabled
     from .tinyshare_sources import analysis_field
+    from .treasury_rates import FIELD as TREASURY_YIELD
 
+    event_fields = {'close'}
+    compact_event_evidence = (event_reading_enabled(content)
+                              and content[READING_POLICY] >= PUBLISHED_EVENT_SESSIONS_VERSION)
+    if compact_event_evidence:
+        event_fields.add(TREASURY_YIELD)
     event_endpoint_report = (event_reading_enabled(content) and asks_first_event_session(content) and facts
-                             and all(analysis_field(row) == 'close' for row in facts)
+                             and all(analysis_field(row) in event_fields for row in facts)
                              and any(row.get('comparison_kind') == 'event_close_return'
                                      for row in draft.get('calculations', [])))
     from .draft_sources import (CLIENT_COPY_MARKET_LEVEL_VERSION, CLIENT_COPY_POLICY,
@@ -1975,6 +2087,7 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
     from .draft_numeric_review import RATE_CALCULATION_METHODS
     from .publication_content import (calculation_result_reading, client_research_text, compact_quantity_review,
                                       detailed_observation_reading, internal_risk_notes, observation_presentation,
+                                      observation_value,
                                       quantity_review_fragments,
                                       reconcile_evidence_limits, reconcile_policy_prose, reconcile_treasury_curve_conditions,
                                       verified_observation_scopes)
@@ -1984,7 +2097,7 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
     protect_amounts = not internal and client_protect_amounts
     client_editorial = draft_editorial_enabled(content)
     editorial = not internal and client_editorial
-    from .draft_visuals import (UNKNOWN_FINANCIAL_UNITS, financial_peer_tables, logic_figure_plan,
+    from .draft_visuals import (UNKNOWN_FINANCIAL_UNITS, cash_price_reading, financial_peer_tables, logic_figure_plan,
                                _calculation_dependencies, _observed_series_rows, _market_row_key,
                                _observed_financial_rows, _financial_row_key)
     from .visual_selection import ledger_html
@@ -2044,10 +2157,13 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
     from .stock_quality import CELL_KIND as STOCK_QUALITY_CELL_KIND, frozen_locations as frozen_stock_locations
 
     stock_locations = frozen_stock_locations(content, facts) if internal else {}
-    from .publication_content import READER_FORMAT_VERSION
+    from .publication_content import READER_FORMAT_VERSION, RATIO_COMPARISON_VERSION, adaptive_tables_enabled
     format_version = draft.get('reader_format_version')
-    readable_format = type(format_version) is int and format_version == READER_FORMAT_VERSION
+    readable_format = type(format_version) is int and 1 <= format_version <= READER_FORMAT_VERSION
+    compare_ratios = not internal and readable_format and format_version >= RATIO_COMPARISON_VERSION
+    adaptive_workpaper = internal and adaptive_tables_enabled(draft)
     factual_report = draft.get('organization') in ('fact', 'comparison')
+    factual_outline = factual_report and draft.get('origin') == 'data_outline'
 
     def presented_observation(row):
         return observation_presentation(row, exact_index_points=factual_report)
@@ -2202,6 +2318,22 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                     return None
                 return dict(title=calc['label']+'的计算依据', data_refs=refs, calculation_refs=calc_refs,
                             comparison_roles=dict(zip(refs, EVENT_SPREAD_INPUTS, strict=True)), period_heading='日期')
+            if link.get('kind') == 'stock_benchmark':
+                from .draft_analysis import EVENT_SPREAD_INPUTS, STOCK_BENCHMARK_SPREAD
+
+                if (not calc or calc['data_refs'] != refs
+                        or fingerprint({key: value for key, value in calc.items() if key != 'rows'})
+                        != link.get('calculation_hash') or not all(original_series_value(row) for row in calc['rows'])):
+                    return None
+                if (calc.get('comparison_kind') == STOCK_BENCHMARK_SPREAD
+                        and calc['method'] == 'raw_percentage_points_v1' and len(refs) == len(EVENT_SPREAD_INPUTS)):
+                    roles = EVENT_SPREAD_INPUTS
+                elif calc['method'] == 'raw_change_v1' and len(refs) == 2:
+                    roles = EVENT_SPREAD_INPUTS[2:]
+                else:
+                    return None
+                return dict(title=calc['label']+'的计算依据', data_refs=refs, calculation_refs=calc_refs,
+                            comparison_roles=dict(zip(refs, roles, strict=True)), period_heading='日期')
             if link.get('kind') == 'calculation_result':
                 if (not calc or calc.get('conditional_equal_scale') or calc['data_refs'] != refs
                         or calculation_result_reading(calc) != link['original']
@@ -2332,7 +2464,10 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                 # Older frozen reports carry the compact reading. The same
                 # raw cell must support either representation before linking.
                 exact = observation_presentation(row, exact_index_points=True)['value']
-                if link.get('original') not in (exact, observation_presentation(row)['value']):
+                readings = {exact, observation_presentation(row)['value']}
+                if cash_price_reading(row) is not None:
+                    readings.add(observation_value(row))
+                if link.get('original') not in readings:
                     return None
                 if original_series_value(row):
                     return dict(title=row['label']+'原始读数', data_refs=refs)
@@ -2368,6 +2503,10 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                 label = link['original']
                 if factual_report and link.get('kind') == 'observed_readout':
                     label = presented_observation(facts_by_id[link['data_refs'][0]])['value']
+                if link.get('kind') == 'market_level':
+                    row = facts_by_id[link['data_refs'][0]]
+                    if label.replace(',', '') == observation_value(row).replace(',', ''):
+                        label = cash_price_reading(row) or label
                 retained.append(dict(link, label=label, basis=basis))
         return retained
 
@@ -2380,6 +2519,7 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
             existing = conclusion_binding.get('links') if conclusion_binding and conclusion_binding.get('text_hash') == text_hash else []
             conclusion_binding = dict(text_hash=text_hash, links=[*(existing if isinstance(existing, list) else ()), *additional])
     conclusion_links = verified_prose_links(draft['conclusion'], conclusion_binding)
+    summary_calculations = {ref for link in conclusion_links for ref in link['basis'].get('calculation_refs', ())}
     policy_dates = {}
     policy_scope = content.get('fomc_treasury_scope')
     policy_confirmed = False
@@ -2597,7 +2737,7 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
     scope_labels=financial_scope_labels(content,facts)
     def scoped_label(row):return row['label']+('，'+scope_labels[row['id']] if row['id'] in scope_labels else '')
 
-    def observation_reading(rows, target):
+    def observation_reading(rows, target, *, exact_inputs=False):
         from .publication_content import reader_period_label, observation_value
 
         parts = []
@@ -2607,7 +2747,7 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                                unit=observation_unit(row)))
             unconfirmed_amount = (analysis_field(row) in FINANCIAL
                                   and observation_unit(row) in UNKNOWN_FINANCIAL_UNITS)
-            if internal:
+            if internal and not exact_inputs:
                 shown['value'], shown['unit'] = detailed_observation_reading(row)
             raw_reading = not internal and shown['unit'] in ('未确认', '原始单位待核对', '接口原值')
             subject = row.get('object_label') or row.get('code', '')
@@ -2618,7 +2758,7 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
             value = inspection_link(target, shown['value'], '查看' + row['label'] + '的原始数据',
                                     observation_ref=row['id'])
             lead, unit = '为', shown['unit']
-            if internal and not shown['unit']:
+            if internal and not shown['unit'] and not exact_inputs:
                 lead = '原始读数为'
             elif unconfirmed_amount:
                 lead, unit = '原值为', '（单位待核对）'
@@ -2626,7 +2766,8 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                 lead, unit = '原始读数为', ''
             parts.append('<span data-observation-id="' + escape(row['id']) + '">' + escape(label)
                          + lead + value + escape(unit) + '</span>')
-        return '<p class="measured-reading">' + '，'.join(parts) + '。</p>'
+        exact = ' data-exact-inputs=""' if exact_inputs else ''
+        return '<p class="measured-reading"' + exact + '>' + '，'.join(parts) + '。</p>'
 
     def observation_table(rows, target):
         # A measured value remains useful even when it cannot form a chart.
@@ -2690,29 +2831,45 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                 +'</tr></thead><tbody>'+''.join(lines)+'</tbody></table>'+note+'</div>')
 
     def basis_record(target, item, rows, records, knowledge_entries=None):
-        from .publication_content import observation_period_heading, reader_period_label, unit_basis_table
+        from .publication_content import (observation_period_heading, observation_raw_unit,
+                                          reader_period_label, unit_basis_table)
         comparison = item.get('comparison_roles')
         if comparison:
             order = list(comparison)
             rows = sorted(rows, key=lambda row: order.index(row['id']))
 
+        # The inspector shows the provider's original, not a normalized amount.
+        # Only collapse the unit column if every financial input lacks a scale.
+        unscaled = readable_format and bool(rows) and all(
+            analysis_field(row) in FINANCIAL and observation_raw_unit(row) in UNKNOWN_FINANCIAL_UNITS
+            for row in rows)
+
         def original_cells(row):
             period = row['period']
-            unit = observation_unit(row)
             cells = [row['code'], scoped_label(row), reader_period_label(period),
-                     '未返回' if row['value'] is None else row.get('raw_value', row['value']), unit]
+                     '未返回' if row['value'] is None else row.get('raw_value', row['value'])]
+            if not unscaled:
+                cells.append(observation_raw_unit(row))
             if row.get('qualifier') == 'lower_exclusive':
                 cells[3] = '超过' + str(cells[3])
             if comparison:
                 cells[2] = comparison[row['id']] + '，' + reader_period_label(period)
             return cells
 
-        cells = ''.join('<tr data-observation-id="'+escape(row['id'])+'"><td>' + '</td><td>'.join(escape(value) for value in
-            original_cells(row)) + '</td></tr>' for row in rows)
+        def evidence_row(row):
+            raw_unit = (' data-raw-unit="' + escape(observation_raw_unit(row)) + '"') if unscaled else ''
+            data = ''.join('<td>' + escape(value) + '</td>' for value in original_cells(row))
+            return '<tr data-observation-id="' + escape(row['id']) + '"' + raw_unit + '>' + data + '</tr>'
+
+        cells = ''.join(evidence_row(row) for row in rows)
         period_heading = item.get('period_heading', '报告期') if comparison else observation_period_heading(rows, '期间')
-        headings = '<th>标的</th><th>指标</th><th>' + escape(period_heading) + '</th><th>原值</th><th>单位</th>'
+        headings = '<th>标的</th><th>指标</th><th>' + escape(period_heading) + '</th><th>原值</th>'
+        if not unscaled:
+            headings += '<th>单位</th>'
         body = ('<div class="table-wrap" tabindex="0"><table><thead><tr>' + headings
             + '</tr></thead><tbody>' + cells + '</tbody></table></div>') if rows else ''
+        if unscaled:
+            body += '<p class="figure-source">原始记录未披露金额单位，表内读数未经换算。</p>'
         if comparison and rows:
             sources_by_label = {}
             for row in rows:
@@ -2733,7 +2890,8 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
             body += paragraph('反例与相反渠道：'+entry.get('counterexample',''))
             body += '<div class="figure-source">'+knowledge_sources(entry)+'</div>'
         from .draft_analysis import (EVENT_MARKET_SPREAD, formula_mathml, GROSS_BRIDGE_INPUTS, GROSS_BRIDGE_METHODS, METHODS,
-                                     PEER_NET_AFTER_GROSS, PEER_PROFIT_INPUTS, WEIGHT_TOTAL_METHOD)
+                                     ACTIVITY_CHANGE, PEER_NET_AFTER_GROSS, PEER_PROFIT_INPUTS,
+                                     PRICE_OCCUPANCY, PRICE_PERSISTENCE, WEIGHT_TOTAL_METHOD)
         calendar_dates = {}
         for calculation in draft.get('calculations',[]):
             if calculation['id'] not in item.get('calculation_refs',[]):continue
@@ -2743,7 +2901,7 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                 calculation['method'], labels=symbols, residual=residual, comparison_kind=calculation.get('comparison_kind'))
             if result := calculation_result_reading(calculation):
                 body += '<p>结果：' + escape(result) + '</p>'
-            if internal and not comparison and calculation['method'] != WEIGHT_TOTAL_METHOD:
+            if internal and not comparison and calculation['method'] not in (WEIGHT_TOTAL_METHOD, ACTIVITY_CHANGE, PRICE_PERSISTENCE, PRICE_OCCUPANCY):
                 input_names = {}
                 if calculation['method'] in GROSS_BRIDGE_METHODS:
                     input_names = dict(zip('abcd', GROSS_BRIDGE_INPUTS, strict=True))
@@ -2756,11 +2914,20 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
             body+=paragraph(calculation.get('condition') or METHODS[calculation['method']]['condition'])
             if internal and calculation.get('conditional_equal_scale'):
                 body+='<p>原始单位未明确，比较以各输入尺度一致为前提。</p>'
-            if calculation.get('comparison_kind') == 'previous_session':
-                for source_ref in calculation.get('session_basis', {}).get('source_refs', []):
+            if calculation.get('comparison_kind') in ('previous_session', 'event_close_return'):
+                proof = calculation.get('session_basis', {})
+                for source_ref in proof.get('source_refs', []):
                     calendar_dates.setdefault(source_ref, set()).update((calculation['window_start'], calculation['window_end']))
+                if proof.get('kind') == 'published_exchange_schedule':
+                    from .market_calendar import published_schedule_notices
+
+                    notices = published_schedule_notices(calculation['code'], calculation['window_start'], calculation['window_end'])
+                    if notices and proof.get('notices') == notices:
+                        body += '<p>' + '、'.join('<a href="' + html.escape(notice['url'], quote=True) + '">' +
+                                                escape(notice['title']) + '</a>' for notice in notices) + '</p>'
         # A document reference supplies attribution. Only bound excerpts
         # belong in the report, while the entire original stays in ResDesk.
+        providers = {}
         for record in records:
             name = source_labels.get(record.get('id'),source_label(record.get('source'))) or '留存资料'
             snapshot = record.get('snapshot', record)
@@ -2768,6 +2935,11 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
             if comparison and not material.get('parts') and record['id'] not in calendar_dates:
                 continue
             title, disclosure = disclosure_caption(record, material.get('name') or name)
+            if (readable_format and title == name and not disclosure and not material.get('parts')
+                    and not material.get('name') and record['id'] not in calendar_dates
+                    and record.get('source') in ('ifind', 'tinyshare', 'wind')):
+                providers[name] = None
+                continue
             body += '<h3>' + escape(title) + '</h3>'
             if disclosure:
                 body += '<p class="figure-source">' + escape(disclosure) + '</p>'
@@ -2806,6 +2978,7 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                             quotes.setdefault(proof['part'], dict())[proof['quote']] = None
                 for location in stock:
                     proofs = [location, location['statement_basis'], location['period_basis'], location['unit_basis'],
+                              *location['statement_basis'].get('references', ()),
                               *location['unit_basis'].get('references', ()), location.get('management_explanation')]
                     for proof in proofs:
                         if proof:
@@ -2813,6 +2986,8 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                 for locator, lines in quotes.items():
                     body += '<p class="figure-source">' + escape(locator) + '</p>'
                     body += ''.join(paragraph(line) for line in lines)
+        if providers:
+            body += '<p class="figure-source">来源：' + escape('、'.join(providers)) + '</p>'
         notes = [text for note in (*item.get('workpaper_notes', ()), *item.get('reference_notes', ()))
                  if (text := reading_without_risks(note)[0].strip())] if internal else []
         if notes:body+='<h3>判断边界</h3>'+''.join(paragraph(note) for note in notes)
@@ -2854,7 +3029,7 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
             title = title.replace('经营活动产生的现金流量净额', '经营现金流净额')
             if title.endswith('原值同比变化'):
                 title = title.removesuffix('原值同比变化') + '同比'
-        if client_financial and row['method'] == 'raw_multiple_v1':
+        if (client_financial or compare_ratios) and row['method'] == 'raw_multiple_v1':
             title = title.replace('经营现金流/报表净利润原值比', '经营现金流净额与净利润之比')
         if not internal:
             title = title.replace('收入成本原值差占比', '收入成本差占营业收入比重')
@@ -2865,7 +3040,38 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
         return title
 
     def calculation_table(results, target, conditional, scale_note):
-        from .publication_content import calculation_period
+        from .publication_content import calculation_period, financial_ratio_columns
+
+        def result_cell(row):
+            value = calculation_display(row)
+            refs = ' '.join(row['data_refs'])
+            title = calculation_title(row)
+            if compare_ratios and row['method'] in ('raw_margin_v1', 'raw_percent_v1', 'raw_multiple_v1'):
+                title = '，'.join(filter(None, (row.get('code'), calculation_period(row), visible_calculation_title(row))))
+            link = inspection_link(target, value, value + '，查看' + title + '的计算依据',
+                                   observation_ref=refs, described_by=scale_note if row['id'] in conditional else None)
+            attributes = (' data-calculation-ref="' + escape(row['id']) +
+                          '" data-calculation-inputs="' + escape(refs) + '"')
+            return attributes, link
+
+        # Keep each result linked to its own inputs even when two or more
+        # reporting dates share a row. A missing observation stays unpaired.
+        comparison = financial_ratio_columns(results) if compare_ratios else None
+        if comparison:
+            dates, groups = comparison
+            heading = ''.join('<th scope="col">' + escape(day) + '</th>' for day in dates)
+            body = []
+            for group in groups:
+                cells = []
+                for row in group:
+                    attributes, link = result_cell(row)
+                    cells.append('<td' + attributes + '>' + link + '</td>')
+                label = escape(visible_calculation_title(group[0]))
+                body.append('<tr><th scope="row">' + label + '</th>' + ''.join(cells) + '</tr>')
+            return ('<div class="report-data-scroll argument-calculations" tabindex="0" role="region" aria-label="财务指标对照">'
+                    '<table class="calculation-results-table statement-comparison"><thead><tr>'
+                    '<th scope="col">' + escape(results[0]['code']) + '</th>' + heading +
+                    '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>')
 
         codes = {row.get('code') or '' for row in results}
         periods = {calculation_period(row) for row in results}
@@ -2878,16 +3084,11 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
         headers = ['指标'] + (['标的'] if show_code else []) + (['期间'] if show_period else []) + ['结果']
         cells = []
         for row in results:
-            value = calculation_display(row)
-            refs = ' '.join(row['data_refs'])
-            limited = row['id'] in conditional
-            result = inspection_link(target, value, value + '，查看' + calculation_title(row) + '的计算依据',
-                                     observation_ref=refs, described_by=scale_note if limited else None)
+            attributes, result = result_cell(row)
             metric = '<th scope="row">' + escape(visible_calculation_title(row)) + '</th>'
             subject = '<td>' + escape(row.get('code') or '未标注') + '</td>' if show_code else ''
             period = '<td class="calculation-period">' + escape(calculation_period(row) or '未标注') + '</td>' if show_period else ''
-            cells.append('<tr data-calculation-ref="' + escape(row['id']) + '" data-calculation-inputs="' +
-                         escape(refs) + '">' + metric + subject + period + '<td>' + result + '</td></tr>')
+            cells.append('<tr' + attributes + '>' + metric + subject + period + '<td>' + result + '</td></tr>')
         return ('<div class="report-data-scroll argument-calculations" tabindex="0" role="region" aria-label="计算结果">'
                 '<table class="calculation-results-table">' + caption + '<thead><tr>' +
                 ''.join('<th scope="col">' + label + '</th>' for label in headers) +
@@ -2895,6 +3096,8 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
 
     def calculation_display(row):
         value, unit = row['display'], row['unit']
+        if row['method'] == 'raw_range_v1' and unit != '原始单位待核对':
+            return calculation_result_reading(row)
         if not internal and unit == '基点':
             return (value.rstrip('0').rstrip('.') if '.' in value else value) + '个基点'
         return value + ('' if unit == '原始单位待核对' else unit)
@@ -2957,6 +3160,20 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
         prefix = escape(common_period) + '，' if common_period and not client_financial else ''
         return prefix + '，'.join(parts) + '。'
 
+    def prior_session_reading(result, target, identify_subject):
+        from .mainland_quotes import window_close_unit
+
+        values = []
+        for row in result['rows']:
+            shown = presented_observation(row)
+            number = inspection_link(target, shown['value'], '查看'+shown['period']+'原始收盘读数',
+                                     observation_ref=row['id'])
+            unit = window_close_unit(row) or shown['unit']
+            values.append(escape(shown['period'])+'为'+number+escape(unit))
+        label = '收盘点位' if all(row.get('unit') == '点' for row in result['rows']) else '收盘价'
+        subject = escape(result['code']) if identify_subject else ''
+        return '<p class="measured-reading">'+subject+label+'，'+'，'.join(values)+'。</p>'
+
 
     summary_rows, _ = logic_basis(content, dict(data_refs=[row['id'] for row in facts]))
     period_scope=draft.get('financial_period_scope',{})
@@ -2997,15 +3214,25 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
     recent_notes = [text for note in recent_notes if isinstance(note, str)
                     and (text := reading_without_risks(note)[0].strip())]
     printed = visible_paragraphs(draft['conclusion'], *scope_notes, *recent_notes) if concise else set()
-    conclusion = public_prose(draft['conclusion'], summary_rows, conclusion_binding, section='summary')
+    summary_observations, summary_results = set(), set()
+    conclusion = public_prose(draft['conclusion'], summary_rows, conclusion_binding, section='summary',
+                              named_calculations=summary_results if factual_outline and not internal else None,
+                              named_observations=summary_observations if factual_outline and not internal else None)
     if not conclusion and draft['conclusion'].strip() and not compact_quantity_review(
             draft['conclusion'], reviewed=reviewed_fragments)[0].strip():
         conclusion = ['现有资料不足以支持本次量化判断。']
-    sections = ['<section id="summary"><h2>核心结论</h2>' + prose_markup(conclusion)
+    outline = draft.get('market_outline')
+    summary_heading = '研究范围' if outline else '核心结论'
+    sections = [f'<section id="summary"><h2>{summary_heading}</h2>' + prose_markup(conclusion)
         + ''.join('<p class="financial-period-scope" data-report-scope="financial-period">'+escape(note)+'</p>'
                   for note in scope_notes if isinstance(note,str) and note != draft['conclusion'])
         + ''.join('<p class="reader-basis" data-report-scope="latest-observation">'+escape(note)+'</p>'
                   for note in recent_notes if isinstance(note,str) and note != draft['conclusion'])+'</section>']
+    if outline:
+        methods = ''.join(paragraph(method) for method in outline['methods'])
+        if internal:
+            methods += paragraph(outline['detail'])
+        sections.append('<section id="analysis-plan"><h2>分析方法</h2>' + methods + '</section>')
     from .knowledge import GENERAL_DEFINITION_SCOPE, ResearchKnowledge, cited_definitions, draft_definitions_enabled
     if draft_definitions_enabled(content):
         knowledge = ResearchKnowledge()
@@ -3026,6 +3253,8 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
     theory_sources = []
     for index, item in enumerate(draft['logics'], 1):
         item = draft_logic_reading(item, draft.get('calculations', ()))
+        # Early quote-only reports have observations but no calculation field.
+        calculation_refs = item.get('calculation_refs', ())
         logic_id = 'logic-' + str(index)
         related = [spec for spec in chart_specs if spec.get('paper_logic') == logic_id]
         reused = [spec for spec in chart_specs if logic_id in spec.get('reused_by', ())]
@@ -3043,7 +3272,8 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                     or item.get('economic_readout') is True
                     or item.get('industry_chain_readout') is True or item.get('macro_demand_readout') is True
                     or item.get('lpr_readout') is True
-                    or item.get('stock_quality_readout') is True or item.get('valuation_research_readout') is True)
+                    or item.get('stock_quality_readout') is True or item.get('valuation_research_readout') is True
+                    or item.get('stock_window_readout') is True)
         peer_tables = ([] if has_peer_bridge and not internal else
                        financial_peer_tables(content, [row for row in basis_rows if row['id'] not in withheld_amounts]))
         peer_refs = {ref for table in peer_tables for ref in table['data_refs']}
@@ -3089,9 +3319,10 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                       for ref in spec.get('calculation_refs', [])}
         # Registered results still need a reading surface when the numbers
         # did not earn a plot. Detailed papers also keep the underlying methods.
-        unplotted = [dependencies[ref] for ref in dict.fromkeys(item.get('calculation_refs', []))
+        unplotted = [dependencies[ref] for ref in dict.fromkeys(calculation_refs)
                      if ref in dependencies and ref not in chart_refs and ref not in named_calculations
-                     and ref not in earlier_calculations]
+                     and ref not in earlier_calculations
+                     and (ref not in summary_results or dependencies[ref].get('comparison_kind') == 'previous_session')]
         numeric_figure = any(spec.get('coverage_kind') == 'numeric' for spec in figures)
         results = []
         if not internal and not narrated:
@@ -3119,9 +3350,14 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
         scale_note = 'risk' if conditional else ''
         calculation_markup = ''
         inline_amounts = bool(compact_amounts and displayed_results)
+        show_closing_pair = (factual_report and len(displayed_results) == 1
+                             and displayed_results[0].get('comparison_kind') == 'previous_session'
+                             and displayed_results[0]['id'] in summary_calculations)
         if displayed_results:
             identify_subject = len({row['code'] for row in basis_rows if row.get('code')}) > 1
-            if inline_amounts:
+            if show_closing_pair:
+                calculation_markup = prior_session_reading(displayed_results[0], target, identify_subject)
+            elif inline_amounts:
                 reading = calculation_reading(displayed_results, target, conditional, scale_note,
                                               compact=True, identify_subject=identify_subject)
                 if narrative:
@@ -3152,11 +3388,12 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
         displayed_data.update(peer_refs)
         plotted = {ref for spec in figures if spec.get('coverage_kind') != 'mechanism'
                    for ref in spec.get('data_refs', [])}
-        reading_inputs = {ref for result in displayed_results for ref in result['data_refs']} if compact_amounts else set()
+        reading_inputs = ({ref for result in displayed_results for ref in result['data_refs']}
+                          if compact_amounts or show_closing_pair else set())
         if research_paper:
             # A displayed financial comparison already accounts for its input
             # cells. Absolute levels stay available from the evidence link.
-            active_calculations = (named_calculations | earlier_calculations.intersection(item.get('calculation_refs', ())))
+            active_calculations = named_calculations | earlier_calculations.intersection(calculation_refs)
             for result in [*displayed_results, *(dependencies[ref] for ref in active_calculations if ref in dependencies)]:
                 if all(analysis_field(row) in FINANCIAL for row in result['rows']):
                     reading_inputs.update(result['data_refs'])
@@ -3167,11 +3404,12 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
         # Keep calculation-only predecessors in the linked basis. A ranked
         # cross-section already presents its observations in the chart.
         basis_only = {ref for spec in figures for ref in spec.get('basis_only_refs', ())} if not internal else set()
-        excluded_raw = plotted | peer_refs | reading_inputs | named_observations | (withheld_amounts - partial_readings) | basis_only
+        excluded_raw = (plotted | peer_refs | reading_inputs | named_observations | summary_observations
+                        | (withheld_amounts - partial_readings) | basis_only)
         if internal and item.get('peer_profit_details'):
             from .draft_analysis import PEER_PROFIT_LINE_CHANGE
 
-            excluded_raw.update(ref for ident in item['calculation_refs']
+            excluded_raw.update(ref for ident in calculation_refs
                                 if (entry := dependencies.get(ident))
                                 and entry.get('comparison_kind') == PEER_PROFIT_LINE_CHANGE
                                 for ref in entry['data_refs'])
@@ -3179,14 +3417,35 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
             discussed = {row['id'] for row in basis_rows}
             excluded_raw.update(discussed)
             displayed_data.update(discussed)
+        if internal and any(spec.get('kind') == 'stock_activity' for spec in figures):
+            # The full daily records remain available through the supporting
+            # links and key data. Do not repeat the same table in the thesis.
+            excluded_raw.update(row['id'] for row in basis_rows if row['field'] in ('amount', 'volume'))
         sparse = [row for row in basis_rows if row['id'] not in excluded_raw
             and not (scoped_points and row.get('previous_close_for')) and not (
                 row.get('axis_role')=='cross_section' and (row.get('artifact_id'),row.get('field'),
                 row.get('unit'),row.get('series_basis'),row.get('period')) in cross_sections)]
         numeric = [row for row in sparse if type(row['value']) in (int, float) and math.isfinite(row['value'])]
-        if numeric:
+        use_workpaper_table = (internal and project_workpaper
+                               and (len(numeric) <= 2 or compact_event_evidence and event_endpoint_report)
+                               and any(ref in dependencies for ref in calculation_refs))
+        # A single unscaled change needs only its two literal, inspectable
+        # readings. Keep the table whenever a calculation needs more inputs.
+        if (adaptive_workpaper and use_workpaper_table and len(numeric) == len(basis_rows) == 2
+                and len(calculation_refs) == 1
+                and (change := dependencies.get(calculation_refs[0]))
+                and change.get('method') == 'raw_change_v1' and change.get('conditional_equal_scale')
+                and set(change['data_refs']) == {row['id'] for row in numeric}
+                and all(analysis_field(row) in FINANCIAL and observation_unit(row) in UNKNOWN_FINANCIAL_UNITS
+                        for row in numeric)):
+            prose += observation_reading(numeric, target, exact_inputs=True)
+            displayed_data.update(row['id'] for row in numeric)
+        elif numeric and not use_workpaper_table:
             prose += observation_reading(numeric, target) if len(numeric) <= 2 else observation_table(sparse, target)
             displayed_data.update(row['id'] for row in sparse)
+        if (not prose and summary_observations and basis_rows and not knowledge_entries and not item.get('source_refs')
+                and not item.get('off_scope_data_refs') and all(row['id'] in summary_observations for row in basis_rows)):
+            continue
         if results or (not item.get('document_excerpts') and (basis_rows or basis_sources or knowledge_entries
                 or (internal and item.get('workpaper_notes')))):
             inspection_records.append(basis_record(target, dict(item, title=title), basis_rows, basis_sources, knowledge_entries))
@@ -3321,12 +3580,9 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
             table = observation_rows(visible_reading, '读数' if separate_originals else '原值')
         raw_label = '完整原始数据，可横向滚动'
         complete_data = table_region(table, '观测数据，可横向滚动' if separate_originals else raw_label)
-        if separate_originals:
+        if separate_originals or not internal or event_endpoint_report:
             original_table = observation_rows(lambda row: (observation_value(row), observation_raw_unit(row)), '原值')
             original_data = table_region(original_table, raw_label)
-        else:
-            original_data = complete_data
-        if separate_originals or not internal or event_endpoint_report:
             inspection_records.append('<section id="complete-report-data" data-inspection-title="数据与来源"><h3>完整数据</h3>'+original_data+'</section>')
         if internal and not event_endpoint_report:
             extra_figures='<div class="draft-figures">'+''.join(figure(spec) for spec in remaining)+'</div>' if remaining else ''
@@ -3338,7 +3594,8 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                     row.get('locator', {}).get('kind') == STOCK_QUALITY_CELL_KIND for row in visible_facts):
                 # Reports without usable plot references still expose acquired
                 # observations in a table, instead of hiding every value.
-                published = [row for row in visible_facts if row['id'] not in withheld_amounts]
+                published = [row for row in visible_facts
+                             if row['id'] not in withheld_amounts and row['id'] not in summary_observations]
                 if published:
                     visible_data = complete_data if len(published) == len(visible_facts) else observation_table(
                         published, 'complete-report-data')
@@ -3355,7 +3612,9 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
         sections.append('<section id="changes"><h2>观测变化</h2><p>' + escape(comparison['summary']) + '</p>' + table + '</section>')
 
     from .publication_content import reader_notes
-    basis_notes = [text for note in reader_notes(content, client=True,
+    # The empty window is already identified in the outline. Individual dates
+    # remain in the frozen readout gaps and are accessible in ResDesk.
+    basis_notes = [] if outline else [text for note in reader_notes(content, client=not adaptive_workpaper,
         comparison_refs=published_calculations if editorial else None)
         if note != draft['conclusion'] and (text := reconcile(note)[0].strip())]
     def client_risk_text(value):
@@ -3421,7 +3680,7 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
             source_links[LPR_PUBLISHER] = HISTORY_PAGE
             source_links[NFRA] = CATALOGUE_PAGE
         if scope := content.get('fomc_treasury_scope'):
-            from .treasury_rates import OPERATION as H15_YIELDS, PUBLISHER as H15_PUBLISHER, validated_snapshot
+            from .treasury_rates import OPERATION as H15_YIELDS, matches_scope, publisher, validated_snapshot
 
             for record in content['source_records']:
                 if (record['id'] not in referenced_sources or record.get('task_id') != content['task_id']
@@ -3432,9 +3691,10 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                     origin = snapshot['official_origin']
                     if origin['path_date_hint'] == scope['end']:
                         source_links[label] = origin['url']
-                if label == H15_PUBLISHER and record.get('operation') == H15_YIELDS and record['parameters'] == scope:
+                parameters = record['parameters']
+                if record.get('operation') == H15_YIELDS and matches_scope(parameters, scope) and label == publisher(parameters):
                     try:
-                        if validated_snapshot(snapshot, scope):
+                        if validated_snapshot(snapshot, parameters):
                             source_links[label] = snapshot['url']
                     except (ContractError, KeyError, TypeError, ValueError):
                         continue
@@ -3447,7 +3707,8 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                          for title, address in _retail_original_urls(content, facts)]
             if originals:
                 source_text += '，' + '、'.join(originals)
-        source_line = '<footer class="report-source-line"><p>来源：' + source_text + data_link + '</p></footer>'
+        source_caption = '示例来源：' if content.get('synthetic') else '来源：'
+        source_line = '<footer class="report-source-line"><p>' + source_caption + source_text + data_link + '</p></footer>'
     css = (resource_directory(resources, 'frontend') / 'report.css').read_text()
     if visible_facts and aligned:
         css+='\n.temporal-comparison-table th:not(:first-child){white-space:normal;line-height:1.5}.temporal-comparison-table th:first-child,.temporal-comparison-table td:first-child{white-space:nowrap}'
@@ -3465,7 +3726,7 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
         + '.draft-figures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.draft-figures figure{min-width:0;margin:8px 0}.argument-visual .draft-figures{grid-template-columns:minmax(0,1fr)}table{width:100%;border-collapse:collapse}th,td{text-align:right;padding:8px;border-bottom:1px solid #DFE5EC}th:first-child,td:first-child{text-align:left}@media(max-width:640px){.draft-figures{grid-template-columns:1fr}}' \
         + '</style><main><header class="report-header"><h1>' + escape(paper_title) \
         + '</h1><p class="report-meta"><time>' + escape(research_date_label(content['cutoff'], compact=True)) \
-        + '</time></p></header>' + ''.join(sections) + source_line + '</main>' \
+        + '</time>' + report_status_markup(content) + '</p></header>' + ''.join(sections) + source_line + '</main>' \
         + (inspection_surface(inspection_records) + '<script>' + INSPECTION_SCRIPT + '</script>' if inspection_records else '') \
         + (('<script>' + vendor + '</script>') if chart_specs else '') + '<script>'+visual_catalog+'</script><script>'+visual_library+'</script><script id="rh-visual-profile" type="application/json">'+profile+'</script><script>' + script + '</script></html>'
     return markup, reading_without_risks

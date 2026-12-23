@@ -35,7 +35,7 @@ _CONVERSION_REVISION = 1
 _WORD_CONVERSION_REVISION = 6
 _WORKBOOK_CONVERSION_REVISION = 2
 _PDF_CONVERSION_REVISION = 3
-_MACOS_PDF_CONVERSION_REVISION = 3
+_MACOS_PDF_CONVERSION_REVISION = 4
 _FORMAT_SIGNATURES = {'pdf': (b'%PDF-', 'PDF文件无效'),
                       'docx': (b'PK', 'Office文件无效'), 'xlsx': (b'PK', 'Office文件无效'),
                       'csv': (b'\xef\xbb\xbf', 'CSV文件无效')}
@@ -223,6 +223,9 @@ def _word_reference_blocks(blocks, main=None):
                 for index, calc in enumerate(calculations, 1):
                     if target := locate('calculation:' + calc['id']):
                         row_anchors.setdefault(index, []).append(target)
+            for cell in block.get('calculation_cells', ()):
+                if target := locate('calculation:' + cell['id']):
+                    row_anchors.setdefault(cell['row'], []).append(target)
             if row_anchors:
                 block['row_anchors'] = row_anchors
         result.append(block)
@@ -632,7 +635,8 @@ def _workbook_references(calc, row_count):
 
 
 def _tabular(content,format):
-    rows=[['对象','指标','期间','原值','单位','来源']]+(content['export_rows'] if 'export_rows' in content else data_rows(content))
+    source_heading = '来源（合成示例）' if content.get('synthetic') else '来源'
+    rows=[['对象','指标','期间','原值','单位',source_heading]]+(content['export_rows'] if 'export_rows' in content else data_rows(content))
     if format=='csv':
         stream=StringIO(newline='');writer=csv.writer(stream, quoting=csv.QUOTE_NONNUMERIC)
         for row in rows:
@@ -883,7 +887,10 @@ def convert_saved_html(path,format,*,expected_sha256,resources=None):
         return _pdf(document, source_references=source_references),document
     if format=='docx':return _docx(document, main=main, source_references=source_references),document
     if format in ('xlsx','csv'):
-        data=document['dataset'];return _tabular(dict(export_rows=data['rows'],export_calculations=data['calculations']),format),document
+        data = document['dataset']
+        table = dict(export_rows=data['rows'], export_calculations=data['calculations'],
+                     synthetic=document.get('synthetic', False))
+        return _tabular(table, format), document
     raise ContractError('不支持的导出格式')
 
 

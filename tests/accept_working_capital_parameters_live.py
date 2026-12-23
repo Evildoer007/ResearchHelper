@@ -9,12 +9,41 @@ from researchhelper.settings import DataSettings
 from researchhelper.financial_sources import metadata_response,IFIND_METADATA_BASE
 from researchhelper.https_transport import open_verified_https
 
-DISCOVERY=ROOT/'result/acceptance/working-capital-fields-live-cxxudagw'
+DISCOVERY = Path('result/acceptance/working-capital-fields-live-cxxudagw')
+PARAMETERS = Path('result/acceptance/working-capital-parameters-live-b5eqnh4c')
+FIXTURES = Path('tests/fixtures/ifind-working-capital-20261027')
+DIRECTORY_CAPTURE = DISCOVERY / '2-get_indicators.json'
+PARAMETER_SAMPLE = Path('result/acceptance/ifind-financial-metadata-20261023/4-get_indicator_params.json')
+PARAMETER_CAPTURES = {PARAMETERS / f'{n}-get_indicator_params.json' for n in (1, 2, 3)}
 NAMES=['应收账款','存货','应付账款']
 
 
+def capture_path(artifact, *, root=ROOT):
+    """Read only the reviewed captures. Never substitute for a damaged original."""
+    relative = Path(artifact)
+    if relative == DIRECTORY_CAPTURE:
+        filename = 'get_indicators.json'
+        expected = '8a58efa4f2d91bb83a69b356fe16bd61ab97a19fb3df0954a607a5f87981be67'
+    elif relative in PARAMETER_CAPTURES or relative == PARAMETER_SAMPLE:
+        filename = 'get_indicator_params.json'
+        expected = '5d7f0d20c1647a81db26c983817c1ec5f5c59743b501bb658d67a7704fb495ff'
+    else:
+        raise ValueError('Unknown working capital capture')
+
+    original = root / relative
+    retained = root / FIXTURES / filename
+    for path in (original, retained):
+        if path.is_symlink():
+            raise ValueError(f'Unexpected link to iFinD capture: {path.name}')
+        if path == original and not path.exists():
+            continue
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f'iFinD capture mismatch: {path.name}')
+    return original if original.exists() else retained
+
+
 def selected_fields():
-    payload=json.loads((DISCOVERY/'2-get_indicators.json').read_text())
+    payload=json.loads(capture_path(DIRECTORY_CAPTURE).read_bytes())
     rows=metadata_response('get_indicators',dict(indicators=NAMES,market='A股'),payload)
     selected=[]
     for name in NAMES:
@@ -36,12 +65,12 @@ def validate_parameters(indicator,payload):
 def run():
     selected=selected_fields()
     # Parse and validate the same shape offline before consuming a request.
-    sample=json.loads((ROOT/'result/acceptance/ifind-financial-metadata-20261023/4-get_indicator_params.json').read_text())
+    sample=json.loads(capture_path(PARAMETER_SAMPLE).read_bytes())
     for row in selected:validate_parameters(row['indicator'],sample)
     base=ROOT/'result/acceptance';os.close(os.open(base/'working-capital-parameters-r183-20261027-v1.guard',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600))
     out=Path(tempfile.mkdtemp(prefix='working-capital-parameters-live-',dir=base));out.chmod(0o700)
     before=production_digest();refresh=access=''
-    record=dict(status='running',discovery=str(DISCOVERY.relative_to(ROOT)),selected=selected,requests=0,maximum_requests=4,
+    record=dict(status='running',discovery=str(capture_path(DIRECTORY_CAPTURE).relative_to(ROOT)),selected=selected,requests=0,maximum_requests=4,
         model_calls=0,pdf_downloads=0,repeated_discovery_requests=0,financial_values_requested=False,calls=[])
     receipt=out/'receipt.json'
     def save():receipt.write_text(json.dumps(record,ensure_ascii=False,indent=2))

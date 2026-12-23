@@ -228,7 +228,8 @@ def test_latest_etf_close_uses_verified_exchange_only_when_ifind_unavailable(
         for profile in ('standard', 'detailed'):
             page = html.document_fromstring(render_html(content, ROOT, profile=profile))
             ref, = page.get_element_by_id('summary').xpath('.//a[@class="quantity-link"]')
-            assert ref.text_content() == expected[1]
+            assert ref.text_content() == expected[1].rstrip('0').rstrip('.')
+            assert expected[1] in page.get_element_by_id(ref.get('href')[1:]).text_content()
         altered = deepcopy(content)
         record, = altered['source_records']
         altered['etf_trading_replay']['events'][record['id']]['operation'] = 'date_sequence'

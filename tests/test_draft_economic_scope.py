@@ -4,7 +4,6 @@ No network or model is used. Retained real data is read without rewriting it;
 synthetic anomalies exercise local exclusions and continued report delivery.
 """
 from copy import deepcopy
-import hashlib
 import json
 import socket
 from types import SimpleNamespace
@@ -14,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from tests import ROOT
+from tests.report_visual_fixture import macro_task
 from researchhelper.archive import ResearchArchive
 from researchhelper.contracts import ContractError,canonical,charge,fingerprint,now
 from researchhelper.draft_sources import (VERSION,READER_POLICY,observations,
@@ -24,21 +24,20 @@ from researchhelper.engine import ResearchAgent
 from researchhelper.economic_sources import DIRECT_ECONOMIC_POLICY, DRAFT_PERIOD_POLICY, DRAFT_PERIOD_VERSION
 from researchhelper.evidence import _record_current_acquisition, snapshot_record
 from researchhelper.planning import input_fingerprint
+from tests.market_observation_fixtures import CPI_ARCHIVE, retained_cpi_run
 
 CODE='M002826730'
 OTHER='M999999999'
 SENTINEL=987654321
-RETAINED=ROOT/'result/acceptance/economic-discovery-live-20261023-v1/task.json'
 
 
 @pytest.mark.parametrize('scenario', ['complete', 'gap', 'supplement'])
 def test_batched_economic_coverage_keeps_each_series_independent(tmp_path, scenario):
     from researchhelper.report_designer import design
 
-    path = ROOT/'result/acceptance/inflation-knowledge-20261101/task.json'
-    original_bytes = path.read_bytes()
-    series, = [record for record in json.loads(original_bytes)['source_records']
-               if record['operation'] == 'edb_service']
+    capture = macro_task()
+    original_bytes = canonical(capture)
+    series, = [record for record in capture['source_records'] if record['operation'] == 'edb_service']
     full = series['parameters']
     food = 'M002826732'
     months = ('2026-04-30', '2026-08-31')
@@ -128,7 +127,7 @@ def test_batched_economic_coverage_keeps_each_series_independent(tmp_path, scena
                 assert {by_ref[ref] for ref in continuous['data_refs']} == expected.keys() - {food}
         if scenario == 'gap':
             assert not acquisition_coverage(dict(done, **{DRAFT_PERIOD_POLICY: 1}))['unresolved']
-        assert path.read_bytes() == original_bytes
+        assert canonical(capture) == original_bytes
     finally:
         agent.close_runtime()
 
@@ -136,14 +135,16 @@ def test_batched_economic_coverage_keeps_each_series_independent(tmp_path, scena
 @pytest.mark.parametrize('case,planning_calls,count', [
     ('ready',1,9), ('discover',2,9), ('empty',2,0), ('partial',2,1),
     ('direct_gap',2,8), ('direct_recovered',2,9), ('split_ready',1,9),
-    ('short_window',2,9), ('short_repaired',2,9), ('short_named_repaired',2,9),
-    ('short_named_empty',2,9), ('short_named_ambiguous',2,6),
+    ('short_window',1,9), ('short_repaired',1,9), ('short_named_repaired',2,9),
+    ('short_named_empty',2,9), ('short_named_ambiguous',3,6),
 ])
 def test_default_draft_only_supplements_an_unfinished_economic_search(tmp_path, case, planning_calls, count):
-    originals = {row['operation']:row for row in json.loads(RETAINED.read_bytes())['source_records']
+    task, _ = retained_cpi_run()
+    originals = {row['operation']:row for row in task['source_records']
                  if row['operation'] in ('get_limit_policy','search_edb','edb_service')}
     patch_params = dict(originals['edb_service']['parameters'],startdate='2026-04-01',enddate='2026-04-30')
     short_window = case.startswith('short_')
+    named_window = case.startswith('short_named_')
     if short_window:
         full = originals.pop('edb_service')
         originals['late'] = dict(full, parameters=dict(full['parameters'], startdate='2026-04-01'))
@@ -158,20 +159,27 @@ def test_default_draft_only_supplements_an_unfinished_economic_search(tmp_path, 
             refs = [row['id'] for row in observations(task)]
             return canonical(dict(title='宏观序列核对',conclusion='核对实际取得的指标资料。',
                 logics=[dict(title='原值核对',analysis='仅使用取得的同口径读数。',data_refs=refs)]))
-        if phases.count(phase) == 1:
-            selected = {'discover': ('search_edb',), 'direct_gap': ('edb_service',),
+        planning_round = phases.count(phase)
+        if planning_round == 1:
+            selected = ('search_edb',) if named_window else {
+                        'discover': ('search_edb',), 'direct_gap': ('edb_service',),
                         'direct_recovered': ('edb_service',), 'split_ready': ('search_edb','edb_service','april'),
-                        'short_window': ('late',), 'short_repaired': ('late',),
-                        'short_named_repaired': ('search_edb','late'),
-                        'short_named_empty': ('search_edb','late'),
-                        'short_named_ambiguous': ('search_edb','late'),}.get(case, ('search_edb','edb_service'))
+                        'short_window': ('late',), 'short_repaired': ('early',)}.get(case, ('search_edb','edb_service'))
         else:
             selected = {'discover': ('edb_service',), 'direct_recovered': ('april',),
-                        'short_repaired': ('early',), 'short_named_repaired': ('early',)}.get(case, ())
+                        'short_named_repaired': ('late', 'early'), 'short_named_empty': ('late',),
+                        'short_named_ambiguous': ('late',)}.get(case, ()) if planning_round == 2 else ()
             if with_gap:
                 payload = json.loads(messages[1]['content'])
                 assert payload['acquisition_coverage']['unresolved'][0]['missing'][0]['periods'] == ['2026年4月']
-            if short_window:
+            if named_window and planning_round == 2:
+                coverage = json.loads(messages[1]['content'])['acquisition_coverage']
+                assert coverage['complete_request_ids'] == ['search_edb']
+                assert not observations(task)
+                if case == 'short_named_empty':
+                    scope, = coverage['stated_economic_periods']
+                    assert scope['expected_period_count'] == scope['unqueried_period_count'] == 9
+            elif short_window:
                 payload = json.loads(messages[1]['content'])
                 coverage = payload['acquisition_coverage']
                 assert coverage['unresolved'] == []
@@ -237,7 +245,7 @@ def test_default_draft_only_supplements_an_unfinished_economic_search(tmp_path, 
             done = agent.start(original['id'])
         assert done.get('delivery'), done.get('error')
         expected_operations = ['edb_service'] if case.startswith(('direct_','short_')) else ['get_limit_policy','search_edb','edb_service']
-        if case.startswith('short_named_'):
+        if named_window:
             expected_operations = ['get_limit_policy','search_edb','edb_service']
         if case in ('direct_recovered','split_ready') or short_window and case != 'short_named_ambiguous':
             expected_operations.append('edb_service')
@@ -269,7 +277,8 @@ def test_default_draft_only_supplements_an_unfinished_economic_search(tmp_path, 
 def test_current_economic_update_replaces_only_returned_periods(tmp_path, case):
     from researchhelper.report_designer import design
 
-    original = next(row for row in json.loads(RETAINED.read_bytes())['source_records']
+    task, _ = retained_cpi_run()
+    original = next(row for row in task['source_records']
                     if row['operation'] == 'edb_service')
     full = original['parameters']
     september = dict(full, startdate='2026-09-01')
@@ -590,19 +599,20 @@ class EconomicScopeTests(unittest.TestCase):
         self.assertNotIn(str(SENTINEL),canonical(writing_context(task,stale)))
 
     def test_retained_actual_cpi_values_and_arithmetic_are_unchanged(self):
-        digest=hashlib.sha256(RETAINED.read_bytes()).hexdigest();task=json.loads(RETAINED.read_text())
+        raw = CPI_ARCHIVE.read_bytes()
+        task, _ = retained_cpi_run(raw)
         before=observations(task);task[READER_POLICY]=VERSION;after=observations(task)
         self.assertEqual([(r['code'],r['period'],r['raw_value']) for r in after],[(r['code'],r['period'],r['raw_value']) for r in before])
         self.assertEqual([r['display'] for r in analyze(task,after)['results']],['0.70','0.10'])
-        self.assertEqual(hashlib.sha256(RETAINED.read_bytes()).hexdigest(),digest)
+        self.assertEqual(CPI_ARCHIVE.read_bytes(), raw)
 
     def test_retained_cpi_levels_and_change_link_to_different_basis(self):
         from lxml import html
         from researchhelper.drafts import compose, source_binding
         from researchhelper.report_designer import render_html
 
-        raw = RETAINED.read_bytes()
-        task = json.loads(raw)
+        raw = CPI_ARCHIVE.read_bytes()
+        task, _ = retained_cpi_run(raw)
         task.update(draft_client_copy_version=4, draft_source_reader_version=VERSION)
         facts = observations(task)
         task['draft_analysis'] = analyze(task, facts)
@@ -629,7 +639,7 @@ class EconomicScopeTests(unittest.TestCase):
                 self.assertEqual(detail.xpath('.//tr/@data-observation-id'), refs)
                 self.assertIn(day, detail.text_content())
                 self.assertEqual(bool(detail.xpath('.//*[local-name()="math"]')), len(refs)==2)
-        self.assertEqual(RETAINED.read_bytes(), raw)
+        self.assertEqual(CPI_ARCHIVE.read_bytes(), raw)
 
     def test_failed_writer_uses_economic_endpoints_without_inventing_a_change_for_missing_end(self):
         periods = ['2026-01-31', '2026-02-28', '2026-03-31']
@@ -648,16 +658,14 @@ class EconomicScopeTests(unittest.TestCase):
                 self.assertEqual('2026-03-31' in draft['conclusion'], refs == 2)
                 self.assertNotIn('原因', draft['conclusion'])
 
-    def test_retained_cpi_without_a_model_shows_both_windows_and_links_each_result(self):
+    def test_mixed_cpi_series_without_a_model_shows_both_windows_and_links_each_result(self):
         from lxml import html
         from researchhelper.drafts import compose, source_binding
         from researchhelper.report_designer import render_html
 
-        path = ROOT/'result/acceptance/one-sentence-research-lfu94vrd/task.json'
-        raw = path.read_bytes()
-        task = json.loads(raw)
-        for field in ('draft_report', 'draft_composition_binding', 'draft_submissions'):
-            task.pop(field, None)
+        original = macro_task()
+        raw = canonical(original)
+        task = deepcopy(original)
         task['delivery'] = None
         facts = observations(task)
         results = analyze(task, facts)
@@ -686,7 +694,7 @@ class EconomicScopeTests(unittest.TestCase):
                 for anchor, link in zip(anchors, links):
                     detail = page.get_element_by_id(anchor.get('href')[1:])
                     self.assertEqual(detail.xpath('.//tr/@data-observation-id'), link['data_refs'])
-        self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(canonical(original), raw)
 
     def test_explicit_macro_comparison_never_substitutes_adjacent_periods(self):
         from lxml import html
@@ -812,7 +820,8 @@ class EconomicScopeTests(unittest.TestCase):
                 self.assertFalse(any(block['kind'] == 'chart' for block in output['document']['blocks']))
                 tree = html.document_fromstring(output['html'])
                 links = tree.get_element_by_id('summary').xpath('.//a[@class="quantity-link"]')
-                self.assertEqual([link.getparent().text_content() for link in links], ['0.90%', '1.10%'])
+                self.assertEqual([link.text_content() for link in links], ['0.90', '1.10'])
+                self.assertEqual([link.getparent().text_content() for link in links], ['0.90%。', '1.10%。'])
                 for link, day in zip(links, ('2026-08-31', '2026-09-30'), strict=True):
                     target = tree.get_element_by_id(link.get('href')[1:])
                     self.assertEqual(len(target.xpath('.//tr[@data-observation-id]')), 1)
@@ -1020,7 +1029,7 @@ class EconomicScopeTests(unittest.TestCase):
 
 
     def test_qualitative_attribution_preserves_independent_readings_and_conditions(self):
-        task = json.loads(RETAINED.read_text())
+        task, _ = retained_cpi_run()
         task.update(draft_client_copy_version=3)
         task[READER_POLICY] = VERSION
         facts = observations(task)

@@ -200,9 +200,9 @@ class ClientAmountMetricIdentityTests(unittest.TestCase):
     def test_one_sentence_workflow_keeps_known_parent_profit_and_its_own_growth(self):
         import tempfile
         from tests import ROOT
-        from tests.test_draft_discovery_navigation import retained_inputs
-        with tempfile.TemporaryDirectory(dir=ROOT/'result/acceptance') as folder:
-            result=run_amount_identity_research(folder,ROOT,retained_inputs()[3]['snapshot'])
+        from tests.market_observation_fixtures import retained_limit_policy
+        with tempfile.TemporaryDirectory(prefix='rh-metric-') as folder:
+            result=run_amount_identity_research(folder,ROOT,retained_limit_policy())
             self.assertEqual(result['phases'],['draft_plan','draft_report'])
             self.assertEqual(result['operations'],['get_limit_policy']+['basic_data_service']*4)
             facts=result['task']['draft_report']['facts'];self.assertEqual(len(facts),4)

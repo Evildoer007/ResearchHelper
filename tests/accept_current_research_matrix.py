@@ -1,18 +1,17 @@
 """Eight fixed research entries through the packaged runtime and project Skill."""
-from contextlib import closing
 import hashlib
 import http.cookiejar
 import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
 
+from tests import read_frozen_delivery
 from tests.research_matrix_skill_fixture import CASE_EXPECTATIONS, verify_case
 from researchhelper.contracts import fingerprint
 from researchhelper.report_designer import read_presentation_document
@@ -34,14 +33,6 @@ def verify_profiles(key, version, content_digest, pages):
         documents[profile] = document
     assert documents['standard']['dataset'] == documents['detailed']['dataset'], key
     return documents
-
-
-def saved_delivery(database, task_id, version):
-    with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as connection:
-        row = connection.execute('SELECT content,html,digest FROM deliveries WHERE task_id=? AND version=?',
-                                 (task_id, version)).fetchone()
-    assert row is not None, (task_id, version)
-    return row
 
 
 def installed_skill_state(installation):
@@ -76,8 +67,8 @@ def run(selected=None, *, runtime_class=None, output=None):
         policy = '(version 1)(allow default)(deny network*)'
         policy += '(deny file-write* (subpath ' + json.dumps(str(installation)) + '))'
         for path in (ROOT / 'core', ROOT / 'modules', ROOT / 'products',
-                     Path('/Users/haoranxu/Desktop/OptionHelper'), Path('/Users/haoranxu/Desktop/DataFetcher'),
-                     Path('/Users/haoranxu/Library/Application Support/ResearchHelper')):
+                     (Path.home() / 'Desktop/OptionHelper'), (Path.home() / 'Desktop/DataFetcher'),
+                     (Path.home() / 'Library/Application Support/ResearchHelper')):
             policy += '(deny file-read* (subpath ' + json.dumps(str(path)) + '))'
         with tempfile.TemporaryDirectory(prefix='independent-skill-', dir=output) as temporary:
             project = Path(temporary)
@@ -127,8 +118,8 @@ def run(selected=None, *, runtime_class=None, output=None):
                 final = request('/api/tasks/' + task['id'])
             assert final['status'] == '已完成', final.get('error')
             version = final['version']
-            content_json, paper, content_digest = saved_delivery(database, task['id'], version)
-            content = json.loads(content_json)
+            saved = read_frozen_delivery(database, task['id'], version)
+            content, paper, content_digest = saved['content'], saved['html'], saved['digest']
             projection = verify_case(key, final, content, paper)
             assert projection == skill['cases'][key]['projection'], key + ' App/Skill semantic mismatch'
             route = '/api/tasks/' + task['id'] + f'/report/{version}'
@@ -151,7 +142,8 @@ def run(selected=None, *, runtime_class=None, output=None):
         for case in record['cases'].values():
             restored = request('/api/tasks/' + case['task_id'])
             assert restored['status'] == case['status'] and restored['ledger'] == case['ledger']
-            _, paper, content_digest = saved_delivery(database, case['task_id'], case['version'])
+            saved = read_frozen_delivery(database, case['task_id'], case['version'])
+            paper, content_digest = saved['html'], saved['digest']
             assert content_digest == case['content_digest'] and hashlib.sha256(paper.encode()).hexdigest() == case['html_sha256']
             route = '/api/tasks/' + case['task_id'] + f"/report/{case['version']}"
             assert hashlib.sha256(request(route, html=True).encode()).hexdigest() == case['profiles']['standard']

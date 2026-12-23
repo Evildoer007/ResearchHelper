@@ -148,6 +148,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
     var webView: WKWebView!
     var backend: Process?
     var backendLifetime: FileHandle?
+    private var draftQuitDeadline: Timer?
     private var backendQuitDeadline: Timer?
     var runtimeURL: URL?
     var reportWindows: [NSWindow: WKWebView] = [:]
@@ -196,6 +197,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var navigationRecoveryRetry: NSButton?
     private var navigationRecoveryWorkspace: NSButton?
     private var backendRecoveryPort: Int?
+    private var interruptedWorkspace = false
     private var workspaceReadyAfterNavigation = false
 
     init(artifactWriter: DispatchQueue = DispatchQueue(label: "io.researchhelper.artifact-writer", qos: .userInitiated)) {
@@ -471,6 +473,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func backendDisconnected(_ process: Process, origin: URL) {
         guard let port = origin.port else { return }
+        if workspaceControlsReady { interruptedWorkspace = true }
         stopBackend()
         runtimeURL = nil
         backendRecoveryPort = port
@@ -796,6 +799,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         switch action {
         case "workspace-state":
             guard let ready = flag("ready") else { return }
+            interruptedWorkspace = false
             deliveryAvailable = ready && flag("deliveryAvailable") == true
             workspaceReadyAfterNavigation = ready
             setWorkspaceControlsReady(ready && !navigationState.failureVisible)
@@ -1404,6 +1408,7 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         // workspace script runs. Retire its native windows before login renders.
         if webView === self.webView, navigationResponse.isForMainFrame,
            let url = navigationResponse.response.url, allowed(url), url.path == "/login/index.html" {
+            interruptedWorkspace = false
             leaveWorkspace()
         }
         decisionHandler(.allow)
@@ -1542,8 +1547,66 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         NSApp.reply(toApplicationShouldTerminate: true)
     }
 
+    private func requestBackendQuit() -> NSApplication.TerminateReply {
+        guard backend?.isRunning == true else {
+            stopBackend()
+            return .terminateNow
+        }
+        // Start the shutdown watchdog only after resolving any draft save.
+        backendQuitDeadline = quitTimer(after: 5) { [weak self] in self?.finishDeferredQuit() }
+        stopBackend()
+        return .terminateLater
+    }
+
+    private func continueDeferredQuit() {
+        if requestBackendQuit() == .terminateNow { NSApp.reply(toApplicationShouldTerminate: true) }
+    }
+
+    private func confirmQuitWithoutSaving() {
+        draftQuitDeadline?.invalidate()
+        draftQuitDeadline = nil
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "无法确认草稿已保存"
+        alert.informativeText = "退出后，未保存的输入和工作区更改可能丢失。"
+        alert.addButton(withTitle: "取消退出")
+        alert.addButton(withTitle: "放弃未保存的更改并退出")
+        window.makeKeyAndOrderFront(nil)
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            if response == .alertSecondButtonReturn {
+                self.continueDeferredQuit()
+                return
+            }
+            self.quitting = false
+            NSApp.reply(toApplicationShouldTerminate: false)
+            // A service exit during the pending save was held by backendDidTerminate.
+            if let process = self.backend, !process.isRunning {
+                self.backendDidTerminate(process)
+            }
+        }
+    }
+
+    private func saveDraftBeforeQuit(in view: WKWebView) {
+        // Allow both the four-second write and its optional four-second readback.
+        let deadline = quitTimer(after: 9) { [weak self] in self?.confirmQuitWithoutSaving() }
+        draftQuitDeadline = deadline
+        view.callAsyncJavaScript("return (await window.ResearchHelperNative?.flushWorkspaceDraft?.()) === true",
+                                 arguments: [:], in: nil, in: .page) { [weak self] result in
+            // Ignore a late acknowledgement after the prompt or a subsequent quit.
+            guard let self, self.draftQuitDeadline === deadline else { return }
+            guard case .success(let saved as Bool) = result, saved else {
+                self.confirmQuitWithoutSaving()
+                return
+            }
+            deadline.invalidate()
+            self.draftQuitDeadline = nil
+            self.continueDeferredQuit()
+        }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if quitting { return backendQuitDeadline == nil ? .terminateNow : .terminateLater }
+        if quitting { return .terminateLater }
         if pendingArtifactWrites > 0 {
             // Keep the workspace responsive so a failed save can report its result.
             quitAfterArtifactWrites = true
@@ -1553,28 +1616,19 @@ final class ResearchHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate
         quitting = true
         cancelFilePanels()
         cancelWorkspacePrint()
-        guard backend?.isRunning == true else {
-            stopBackend()
-            return .terminateNow
-        }
-        // The backend owns any admitted write beyond this UI wait. Closing
-        // the window does not revoke the backend's Store lease.
-        backendQuitDeadline = quitTimer(after: 5) { [weak self] in self?.finishDeferredQuit() }
         if workspaceControlsReady, let view = webView, let url = view.url, allowed(url), url.path == "/" {
-            // Keep the loopback service alive briefly to acknowledge the last keystrokes.
-            let draftDeadline = quitTimer(after: 1.5) { [weak self] in self?.stopBackend() }
-            view.callAsyncJavaScript("return await window.ResearchHelperNative?.flushWorkspaceDraft?.()",
-                                     arguments: [:], in: nil, in: .page) { [weak self] _ in
-                draftDeadline.invalidate()
-                self?.stopBackend()
-            }
+            saveDraftBeforeQuit(in: view)
+        } else if interruptedWorkspace {
+            confirmQuitWithoutSaving()
         } else {
-            stopBackend()
+            return requestBackendQuit()
         }
         return .terminateLater
     }
     func applicationWillTerminate(_ notification: Notification) {
         quitting = true
+        draftQuitDeadline?.invalidate()
+        draftQuitDeadline = nil
         backendQuitDeadline?.invalidate()
         backendQuitDeadline = nil
         cancelFilePanels()

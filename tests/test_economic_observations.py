@@ -1,8 +1,6 @@
 """Detached real-response replay; old tasks, receipts and data are read-only."""
 import copy
 from decimal import Decimal
-import json
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -13,15 +11,13 @@ from researchhelper.evidence import (api_cell_choices, api_cell_choice_coverage,
     candidate_evidence, expand_api_cell_selection, current_snapshot_reference)
 from researchhelper.planning import input_fingerprint
 from researchhelper.reasoning import extractable_source_views, evidence_contract
-
-ROOT = Path(__file__).resolve().parents[1]
-RETAINED = ROOT/'result/acceptance/economic-discovery-live-20261023-v1/task.json'
+from tests.market_observation_fixtures import CPI_ARCHIVE, retained_cpi_run
 
 
 class EconomicObservationTests(unittest.TestCase):
     def setUp(self):
-        self.original = RETAINED.read_bytes()
-        self.task = json.loads(self.original)
+        self.original = CPI_ARCHIVE.read_bytes()
+        self.task, _ = retained_cpi_run(self.original)
         self.task['economic_observation_version'] = 1
         self.task['input_hash'] = input_fingerprint(self.task)
         self.record = next(row for row in self.task['source_records'] if row['operation'] == 'edb_service')
@@ -31,7 +27,7 @@ class EconomicObservationTests(unittest.TestCase):
         self.addCleanup(guard.stop)
 
     def tearDown(self):
-        self.assertEqual(RETAINED.read_bytes(), self.original)
+        self.assertEqual(CPI_ARCHIVE.read_bytes(), self.original)
 
     def rebind_detached_response(self):
         # A deliberately synthetic altered response in this disposable task,

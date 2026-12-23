@@ -11,6 +11,27 @@ DELIVERY_KEYS = ('version', 'digest', 'html_sha256', 'created_at', 'saved_at')
 NODE_KEYS = ('id', 'title', 'status')
 
 
+def archived_quote_review(task):
+    """Project retained daily observations without upgrading a saved answer."""
+    from .market_calendar import LIQUIDITY_POLICY, daily_quote_review
+
+    draft = task.get('draft_report')
+    if (task.get(LIQUIDITY_POLICY) != 1 or task.get('status') not in ('已完成', '部分完成')
+            or not isinstance(draft, dict) or draft.get('origin') != 'data_outline'
+            or not re.search('成交量|成交额|成交金额|日线量价', task.get('question', ''))
+            or not task.get('delivery') or task['delivery'].get('version') != task['version']):
+        return None
+    from .draft_sources import observations
+    from .planning import input_fingerprint
+
+    try:
+        if task['input_hash'] == input_fingerprint(task) and draft.get('facts') == observations(task):
+            return daily_quote_review(task, draft['facts'], archived=True)
+    except (ContractError, ValueError, TypeError, KeyError):
+        return None
+    return None
+
+
 def verified_workbook_cells(task, originals, duplicates):
     """Expose only public regulator cells re-read from the task's bound XLS."""
     from .nfra_bank_statistics import FIELD, OPERATION, retained_cells

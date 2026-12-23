@@ -28,6 +28,36 @@ def engine(tmp_path, monkeypatch):
         agent.close_runtime()
 
 
+def test_stock_window_and_pe_anchor_on_last_possible_close(engine, monkeypatch):
+    from datetime import date
+    from researchhelper.market_calendar import trailing_stock_window, TRAILING_MARKET_POLICY
+    from researchhelper.market_series import valuation_history_scope, VALUATION_HISTORY_POLICY, _annual_window_start
+
+    monkeypatch.setattr('researchhelper.engine.now', lambda: '2026-11-01T12:00:00+00:00')
+    task = engine.create('研究000001.SZ过去一年估值，取近3个月日线量价、同期沪深300表现，参考同行业绩。', research_mode='current')
+    window = trailing_stock_window(task)
+    assert window['interval'][:2] == (date(2026,7,30), date(2026,10,30))
+    assert window['liquidity'] == ('volume',) and set(window['benchmarks']) == {'000300.SH'}
+    assert not trailing_stock_window(dict(task, **{TRAILING_MARKET_POLICY: None}))
+    rank = valuation_history_scope(task)
+    assert rank['code'] == '000001.SZ' and rank['start'] == '2025-10-30'
+    assert _annual_window_start(task, date(2026,8,31)) == date(2025,8,29)
+    assert _annual_window_start(task, date(2024,2,29)) == date(2023,2,28)
+    legacy = dict(task, **{VALUATION_HISTORY_POLICY: 3})
+    assert _annual_window_start(legacy, date(2026,11,1)) == date(2025,11,1)
+
+
+@pytest.mark.parametrize('scope', [
+    '603855.SH过去一年估值走势', '603855.SH近3个月利润表现', '603855.SH近3个月的PE走势',
+    '603855.SH最近5个交易日股价', '603855.SH近3个月前复权股价', '603855.SH不要查近3个月行情',
+    '600519.SH与603855.SH近3个月行情', '510300.SH近3个月股价',
+])
+def test_price_window_does_not_absorb_other_metrics_or_different_subjects(engine, scope):
+    from researchhelper.market_calendar import trailing_stock_window
+
+    assert trailing_stock_window(engine.create('研究'+scope+'。', research_mode='current')) is None
+
+
 def test_research_retains_both_annual_statements_and_recent_market_inputs(engine):
     task = engine.create(QUESTION, research_mode='current')
     coverage = acquisition_coverage(task)
@@ -119,6 +149,61 @@ def test_valuation_benchmark_respects_requested_subject_metric_and_period(engine
             validate_series_request(task, 'date_sequence', params)
     if scope:
         assert not valuation_history_scope(dict(task, research_mode='historical'))
+
+
+@pytest.mark.parametrize('text', [
+    '研究603855.SH未来1至3个月的行情机会，取近3个月日线量价、同期沪深300表现、最近两期业绩与过去一年估值，给出2条策略逻辑。',
+    '对比603855.SH最近两期利润和近12个月的滚动市盈率，然后分析行情机会。',
+    '603855.SH市盈率在过去一年中的历史分位如何，未来行情机会如何？',
+])
+def test_annual_pe_is_an_input_not_the_whole_investment_question(engine, text):
+    from datetime import date, timedelta
+    from researchhelper.market_series import (VALUATION_HISTORY_POLICY, validate_series_request,
+                                              valuation_history_requests, valuation_history_scope)
+
+    task = engine.create(text, research_mode='current')
+    assert direct_readout(task) is None
+    assert direct_readout(task, policy_without_model=True)[0] == 'research_inputs'
+    scope = valuation_history_scope(task)
+    assert not valuation_history_scope(dict(task, **{VALUATION_HISTORY_POLICY: 2}))
+    assert scope == dict(code='603855.SH', question_id='q1', start='2025-10-29', cutoff='2026-10-29')
+    windows = [validate_series_request(task, 'date_sequence', request['parameters'])
+               for request in valuation_history_requests(task, scope)]
+    (recent, last), (first, older) = windows
+    assert (first, last) == (scope['start'], scope['cutoff'])
+    assert date.fromisoformat(older) + timedelta(days=1) == date.fromisoformat(recent)
+    assert acquisition_coverage(task)['valuation_history']['comparable_sample_available'] is False
+
+
+@pytest.mark.parametrize('question', [
+    '600519.SH过去一年股价变化和最新市盈率', '600519.SH过去一年估值只按市净率判断。',
+    '600519.SH过去一年估值的日频分位', '600519.SH过去一年动态市盈率',
+    '近一年估值对比600519.SH和000858.SZ', '只看600519.SH现价，别查过去一年估值。',
+    '600519.SH只使用本地数据，查询过去一年估值。', '回到2024年底，研究600519.SH过去一年估值。',
+    '仅查600519.SH公告里有没有“近一年估值”。', '查看510300.SH过去一年估值。',
+    '600519.SH过去一年与过去三年估值对比', '600519.SH未来一年估值如何？',
+])
+def test_explicit_year_does_not_substitute_another_metric_or_window(engine, question):
+    from researchhelper.market_series import valuation_history_requests, valuation_history_scope
+
+    task = engine.create(question, research_mode='current')
+    scope = valuation_history_scope(task)
+    assert not scope or not valuation_history_requests(task, scope)
+
+
+def test_annual_pe_leap_day_and_single_remaining_request(engine, monkeypatch):
+    from researchhelper.market_series import validate_series_request, valuation_history_requests, valuation_history_scope
+
+    monkeypatch.setattr('researchhelper.engine.now', lambda: '2024-03-01T00:00:00+00:00')
+    task = engine.create('查询600519.SH近一年PE(TTM)的分位。', research_mode='current')
+    scope = valuation_history_scope(task)
+    assert (scope['start'], scope['cutoff']) == ('2023-02-28', '2024-02-29')
+    assert len(valuation_history_requests(task, scope)) == 2
+    task['ledger']['limits']['data_requests'] = 1
+    request, = valuation_history_requests(task, scope)
+    assert validate_series_request(task, 'date_sequence', request['parameters']) == ['2023-03-02', '2024-02-29']
+    task['ledger']['used']['data_requests'] = 1
+    assert not valuation_history_requests(task, scope)
 
 
 def _valuation_history_record(task, mismatch=None):

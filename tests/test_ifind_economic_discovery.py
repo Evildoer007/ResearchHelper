@@ -15,14 +15,17 @@ from researchhelper.evidence import EvidenceCollector, data_request_contract, va
 from researchhelper.economic_sources import (available_economic_indicators, discovered_indicators,
     search_response, validate_economic_request)
 from researchhelper.planning import input_fingerprint
+from tests.market_observation_fixtures import retained_cpi_run
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class EconomicDiscoveryTests(unittest.TestCase):
     def setUp(self):
-        self.raw = (ROOT/'result/acceptance/ifind-economic-discovery-20261023-v1/3-search_edb.txt').read_text()
-        self.policy = json.loads((ROOT/'result/acceptance/ifind-financial-metadata-20261023/2-get_limit_policy.json').read_text())
+        task, _ = retained_cpi_run()
+        captures = {row['operation']: row['snapshot'] for row in task['source_records']}
+        self.raw = captures['search_edb']['text']
+        self.policy = captures['get_limit_policy']
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         resources = Path(os.environ.get('RESEARCHHELPER_IFIND_METADATA_RESOURCES', str(ROOT)))
