@@ -2629,7 +2629,14 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                                     '经营现金流净额上升，净利润下降。')
             return escape(text)
 
-        for segment in value.splitlines(keepends=True):
+        # Keep a short argument together. Longer structured arguments
+        # separate the evidence, the pricing mechanism and the catalyst.
+        boundaries = set()
+        if (draft.get('opportunity_review') and section == 'logic' and argument
+                and len(value) >= 300 and len(value.splitlines()) == len(argument)):
+            boundaries = {position for position, key in enumerate(argument)
+                          if key == 'reasoning' or key == 'condition' and len(value) >= 480}
+        for position, segment in enumerate(value.splitlines(keepends=True)):
             line = segment.splitlines()[0]
             start, offset = offset, offset + len(segment)
             if not line.strip():
@@ -2719,7 +2726,7 @@ def render_with_note_reader(content, resources, visual_profile=None, report_prof
                 cursor = end + len(suffix)
             pieces.append(display_text(line[cursor:], cursor))
             inline = ''.join(pieces).strip()
-            if previous_line and not separate_lines:
+            if previous_line and not separate_lines and position not in boundaries:
                 paragraphs[-1] += prose_space(previous_line, line.lstrip()) + inline
             else:
                 paragraphs.append(inline)

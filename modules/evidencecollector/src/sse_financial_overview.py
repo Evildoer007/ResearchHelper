@@ -21,6 +21,9 @@ FIELDS = {
     # S2020_0010 is 营业总收入 and may include a finance subsidiary's interest
     # income. The overview does not provide the separate 营业收入 line.
     'ths_ncf_from_oa_stock': ('S2090_0060', '经营现金流净额'),
+    # Preserve the exchange's ordinary-share scope and the distinct adjusted measure.
+    'sse_common_profit': ('S2090_0040', '归属于普通股股东的净利润'),
+    'sse_adjusted_profit': ('S2090_0050', '扣非净利润'),
 }
 _CODE = re.compile(r'(?:600|601|603|605|688|689)\d{3}\.SH')
 _PERIOD = re.compile(r'(?:19|20)\d{2}(?:0630|1231)')
@@ -82,12 +85,29 @@ def _supported(cell):
     return statement == '1' and field in FIELDS and _CODE.fullmatch(code) and _PERIOD.fullmatch(period)
 
 
+def _eligible_cells(task, scope):
+    """Reuse accompanying earnings from the same response, never as iFinD field aliases."""
+    from .opportunity import requested
+    from .subject_scope import scope_question
+
+    cells = set(scope['cells'])
+    if not requested(task):
+        return cells
+    text = scope_question(task)
+    if re.search(r'只(?:用|看|需|查|取|分析)|仅(?:限|用|看|需|查|取|分析)|(?:不|排除|忽略)[^，。；]{0,10}(?:盈利|净利|利润|扣非)', text):
+        return cells
+    for code, field, period, statement in tuple(cells):
+        if field == 'ths_ncf_from_oa_stock' and statement == '1':
+            cells.update((code, item, period, statement) for item in ('sse_common_profit', 'sse_adjusted_profit'))
+    return cells
+
+
 def validate_request(task, parameters):
     _request_years(parameters)
     scope = _overview_scope(task)
     cells = {(parameters['code'], field, period, '1')
              for period, fields in parameters['fields_by_period'].items() for field in fields}
-    if not scope or not cells <= scope['cells']:
+    if not scope or not cells <= _eligible_cells(task, scope):
         raise ContractError('上交所财务概览仅核对本次明确要求的当前披露值')
 
 
@@ -100,7 +120,8 @@ def requests(task, scope, covered):
     if not allowed:
         return []
     pending = {}
-    for cell in sorted((allowed['cells'] & scope_cells) - covered):
+    remainder = dict(scope, cells=(allowed['cells'] & scope_cells) - covered)
+    for cell in sorted(_eligible_cells(task, remainder) - covered):
         if _supported(cell):
             code, field, period, _ = cell
             pending.setdefault(code, {}).setdefault(period, []).append(field)
@@ -110,9 +131,12 @@ def requests(task, scope, covered):
             anchor = int(max(by_period)[:4])
             periods = sorted(period for period in by_period if int(period[:4]) >= anchor - 2)
             fields = {period: by_period.pop(period) for period in periods}
+            purpose = ('同一份上交所经营业绩概览交叉核对经营现金流、普通股股东净利润与扣非净利润。'
+                       if any('sse_common_profit' in items for items in fields.values())
+                       else '按证券和报告期补取上交所公开的经营现金流净额。')
             result.append(dict(id=f'sse_financial_{code[:6]}_{anchor}', source='official', operation=OPERATION,
                 parameters=dict(code=code, fields_by_period=fields), question_ids=scope['question_ids'],
-                selection_reason='按证券和报告期补取上交所公开的经营现金流净额。'))
+                selection_reason=purpose))
     return result
 
 
@@ -170,6 +194,13 @@ def validated_snapshot(snapshot, parameters):
     if snapshot != make_snapshot(original.encode('utf-8'), parameters):
         raise ContractError('上交所财务概览原值与留存响应不一致')
     return snapshot['cells']
+
+
+def is_overview_flow(row):
+    """Recognise registered income and cash-flow periods, never balance-sheet levels."""
+    return (row.get('source_operation') == OPERATION and row.get('period_basis') == PUBLISHER
+            and row.get('field') in FIELDS and _PERIOD.fullmatch(str(row.get('period'))) is not None
+            and row.get('locator', {}).get('field') == FIELDS[row['field']][0])
 
 
 def retained_cells(task, record):

@@ -198,7 +198,7 @@ def test_model_planning_receives_domestic_bulletins_for_mixed_chain_question(tmp
                     side_effect=lambda engine, task, scope: calls.append(scope['uncovered'])),
               patch('researchhelper.draft_workflow._acquire_planned',
                     side_effect=lambda engine, task: calls.append('plan'))):
-            _acquire_natural_draft(Mock(offline=False), task)
+            _acquire_natural_draft(Mock(offline=False, source_credentials={}), task)
         assert calls == [['比较中日市场份额'], 'plan']
     finally:
         runtime.close_runtime()

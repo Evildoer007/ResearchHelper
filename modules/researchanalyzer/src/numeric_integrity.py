@@ -662,7 +662,10 @@ def _row_periods(row):
     periods = [period for _, _, period in _draft_periods(value)]
     if not periods and re.fullmatch(r'\d{4}', value):
         periods = [DraftPeriod(value, '')]
-    if row.get('period_kind') == 'cumulative':
+    # The overview identifies H1/FY cumulative flows by report end. Older
+    # frozen observations predate period_kind and must keep their exact hash.
+    from .sse_financial_overview import is_overview_flow
+    if row.get('period_kind') == 'cumulative' or is_overview_flow(row):
         periods = [period._replace(start=period.year + '0101')
                    if not period.start and period.year and len(period.end) == 4 else period for period in periods]
     return periods

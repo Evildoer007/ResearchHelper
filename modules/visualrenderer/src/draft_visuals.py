@@ -19,6 +19,7 @@ FIELDS={
     'ths_revenue_stock':'营业收入','ths_operating_cost_stock':'营业成本',
     'ths_np_stock':'净利润','ths_np_atoopc_stock':'归母净利润',
     'ths_ncf_from_oa_stock':'经营现金流',
+    'sse_common_profit':'普通股股东净利润','sse_adjusted_profit':'扣非净利润',
     'ths_account_receivable_stock':'应收账款','ths_inventory_stock':'存货','ths_accounts_payable_stock':'应付账款',
 }
 UNKNOWN_FINANCIAL_UNITS = ('', '原始单位待核对', '接口原值', '原值')
@@ -1182,6 +1183,8 @@ def logic_figure_plan(content, *, report_profile='standard'):
     closing_readout = content.get(MAINLAND_CLOSE_WINDOW_POLICY) == 1 and stated_close_window_readout(content, for_report=True)
     argument_series=_argument_series(content)
     calculations={row['id']:row for row in _validated(content)}
+    from .sse_financial_overview import verified_report_refs
+    overview_refs = verified_report_refs(content, content['draft']['facts']) if content.get('sse_financial_replay') else set()
     original_rows=_observed_series_rows(content)
     dependencies=_calculation_dependencies(content, original_rows)
     owned={row['id']: row for row in content.get('source_records',[]) if
@@ -1394,6 +1397,17 @@ def logic_figure_plan(content, *, report_profile='standard'):
                        if ident in dependencies and set(dependencies[ident]['data_refs']) <= cited_facts.keys()]
             candidates = complement_argument(content, candidates, calculations=adopted, cited_facts=cited_facts,
                 original_rows=original_rows, row_key=_market_row_key, profile=report_profile)
+        # A common price range cannot stand in for the evidence behind
+        # distinct operating arguments. Show the actual two-period measures.
+        if overview_refs and content['draft'].get('opportunity_review'):
+            selected = {ref: row for ref, row in cited_facts.items() if ref in overview_refs}
+            pair = financial_input_figure(selected, cited_calculations, owned, paired=True)
+            if pair:
+                primary = [fig for fig in select_figures(content, [pair]) if report_chart_supported(fig)]
+                if primary:
+                    covered = set(pair['data_refs'])
+                    candidates = primary + [fig for fig in candidates if fig.get('kind') != 'market_observed_range'
+                                            and not set(fig.get('data_refs', ())) <= covered]
         if report_profile == 'standard' and (attribution := next((row for row in cited_calculations
                 if row.get('comparison_kind') == VALUATION_ATTRIBUTION), None)):
             candidates = _omit_redundant_valuation_line(candidates, attribution['code'], logic_facts)

@@ -101,6 +101,9 @@ from researchhelper.draft_analysis import current_analysis
 class RegisteredMacroObservationOrderTests(retained_order.DraftObservationOrderTests):
     def test_provider_object_key_reordering_does_not_change_raw_references(self):
         task=copy.deepcopy(self.task)
+        # The portable fixture builds a fresh envelope. Exercise the stale version explicitly.
+        self.assertTrue(current_analysis(task, observations(task)))
+        task['draft_analysis']['version'] = 1
         self.assertFalse(current_analysis(task,observations(task)))
         task['draft_analysis']=analyze(task,observations(task))
         retained_order.assert_calculation_meaning(self, task['draft_analysis']['results'], task['draft_report']['calculations'])

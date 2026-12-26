@@ -961,11 +961,11 @@ def _reusable_export(file, source, format, document, source_hash, inputs):
     return expected if stored == _receipt_bytes(expected) else None
 
 
-def export_report(content,resources,directory,*,profile='standard',format='html',theme=None,visual_profile=None):
+def export_report(content,resources,directory,*,profile='standard',format='html',theme=None,visual_profile=None,archive=None):
     if not isinstance(format,str) or format not in FORMATS:
         raise ContractError('不支持的导出格式')
     before = canonical(content)
-    publication = design(content,resources,profile=profile,theme=theme,visual_profile=visual_profile)
+    publication = design(content,resources,profile=profile,theme=theme,visual_profile=visual_profile,archive=archive)
     if canonical(content) != before:
         raise ContractError('导出改变了冻结研究内容')
     content_bytes = before.encode('utf-8')

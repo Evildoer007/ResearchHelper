@@ -497,7 +497,8 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
             value = dict(task, **extra) if extra else task
             if self.headers.get('X-ResearchHelper-View') not in ('workspace-v1', 'workspace-v2'):
                 return value
-            view = workspace_task_view(value)
+            from .draft_workflow import workspace_edition
+            view = workspace_task_view(workspace_edition(value, agent.archive))
             version = delivery.get('version')
             if type(version) is int and not delivery.get('title'):
                 saved = agent.archive.delivery_history(task['id'], version=version)
@@ -733,15 +734,16 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
                         report=self.read_saved_report(task, version)
                         if not selected_profile and self.headers.get("X-ResearchHelper-Report-Preview") == "1":
                             from .reports import READER_VERSION
+                            from .draft_workflow import needs_measure_review
                             current_reader = f'data-reader-version="{READER_VERSION}"'
-                            if (not report['html_integrity_verified'] or current_reader not in report['html']
+                            if (needs_measure_review(report['content']) or not report['html_integrity_verified'] or current_reader not in report['html']
                                     or 'id="rh-publication-document"' not in report['html']):
                                 # Preview an older delivery in the current reader. Its
                                 # original HTML remains available from the archive route.
                                 selected_profile = 'standard'
                         if selected_profile:
                             from .report_designer import render_html
-                            text=render_html(report['content'],resources,profile=selected_profile)
+                            text=render_html(report['content'],resources,profile=selected_profile,archive=agent.archive)
                         else:text=report['html']
                         self.send(text,mime="text/html; charset=utf-8",
                                   report_identity=f"{ident}:{version}:{report['digest']}")
@@ -985,7 +987,7 @@ def _make_server(store, resources, port, *, offline, source_credentials, authent
                     # The desktop save panel or browser owns the destination.
                     # Keep the HTML-first conversion private and temporary.
                     with TemporaryDirectory(prefix='rh-app-export-') as directory:
-                        receipt=export_report(report['content'],resources,directory,
+                        receipt=export_report(report['content'],resources,directory,archive=agent.archive,
                             profile=profile,format=payload.get('format','html'),
                             theme=payload.get('theme'),visual_profile=payload.get('visual_profile'))
                         encoded=base64.b64encode(Path(receipt['path']).read_bytes()).decode('ascii')

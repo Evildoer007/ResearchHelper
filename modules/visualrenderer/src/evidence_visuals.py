@@ -1,6 +1,7 @@
 """Choose complementary views for the evidence already bound to an argument."""
 from collections import defaultdict
 from datetime import date
+from decimal import Decimal
 from math import isfinite
 import re
 
@@ -429,7 +430,7 @@ def same_period_figure(cited_facts, sources, original_rows, row_key):
         data_refs=[row['id'] for row in dates], point_refs=[[row['id']] for row in dates])
 
 
-def financial_input_figure(cited_facts, registered, sources):
+def financial_input_figure(cited_facts, registered, sources, *, paired=False):
     """Show a comparable two-period matrix when the argument has only raw inputs."""
     from .draft_visuals import BALANCE, FIELDS, UNKNOWN_FINANCIAL_UNITS, analysis_field
 
@@ -453,18 +454,24 @@ def financial_input_figure(cited_facts, registered, sources):
     if not cohorts:
         return None
     (key, before, after), metrics = max(cohorts.items(), key=lambda entry: len(entry[1]))
-    if len(metrics) < 3:
+    if len(metrics) < (2 if paired else 3):
         return None
     fields = [field for field in FIELDS if field in metrics][:4]
     observations = list(zip(*(metrics[field] for field in fields), strict=True))
     dates = [before.isoformat(), after.isoformat()]
     refs = [row['id'] for group in observations for row in group]
-    return dict(name='两期财务指标对照', kind='financial_inputs', field='financial_inputs',
-        unit=key[1], horizontal=False, scheme='grouped_bar',
+    name = '与'.join(FIELDS[field] for field in fields) if len(fields) == 2 else '两期财务指标对照'
+    # Scale the verified RMB chart only. Detailed evidence keeps the exact
+    # exchange amounts in ten-thousands, including the original decimals.
+    scale = (paired and key[1] == '万元' and all(row.get('currency') == 'RMB'
+             and abs(row['value']) >= 10000 for group in observations for row in group))
+    unit = '亿元' if scale else key[1]
+    return dict(name=name, kind='financial_inputs', field='financial_inputs',
+        unit=unit, horizontal=False, scheme='grouped_bar',
         context=key[0], data_refs=refs,
         series_point_refs=[[[row['id']] for row in group] for group in observations],
-        data=dict(labels=[FIELDS[field] for field in fields], unit=key[1], categoricalComparison=True,
-                  series=[dict(name=day, values=[row['value'] for row in group])
+        data=dict(labels=[FIELDS[field] for field in fields], unit=unit, categoricalComparison=True,
+                  series=[dict(name=day, values=[float(Decimal(str(row['value'])) / 10000) if scale else row['value'] for row in group])
                           for day, group in zip(dates, observations, strict=True)]))
 
 

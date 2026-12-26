@@ -594,6 +594,9 @@ class ResearchAgent:
         task[CURVE_WRITING_POLICY] = 1
         task[LPR_POLICY] = 1
         task[NFRA_STATISTICS_POLICY] = 1
+        from .opportunity import POLICY as OPPORTUNITY_POLICY
+
+        task[OPPORTUNITY_POLICY] = 1
         task[SSE_FINANCIAL_OVERVIEW_POLICY] = 1
         task[ANNUAL_CASH_POLICY] = ANNUAL_CASH_VERSION
         task[BROKER_READING_POLICY] = 1

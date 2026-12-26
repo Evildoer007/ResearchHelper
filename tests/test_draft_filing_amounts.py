@@ -1,7 +1,5 @@
 """Current-report cells keep the stated duration, unit, scope and original row."""
 from copy import deepcopy
-import json
-from zipfile import ZipFile
 
 from lxml import html
 import pytest
@@ -93,13 +91,22 @@ def test_retained_brokerage_reconciles_both_segment_tables_to_the_same_statement
     from decimal import Decimal
     from researchhelper.draft_filing_amounts import segment_revenue_cells
 
-    retained = ROOT/'result/acceptance/autonomous-data-phase-9rmxvnaf'
-    if (retained/'task.json').is_file():
-        task = json.loads((retained/'task.json').read_bytes())
-    else:
-        with ZipFile(retained/'raw-qa.zip') as package:
-            task = json.loads(package.read('task.json'))
+    from tests.test_borderless_pdf_coordinates import load_brokerage_original
+
+    from io import BytesIO
+    import pdfplumber
+    from pypdf import PdfReader
+    from researchhelper.pdf_material import aligned_statement_part
+
+    task, raw = load_brokerage_original()
     original = next(row for row in task['source_records'] if row['kind']=='filing')
+    pages = PdfReader(BytesIO(raw)).pages
+    parts = [dict(locator=f'第{i}页', text=pages[i-1].extract_text()) for i in (115, 261, 262, 263, 264)]
+    with pdfplumber.open(BytesIO(raw)) as pdf:
+        page = pdf.pages[114]
+        words = page.extract_words(x_tolerance=1, y_tolerance=2, keep_blank_chars=False)
+        parts.insert(1, aligned_statement_part(words, page.width, page.height, 115))
+    original['snapshot']['material']['parts'] = parts
     scope = dict(code='600030.SH', periods=['20250630','20260630'])
     cells = segment_revenue_cells(original, scope)
     totals = [cell for cell in cells if cell['field']=='ths_revenue_stock']

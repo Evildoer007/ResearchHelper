@@ -142,6 +142,7 @@
     "modules/researchanalyzer/src/draft_analysis.py",
     "modules/researchanalyzer/src/judgment_review.py",
     "modules/researchanalyzer/src/market_review.py",
+    "modules/researchanalyzer/src/opportunity.py",
     "modules/researchanalyzer/src/numeric_integrity.py",
     "modules/researchanalyzer/src/review_answer_choices.py",
     "modules/thesisbuilder/module.md",

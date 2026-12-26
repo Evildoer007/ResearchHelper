@@ -142,7 +142,7 @@ for method, label in PE_ATTRIBUTION_METHODS.items():
 NAV_FIELDS = {'unit_nav', 'ths_unit_nvnf_fund'}
 BALANCE = {'ths_account_receivable_stock','ths_inventory_stock','ths_accounts_payable_stock'}
 FINANCIAL = BALANCE | {'ths_revenue_stock','ths_operating_cost_stock','ths_np_stock',
-             'ths_np_atoopc_stock','ths_ncf_from_oa_stock'}
+             'ths_np_atoopc_stock','ths_ncf_from_oa_stock', 'sse_common_profit', 'sse_adjusted_profit'}
 
 
 def _operating_review(task):

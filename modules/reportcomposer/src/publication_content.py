@@ -686,6 +686,17 @@ def client_report_brief(task=None):
         if scope['mode'] == 'by_question':
             editorial += '原问题要求投资机会且选择research时，按下列要求写作。'
         editorial += _INVESTMENT_OPPORTUNITY_BRIEF
+        from .opportunity import requested
+        if requested(task):
+            editorial += (
+                '按research_context.opportunity核对获利路径。每条用连贯段落完成一条可反驳的判断。'
+                'data.evidence_tests是同主体同期交叉检查。优先解释分歧，引用对应的两项计算。问题中的解释是假设，不当作事实。'
+                'data_refs照录observations.rows每行第一列的D编号，calculation_refs用A编号。'
+                '先问如果市场已经充分计价，为何仍有回报。没有一致预期数据时只写条件假设，不推断资金行为。'
+                '正文写出催化如何改变每股盈利、合理倍数、风险溢价或相对价格，以及什么条件满足后才有机会。'
+                '至少列出一种竞争解释和区分两者的可观察事实。失效情形单填risk，文末统一呈现。'
+                '提交前合并同一驱动，剔除孤立的数字复述。与经营数据不同期间的价格不可做事件归因。'
+                '没有支撑时说明为何暂不具备参与条件。不得杜撰市场预期、目标价、业绩或公布日期。')
     return brief + scoped_paragraphs + editorial + tracking
 
 
@@ -720,6 +731,16 @@ def report_writing_example(task=None):
         logic['payoff_tests'] = []
         logic['implication'] = '投资研究中，说明哪种收益可能来自哪项变化、适用于什么期限。'
         logic['risk'] = '指出哪项可观察变化会削弱收益路径或推翻行情判断。'
+    from .opportunity import requested
+    if task and 'argument' in logic and requested(task):
+        logic.update(argument=dict(
+            claim='给定期限内，标的在哪种条件下有何方向性或相对机会。',
+            evidence='结合本条引用的实际观察和计算，说明哪项差异值得关注。',
+            reasoning='说明现价可能反映的基线，哪条新增信息会改变这个基线，如何传到盈利或风险定价。',
+            condition='用可观察的催化和验证窗口界定参与条件，交代最重要的替代解释。'),
+            implication='写清谁能从何种重新定价中受益，为什么现在可能还有空间。',
+            risk='哪项指标发生什么变化会推翻该判断。',
+            detail_analysis='展开反向情形、传导的约束和能区分不同解释的后续观察。')
     if task is not None and type(task.get('draft_tracking_version')) is int and task['draft_tracking_version'] == 1:
         logic['tracking'] = None
     return dict(title='简短研究标题', conclusion='直接回答原问题，给出主要判断与关键分歧。',
@@ -746,6 +767,17 @@ def client_research_text(value, links=(), *, hide_unverified_amounts=False, edit
         nonlocal value, projected
         value, projected = _replace_prose_span(value, projected, span, replacement)
 
+    # Keep the timing and the caveat. Internal calculation descriptions
+    # belong in the linked workpaper, not in a client paragraph.
+    if section:
+        for pattern, replacement in (
+            (r'[，,]这是同一[^，。；]{1,36}字段在\d{8}与\d{8}之间的原值同比变化', ''),
+            (r'披露日期未核实，后续披露只作为验证条件，不作为已确认的期限内催化', '后续披露时间尚不确定'),
+            (r'(?:^|(?<=。))否则不成立。', ''),
+            (r'预期差只能是待验证假设[：:](?=若)', ''),
+        ):
+            for match in reversed(list(re.finditer(pattern, value))):
+                apply(match.span(), replacement)
     for match in reversed(list(_EDITORIAL_SENTENCE.finditer(value))):
         apply(match.span(), '')
     if hide_unverified_amounts:
@@ -1880,9 +1912,20 @@ def project_content(content,profile='standard',bindings=None,*,presented_data_re
     known_risks = risk_clause_keys(draft_risk_statements(draft)) if draft else set()
 
     def workpaper_note(value):
-        if draft_note_reader is not None:
-            return draft_note_reader(value)[0].strip()
-        return split_report_risks(value, known_risks)[0].strip()
+        reading = draft_note_reader(value)[0] if draft_note_reader is not None else split_report_risks(value, known_risks)[0]
+        if not draft or not draft.get('opportunity_review'):
+            return reading.strip()
+        # Keep methodological caveats in the detailed paper. Transport
+        # diagnostics and unresolved source IDs remain in the task log.
+        reading = compact_quantity_review(reading, reviewed=quantity_review_fragments(draft))[0]
+        for ref, label in labels.items():
+            if not ref.startswith('rh_') or ref not in reading:
+                continue
+            reading = reading.replace(label + '来源' + ref, label)
+            reading = reading.replace('来源' + ref, label).replace(ref, label)
+        parts = re.findall(r'[^。！？]+[。！？]?', reading)
+        return ''.join(part for part in parts if not re.search(
+            r'(?<![a-z0-9_])(?:draft|rh)_[a-z0-9_]+|该项数据缺少可核对的依据|不阻断报告', part)).strip()
     scope_labels=financial_scope_labels(content,draft.get('facts',[]) if draft else content.get('evidence',[]))
     if profile=='detailed':
         readable = bool(draft)
@@ -2310,6 +2353,73 @@ def _prepare_financial_period_copy(task, proposal, facts):
     return proposal,changes
 
 
+def _use_disclosed_measures(task, proposal, facts, calculations):
+    """Narrow a writer's shorthand to the disclosed field before quantity checks."""
+    from .draft_analysis import FINANCIAL
+    from .sse_financial_overview import FIELDS, freeze_replay, is_overview_flow, verified_report_refs
+    from .tinyshare_sources import analysis_field
+
+    financial = [row for row in facts if analysis_field(row) in FINANCIAL]
+    if (not financial or not all(map(is_overview_flow, financial))
+            or len({row.get('code') for row in facts if row.get('code')}) != 1):
+        return []
+    scope = dict(task_id=task['id'], research_version=task['version'], input_hash=task['input_hash'],
+                 intent=task['intent'], research_mode=task['research_mode'], source_records=task['source_records'],
+                 sse_financial_replay=freeze_replay(task))
+    verified = verified_report_refs(scope, facts)
+    if not verified or any(row['id'] not in verified for row in financial):
+        return []
+
+    measures = {row['id']: row['field'] for row in financial}
+    by_calc = {calc['id']: calc['data_refs'] for calc in calculations}
+    changes = []
+    window = sorted({row['period'] for row in facts if row.get('mainland_close_window')
+                     and row.get('field') == 'close' and row.get('value') is not None})
+
+    def revise(parent, key, path, refs):
+        text = parent[key] if isinstance(parent, list) else parent.get(key)
+        if not isinstance(text, str) or not refs or re.search('母公司报表|母公司口径|单体报表|优先股|永续债', text):
+            return
+        # Do not infer a reporting perimeter from the user's question. Each
+        # printed number must still match the selected period and field below.
+        edited = re.sub(r'合并(?:报表)?口径(?:的)?(?=经营现金流|经营活动产生的现金流量|扣非净利润|归母净利润)', '', text)
+        edited = re.sub(r'合并(?:报表)?口径(?=的?上交所(?:XBRL)?经营业绩概览)', '', edited)
+        if any(measures[ref] == 'sse_common_profit' for ref in refs):
+            edited = re.sub(r'(?<!扣非)归母(?:净利润|净利)?(?!公司)', FIELDS['sse_common_profit'][1], edited)
+            edited = edited.replace('同合并口径的归属于普通股股东的净利润', '同口径的归属于普通股股东的净利润')
+        if len(window) >= 2 and re.search(r'中报|年报|上半年|半年度', edited):
+            edited = re.sub(r'同期(?=(?:未复权)?收盘价)', f'{window[0]}至{window[-1]}', edited)
+        # Prospective failure conditions must not read like historical causation.
+        if key == 'risk' and '，则' in edited and not re.search('若|如果|一旦|假如|已经|已于', edited.split('，则', 1)[0]):
+            edited = '若' + edited
+        if edited != text:
+            parent[key] = edited
+            changes.append(dict(path=path, original=text, replacement=edited, reason='disclosed_financial_measure',
+                                data_refs=sorted(refs), financial_approval=False))
+
+    revise(proposal, 'conclusion', 'conclusion', verified)
+    for key in ('risks', 'reader_notes', 'workpaper_notes'):
+        if isinstance(items := proposal.get(key), list):
+            for index in range(len(items)):
+                revise(items, index, f'{key}.{index}', verified)
+    for index, logic in enumerate(proposal.get('logics', ()) or ()):
+        if not isinstance(logic, dict):
+            continue
+        refs = set(draft_logic_data_refs(logic))
+        links = logic.get('calculation_refs')
+        for ref in links if isinstance(links, list) else ():
+            if isinstance(ref, str):
+                refs.update(by_calc.get(ref, ()))
+        refs.intersection_update(verified)
+        for key in ('analysis', 'logic', 'implication', 'risk', 'detail_analysis'):
+            revise(logic, key, f'logics.{index}.{key}', refs)
+        for section in ('argument', 'tracking'):
+            if isinstance(fields := logic.get(section), dict):
+                for key in fields:
+                    revise(fields, key, f'logics.{index}.{section}.{key}', refs)
+    return changes
+
+
 def prepare_draft_client_copy(task, proposal, facts, organization=None, *, quantity_links=None, logic_exclusions=None):
     """Keep unapproved amount conversions out of a new client draft.
 
@@ -2338,6 +2448,12 @@ def prepare_draft_client_copy(task, proposal, facts, organization=None, *, quant
         from .draft_financial_scope import DraftFinancialScope
         financial_scope = DraftFinancialScope(task, available)
     calculations=current_analysis(task,facts).get('results',[])
+    if version >= 2:
+        adjustments.extend(_use_disclosed_measures(task, result, available, calculations))
+    submitted = result if adjustments else proposal
+    submitted_logics = submitted.get('logics', submitted.get('strategies', []))
+    if submitted is result:
+        submitted_logics = deepcopy(submitted_logics)
     quantities=re.compile(r'(?<![A-Za-z0-9_.,])[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:亿元|万元|元)')
     scales={'元':Decimal(1),'万元':Decimal(10000),'亿元':Decimal(100000000)}
     literal=organization in ('fact','comparison')
@@ -2548,7 +2664,7 @@ def prepare_draft_client_copy(task, proposal, facts, organization=None, *, quant
         adjustments.extend(review_draft_quantities(task, result, available, calculations,
             financial_scope=financial_scope, quantity_links=quantity_links, logic_exclusions=logic_exclusions))
         if logic_exclusions is not None:
-            original_logics = proposal.get('logics', proposal.get('strategies', []))
+            original_logics = submitted_logics
             for index, logic in enumerate(logics if isinstance(logics, list) else []):
                 if isinstance(logic, dict):
                     excluded = financial_scope.logic_exclusions(original_logics[index], logic, available)

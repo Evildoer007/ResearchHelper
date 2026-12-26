@@ -5,7 +5,7 @@ import re
 from .contracts import ContractError, DOCUMENT_CONTENT_INTENT, market_date
 
 
-REGISTRY_VERSION = 3
+REGISTRY_VERSION = 4
 ANNUAL = 'https://www.csrc.gov.cn/csrc/c101954/c7547588/content.shtml'
 ETF_PCF = 'https://www.sse.com.cn/disclosure/fund/etflist/'
 ETF_DISCLOSURE = 'https://www.csrc.gov.cn/csrc/c106256/c1653985/content.shtml'
@@ -110,17 +110,29 @@ _RECIPES = (
         '区分行业整体法、成分中位数和个股倍数。比较历史位置时明示窗口、成分处理和负分母口径。',
         '行业分类或权重变动会移动估值分位。倍数差异需结合增长、盈利品质与风险解释。',
         (('中证行业分类说明', INDEX_CLASSIFICATION), ('MSCI指数方法目录', INDEX_RETURNS))),
+    _recipe('industry.bank', '行业', '银行息差与信用成本', ('银行股', '银行业', '银行板块', '商业银行', '净息差', '银行个股'),
+        ('生息资产和负债成本', '净息差、贷款重定价节奏', '不良生成、信用成本、拨备及资本充足率'),
+        '用平均生息资产和同口径息差区分规模与价格贡献。将增量净利息收入与减值压力对照，再看可分配利润和资本约束。',
+        '存量不良率会受核销与扩表影响。区分行业监管数据、公司合并口径和单体口径，不能用拨备释放外推盈利。',
+        (('金融监管总局商业银行主要监管指标', 'https://www.nfra.gov.cn/cn/view/pages/ItemDetail.html?docId=1208453&generaltype=0&itemId=954'),),
+        industry='银行', since='2026-02-12'),
+    _recipe('industry.chip', '行业', '半导体库存与产能利用', ('半导体', '晶圆', '集成电路', '芯片', '封测'),
+        ('终端出货和渠道库存', '产能利用率、产品价格及毛利率', '资本支出、折旧与在建产能'),
+        '区分设计、制造与设备环节。用终端动销和库存周转验证补库持续性，制造端将稼动率改善与价格、折旧对照。',
+        '产量不等于销售。先进制程与成熟制程、设备交付与验收的时点不同，行业产量不能替代公司订单。',
+        (('工信部电子信息制造业运行情况', 'https://www.miit.gov.cn/gxsj/tjfx/dzxx/art/2026/art_92806ace120f403b8c87cb703721520f.html'),),
+        industry='半导体', since='2026-03-31'),
     _recipe('industry.broker', '行业', '券商业务拆解', ('券商', '证券公司', '证券板块', '证券行业'),
         ('经纪、投行、资管、利息净收入、自营投资收入', '成交额与融资活动', '净资本及风险敞口'),
         '按业务分解盈利驱动，分清经纪佣金率与成交量，自营收益与公允价值变动。',
         '协会行业汇总与上市公司报表的合并范围不同。区分统计汇总与经审计个体报表。',
         (('证券业协会年度行业经营统计', BROKERS),), industry='券商', since='2026-03-27'),
-    _recipe('industry.consumer', '行业', '消费量价与渠道', ('消费', '零售', '白酒', '餐饮'),
+    _recipe('industry.consumer', '行业', '消费量价与渠道', ('消费', '零售', '白酒', '餐饮', '家电', '食品饮料'),
         ('零售额及样本口径', '上市公司销量与售价', '渠道与库存'),
         '区分全市场零售额、企业营业收入、终端销量和价格。只在可比数量价格齐备时拆解贡献。',
         '核对产品和渠道结构变化。金额同比不能直接解释实际销量。',
         (('国家统计局社会消费品零售总额统计口径', CONSUMPTION),), industry='消费', since='2025-04-16'),
-    _recipe('industry.drug', '行业', '创新药商业化节点', ('创新药', '生物医药', '药品审评'),
+    _recipe('industry.drug', '行业', '创新药商业化节点', ('创新药', '生物医药', '药品审评', '医药企业', '医药行业'),
         ('临床试验登记', '监管批件或公告', '商业化收入、支付和适应症披露'),
         '用主体、适应症、辖区和日期匹配公开节点，再观察收入及费用的可能传导。',
         '区分试验登记、正式批准、商业销售与支付准入。以适用辖区的披露为准。',
@@ -282,6 +294,10 @@ def select_methods(task):
     general = [row for row in eligible if not row['industry']]
     scores = {row['id']: _match_count(text, row['terms']) for row in general}
     industry = [row for row in eligible if row['industry'] and any(term in text for term in row['terms'])]
+    if subject == '个股' and task.get('opportunity_review_version') == 1:
+        # Only an explicit business classification may add an industry lens.
+        industry = [row for row in _RECIPES if row['industry'] and row['effective_from'] <= cutoff
+                    and any(term in text for term in row['terms'] if term != '消费' or '消费品' in text)]
     if not (any(scores.values()) or industry or _BROAD_RESEARCH.search(text)
             or subject == '跨市场' and _CROSS_TASK.search(text)):
         return []

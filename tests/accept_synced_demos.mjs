@@ -191,7 +191,9 @@ try {
     await methods.getByText('全部登记方法', {exact:true}).click();
     check(index + ' all research method groups are available',
       (await methods.getByRole('heading',{level:3}).allTextContents()).join(',')==='个股,ETF,指数,事件,行业,宏观,跨市场'
-      && await methods.locator('[data-library-item]').count()===25);
+      && await methods.locator('[data-library-item]').count()===27
+      && await methods.getByText('银行息差与信用成本',{exact:true}).count()===1
+      && await methods.getByText('半导体库存与产能利用',{exact:true}).count()===1);
     await methods.getByText('财务质量',{exact:true}).click();
     const method=methods.locator('[data-library-item][open]');
     check(index + ' a method includes verifiable source and applicability',await method.locator('a[href^="https://"]').count()>0

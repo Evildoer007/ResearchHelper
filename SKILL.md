@@ -27,6 +27,8 @@ description: 从个股、ETF、指数、行业、产业链、事件或宏观问�
 
 明确核对A股代码、报告期、报表口径和登记财务指标时，acquisition提供direct_financial_report。若先返回get_limit_policy，以defer_delivery=True获取后重读该字段。账号策略可用后，直接将返回的财务请求交给session.draft出稿。已有读数无需重取，缺项按实际期间列示。归因和投资判断仍按完整流程研究。
 
+投资机会研究先看research_context.opportunity和writing_context.evidence_tests。用已登记计算交叉验证，按[收益来源与反证](references/research-methods.md#投资机会如何形成)组织论点。逐条核对出稿后的opportunity_review，缺乏依据的推论保留为条件判断。
+
 按[研究方法指南](references/knowledge.md#三从问题选择方法)选本题需要的步骤。knowledge_context.research_methods给出匹配方法的依据、顺序和反例。session.research_methods(task_id)可查看本任务的方法版本；确需浏览全库时才省略task_id。
 
 若acquisition返回direct_report，直接调用session.draft(task_id)。内核分别核对财务、公告目录、成分权重、指定日行情、最新读数和指定期间的宏观统计指标。宏观指标按地区、口径、频率和覆盖期匹配iFinD目录，多个序列仍匹配时列明缺项。相邻查询中的同日指向上一条明确的行情日或权重观察日。涨跌幅、折溢价和权重合计使用可核对的原值计算，缺项只影响对应内容。

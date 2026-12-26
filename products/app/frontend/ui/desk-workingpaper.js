@@ -48,7 +48,8 @@ global.RHDeskViews.workingpaper=function(task,ctx){
    const payoffText=payoffs.map(D.payoffConditionText).join('');
    const risk=payoffText&&typeof logic.risk==='string'&&logic.risk.endsWith(payoffText)
     ?logic.risk.slice(0,-payoffText.length).trim():logic.risk;
-   entries.push({kind:'draft',index,title:logic.title||'研究判断',displayHeading:logic.display_heading,judgment:logic.implication,analysis:p(logic.analysis),quotations,theory,notes:list(logic.reference_notes).filter(note=>typeof note==='string'),risk,premise:condition?.condition,rules:condition?.tracking?[condition.tracking]:[],payoffs,items:D.observations(facts),calculations,sources:sources.filter(row=>!cited.has(row.id)),missing});
+   const issues=list(paper.opportunity_review?.logics?.[index]?.issues);
+   entries.push({kind:'draft',index,title:logic.title||'研究判断',displayHeading:logic.display_heading,judgment:logic.implication,analysis:p(logic.analysis),quotations,theory,notes:[...list(logic.reference_notes),...issues].filter(note=>typeof note==='string'),risk,premise:condition?.condition,rules:condition?.tracking?[condition.tracking]:[],payoffs,items:D.observations(facts),calculations,sources:sources.filter(row=>!cited.has(row.id)),missing});
   });
  }
  {

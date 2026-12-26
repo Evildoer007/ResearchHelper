@@ -1463,12 +1463,15 @@ def _include_workpaper_coverage(main, coverage):
             item['status'] = 'numeric_table'
 
 
-def design(content,resources,*,profile='standard',theme=None,visual_profile=None):
+def design(content,resources,*,profile='standard',theme=None,visual_profile=None,archive=None):
     if not isinstance(profile,str) or profile not in PROFILES:raise ContractError('请选择标准报告或详细报告')
     if theme is None:theme=default_report_theme(content)
     if visual_theme(theme) is None:raise ContractError('配色未登记')
     draft_note_reader = None
+    frozen = content
     if content.get('report_kind') == 'research_draft':
+        from .draft_workflow import reviewed_edition
+        content = reviewed_edition(frozen, archive)
         from .drafts import render_with_note_reader
         from .draft_visuals import logic_figure_plan
         figure_plan = logic_figure_plan(content, report_profile=profile)
@@ -1592,6 +1595,11 @@ def design(content,resources,*,profile='standard',theme=None,visual_profile=None
       audience=projection['audience'],dataset=dataset,figure_coverage=coverage,content_hash=projection['content_hash'],title=next((b['text'] for b in blocks if b['kind']=='title'),'研究报告'),blocks=blocks)
     if content.get('synthetic'):
         data['synthetic'] = True
+    if content is not frozen:
+        # Preserve the archive identity for the preview, record a distinct
+        # digest for the derived edition. Neither source is rewritten.
+        data['edition_hash'] = projection['content_hash']
+        data['content_hash'] = hashlib.sha256(canonical(frozen).encode()).hexdigest()
     data['visual_sources']=deepcopy(specs)
     data['visual_catalogue_version'] = CATALOGUE_VERSION
     data=style_document(data,selected_visual)
@@ -1599,5 +1607,5 @@ def design(content,resources,*,profile='standard',theme=None,visual_profile=None
     return dict(document=data,html='<!doctype html>\n'+etree.tostring(tree,encoding='unicode',method='html'))
 
 
-def render_html(content,resources,*,profile='standard',theme=None,visual_profile=None):
-    return design(content,resources,profile=profile,theme=theme,visual_profile=visual_profile)['html']
+def render_html(content,resources,*,profile='standard',theme=None,visual_profile=None,archive=None):
+    return design(content,resources,profile=profile,theme=theme,visual_profile=visual_profile,archive=archive)['html']

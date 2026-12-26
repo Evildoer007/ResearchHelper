@@ -4801,6 +4801,10 @@ def client_writing_context(task, facts, *, prefer_current_pdf=True):
         group['value_policy'] = '金额单位未明确，原值保存在底稿；本次对客表述使用已登记相对比较，不换算为元、万元或亿元。'
     checked = current_analysis(task,facts)
     data['calculations'] = writing_calculations(task,facts,checked=checked)
+    from .opportunity import evidence_tests
+    if tests := evidence_tests(task, facts, checked.get('results', ())):
+        allowed = {row['id'] for row in data['calculations']}
+        data['evidence_tests'] = [test for test in tests if set(test['calculation_refs']) <= allowed][:12]
     if checked.get('quote_interval_gaps'):
         data['quote_interval_gaps'] = checked['quote_interval_gaps']
     if checked.get('nav_interval_gaps'):

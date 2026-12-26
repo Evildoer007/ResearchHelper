@@ -128,6 +128,75 @@ def retained_submission(task, facts=None):
     return None
 
 
+def needs_measure_review(content):
+    """Only revisit editions where exchange flows were explicitly screened out."""
+    draft = content.get('draft') or {}
+    if not content.get('sse_financial_replay') or not draft.get('opportunity_review'):
+        return False
+    from .sse_financial_overview import is_overview_flow
+    suppressed = {ref for logic in draft.get('logics', ()) for ref in logic.get('off_scope_data_refs', ())}
+    return any(row['id'] in suppressed and is_overview_flow(row) for row in draft.get('facts', ()))
+
+
+def reviewed_edition(content, archive):
+    """Recheck the same written reply against its frozen sources, without a new dispatch or write."""
+    if archive is None or not needs_measure_review(content):
+        return content
+    from .drafts import compose
+    from .opportunity import assess
+    from .reports import check_content
+    from .sse_financial_overview import verified_report_refs
+
+    check_content(content)
+    task = archive.get(content['task_id'], content['research_version'])
+    original = content['draft']
+    facts = original['facts']
+    if ((task.get('delivery') or {}).get('digest') != fingerprint(content)
+            or task.get('draft_report') != original or task.get('materials')
+            or task.get('input_hash') != content['input_hash']
+            or not verified_report_refs(content, facts)):
+        return content
+    reply = retained_submission(task, facts)
+    if not reply or reply['origin'] != original.get('origin'):
+        return content
+    renewed = normalize_report(reply['payload'], task, facts)
+    if not renewed.get('logics') or len(renewed['logics']) != len(original['logics']):
+        return content
+    draft = {**original, **renewed}
+    draft['opportunity_review'] = assess(task, draft)
+    reviewed = compose(dict(task, draft_report=draft))
+    if (needs_measure_review(reviewed) or reviewed['draft']['facts'] != facts
+            or reviewed['draft']['calculations'] != original['calculations']):
+        return content
+    return reviewed
+
+
+def workspace_edition(task, archive):
+    """Keep the archived chat summary and ResDesk on the same verified reading."""
+    delivery = task.get('delivery') or {}
+    draft = task.get('draft_report') or {}
+    if (archive is None or not draft.get('opportunity_review') or delivery.get('version') != task.get('version')
+            or not any(item.get('off_scope_data_refs') for item in draft.get('logics', ()))):
+        return task
+    try:
+        source = archive.report(task['id'], task['version'])
+        content = source['content']
+        if (source['digest'] != delivery.get('digest') or content.get('input_hash') != task.get('input_hash')
+                or content.get('draft') != draft):
+            return task
+        edition = reviewed_edition(content, archive)
+        if edition is content:
+            return task
+        projection = dict(task, draft_report=edition['draft'])
+        if any(q.get('answer') == draft.get('conclusion') for q in task['questions']):
+            projection['questions'] = [dict(q, answer=edition['draft']['conclusion'])
+                                       if q.get('answer') == draft['conclusion'] else q for q in task['questions']]
+        return projection
+    except ContractError:
+        # Preserve the task history even when its delivery cannot be read.
+        return task
+
+
 def _composed_draft_binding(task):
     draft = task['draft_report']
     return fingerprint(dict(task_id=task['id'], version=task['version'], batch=task['batch'],
@@ -317,6 +386,9 @@ def _apply_report(engine,task,submitted,facts,origin, *, timer, recovering_submi
         calculation_notes=[] if directory_only else copy.deepcopy(task['draft_analysis']['notes']),
         source_reader_version=task.get('draft_source_reader_version'),
         origin=origin if has_prose else 'data_outline')
+    from .opportunity import assess
+    if has_prose and (assessment := assess(task, draft)):
+        draft['opportunity_review'] = assessment
     from .market_calendar import daily_quote_review
     if review := daily_quote_review(task, draft['facts']):
         draft['daily_quote_review'] = review
@@ -983,6 +1055,11 @@ def _plan(engine, task, attempt):
             '优先iFinD固定API，批量复用已登记字段。基础财务使用codes、report_period、statement_type、indicators。')
     else:
         source_rule = '仅选择下方已登记的独立官方来源。'
+    if 'opportunity' in payload['research_context']:
+        source_rule += (
+            '按opportunity.priority_inputs选择最能区分主因与替代解释的证据，同时核对标的价格反应。'
+            '先减去已取得的同口径字段和期间，按主体、报告期和报表类型合并请求。'
+            '只为仍会改变交易判断的缺口补证。行业汇总不能代替公司事实，缺少同口径渠道就保留条件判断。')
     messages = [dict(role='system', content=(
         '你是ResearchHelper的取数规划器。本轮先生成研究初稿，不以完整核验为前置条件。'
         '只返回JSON对象，data_requests为取数列表。每项包含id、source、operation、parameters、question_ids、selection_reason。'
@@ -2290,6 +2367,10 @@ def _acquire_natural_draft(engine, task):
         _acquire_peer_financial(engine, task, peer_scope)
     elif industry_scope := industry_operating_scope(task):
         _acquire_industry_financial(engine, task, industry_scope)
+    from .opportunity import priced_study_ready, requested
+    if requested(task) and not _retained_plan(task) and priced_study_ready(task, observations(task)):
+        _notice(task, '取数规划', '已核对报告期和行情区间，直接分析经营变化与价格反应。')
+        return True
     return _acquire_planned(engine, task)
 
 
@@ -2533,7 +2614,9 @@ def _acquire_stated_research_inputs(engine, task):
         # A default consolidation basis is an inference for an open study.
         # Let the planner batch the named and explanatory fields together.
         # The normal post-plan coverage pass still fills any omitted cells.
-        plan_first = configured and task.get('run_mode') == 'model' and not financial_statement_labels(task['question'])
+        from .opportunity import requested
+        plan_first = (configured and task.get('run_mode') == 'model'
+                      and not financial_statement_labels(task['question']) and not requested(task))
         if not plan_first and (configured or overview_requests(task, finance, set())):
             _acquire_stated_financial(engine, task, finance, use_ifind=bool(configured))
         elif not plan_first:

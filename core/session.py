@@ -514,10 +514,11 @@ class Session:
         number = self.archive.get(task_id)["version"] if version is None else version
         report = self.agent.export(task_id, number)
         output = ('result', 'researchhelper', task_id)
-        if profile is not None or format!='html' or visual_profile is not None:
+        from researchhelper.draft_workflow import needs_measure_review
+        if profile is not None or format!='html' or visual_profile is not None or needs_measure_review(report['content']):
             from researchhelper.artifact_exporter import export_report
             directory = project_workspace_path(self.project, INSTALLATION, *output, 'exports')
-            receipt=export_report(report['content'],self.agent.resources,directory,
+            receipt=export_report(report['content'],self.agent.resources,directory,archive=self.archive,
                 profile='standard' if profile is None else profile,format=format,
                 theme=visual_theme,visual_profile=visual_profile)
             return Path(receipt['path'])

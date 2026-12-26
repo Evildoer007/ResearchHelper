@@ -36,10 +36,15 @@ def record(snapshot, operation='cmd_history_quotation', **extra):
 class DraftSourceTypesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (MATRIX, CPI_ARCHIVE, WEIGHTS, NAV)}
-        with gzip.open(MATRIX, 'rt') as stream:
-            cls.matrix = json.load(stream)
+        cls.hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (CPI_ARCHIVE, WEIGHTS, NAV)}
         cls.macro, _ = retained_cpi_run()
+
+    @property
+    def matrix(self):
+        # Only archive-dependent checks require this historical capture.
+        self.hashes.setdefault(MATRIX, hashlib.sha256(MATRIX.read_bytes()).hexdigest())
+        with gzip.open(MATRIX, 'rt') as stream:
+            return json.load(stream)
 
     @classmethod
     def tearDownClass(cls):

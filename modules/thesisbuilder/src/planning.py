@@ -602,6 +602,9 @@ def draft_research_context(task, limit=5000):
         intent_goal=INTENT_GOALS.get(task.get('intent'), ''), source_purposes=[], omitted_purposes=0,
         use='取数用途只说明待验证的问题，不证明判断成立；按原问题和实际证据取舍，不把初始用途当成结论。',
         automatic_plan_change=False, financial_approval=False, extra_model_calls=0)
+    from .opportunity import opportunity_plan
+    if opportunity := opportunity_plan(task):
+        result['opportunity'] = opportunity
     for source in task.get('source_records', []):
         if (not isinstance(source, dict) or source.get('task_id') != task.get('id')
                 or source.get('research_version') != task.get('version') or source.get('id') in rejected):

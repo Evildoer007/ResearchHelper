@@ -864,6 +864,23 @@ def recent_financial_catalog_requests(task):
                  selection_reason='依据已披露定期报告的标题和公告日期定位最近两个报告期。')]
 
 
+def _statement_dates(task, clause):
+    """Keep an explicitly dated price comparison out of the fiscal-period list."""
+    if task.get('opportunity_review_version') != 1:
+        return clause
+    from .market_calendar import stated_day_intervals
+    from .subject_scope import _blank_spans
+
+    spans = set()
+    for start, end, _, _ in stated_day_intervals(clause):
+        before = re.split('[，,。；;]', clause[:start])[-1]
+        after = re.split('[，,。；;]', clause[end:])[0]
+        market = r'股价|收盘|行情|涨跌|交易日|成交量|成交额|回撤|区间收益'
+        if re.search(market, before + after) and not re.search('报告期|会计期|财务区间', before + after):
+            spans.add((start, end))
+    return _blank_spans(clause, spans) if spans else clause
+
+
 def stated_financial_requests(task, *, clause=None):
     """Read scoped current A-share financial fields and their report periods."""
     from .draft_sources import _unquoted_local_scope
@@ -960,7 +977,7 @@ def stated_financial_requests(task, *, clause=None):
             label = '合并报表'
         else:
             continue
-        periods = _stated_report_periods(clause, full_fiscal_years=version >= STATED_FINANCIAL_FISCAL_YEAR_VERSION,
+        periods = _stated_report_periods(_statement_dates(task, clause), full_fiscal_years=version >= STATED_FINANCIAL_FISCAL_YEAR_VERSION,
                                          filing_names=version >= STATED_FINANCIAL_VERSION)
         if not periods:
             continue
