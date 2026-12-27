@@ -88,7 +88,8 @@
   line-height: 19px;
 }
 
-.setup-page .optionhelper-scale-row select {
+/* Once enhanced, the visible trigger owns the width, not the hidden select. */
+.setup-page .optionhelper-scale-row > select {
   width: 132px;
   min-width: 132px;
   min-height: 44px;
@@ -99,9 +100,36 @@
   color: var(--color-ink);
 }
 
+.optionhelper-scale-row > .optionhelper-choice { flex: none; }
+
+#interface-scale ~ .choice-menu {
+  left: auto;
+  right: 0;
+  width: max-content;
+  min-width: max(100%, 112px);
+}
+
+#interface-scale ~ :is(.choice-trigger, .choice-menu) .choice-label {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (pointer: fine) {
+  #interface-scale ~ .choice-menu:not([hidden]) {
+    display: flex;
+    flex-direction: column;
+  }
+  #interface-scale ~ .choice-menu .choice-option {
+    flex: 0 1 34px;
+    min-height: 30px;
+    padding-block: 5px;
+  }
+}
+
 @media (max-width: 620px) {
   .setup-page .optionhelper-scale-row { align-items: stretch; flex-direction: column; gap: 10px; }
-  .setup-page .optionhelper-scale-row select { width: 100%; }
+  .setup-page .optionhelper-scale-row > select { width: 100%; }
 }
 
 .setup-page .optionhelper-general-status { margin: var(--space-md) 0 0; }

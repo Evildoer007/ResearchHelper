@@ -901,6 +901,8 @@ function renderTaskList(){
   const label=$('#task-list-label'),catalogName=showArchived?'归档任务':'最近任务';
   const scroll=label.textContent===catalogName?rail.scrollTop:0;
   label.textContent=catalogName;
+  label.hidden=showArchived;
+  $('.rail-archive-back').hidden=!showArchived;
   const rows=visibleTasks.map(task=>({
     id:task.id,title:taskTitle(task),date:taskListDate(task),
     state:task.archive_unreadable?'unreadable':task.status==='运行中'?'running':'idle',
@@ -2827,6 +2829,26 @@ function savedReportRows(){
       reportLink(savedReportURL(task.id,version),'library-row',body)];
   }).join('');
 }
+function filterReportLibrary(resetScroll=false){
+  const input=$('#dialog [data-report-search]'),results=$('#report-library-results');
+  const normalize=value=>value.normalize('NFKC').toLocaleLowerCase();
+  const words=normalize(input.value).trim().split(/\s+/).filter(Boolean);
+  let total=0,matched=0;
+  for(const section of results.querySelectorAll('.library-section')){
+    let visible=false;
+    for(const row of section.querySelectorAll('.library-row')){
+      const text=normalize(row.textContent);
+      row.hidden=!words.every(word=>text.includes(word));
+      total++;
+      if(!row.hidden){visible=true;matched++}
+    }
+    section.hidden=!visible;
+  }
+  const empty=results.querySelector('[data-empty-reports]');
+  empty.hidden=matched>0;
+  empty.textContent=matched?'':total?'没有匹配的报告':'暂无报告';
+  if(resetScroll)results.scrollTop=0;
+}
 function refreshOpenReportLibrary(){
   const host=$('#dialog[open] [data-saved-reports]');
   if(!host)return;
@@ -2835,12 +2857,10 @@ function refreshOpenReportLibrary(){
   const focus=host.contains(document.activeElement)?document.activeElement:null;
   host.innerHTML=rows;
   host.renderedRows=rows;
-  host.hidden=!rows;
-  const empty=$('#dialog [data-empty-reports]');
-  if(empty)empty.hidden=!!rows;
+  filterReportLibrary();
   if(focus){
     const match=[...host.children].find(row=>focus.dataset.task?row.dataset.task===focus.dataset.task:row.href===focus.href);
-    focusWorkspaceControl(match,host.firstElementChild||$('#dialog button'));
+    focusWorkspaceControl(match,$('#dialog [data-report-search]'));
   }
 }
 function openReportLibrary(onlyExamples=false){
@@ -2860,8 +2880,23 @@ function openReportLibrary(onlyExamples=false){
   const reports='<section class="library-section" data-saved-reports aria-label="已保存报告" hidden></section>';
   const featured=showcase?'<section class="library-section" aria-label="报告案例"><h3>报告案例</h3>'+showcase+'</section>':'';
   const cases=examples.length?'<section class="library-section" aria-label="研究案例"><h3>研究案例</h3>'+examples.join('')+'</section>':'';
-  modal('报告库',featured+reports+cases+(featured||cases?'':'<p data-empty-reports>暂无报告</p>'));
+  modal('报告库',
+    '<input type="search" data-report-search aria-label="搜索报告或任务" placeholder="搜索报告或任务" aria-controls="report-library-results" autocomplete="off">'+
+    '<div id="report-library-results">'+featured+reports+cases+'<p role="status" data-empty-reports hidden></p></div>');
+  const input=$('#dialog [data-report-search]');
+  input.addEventListener('input',()=>filterReportLibrary(true));
+  input.addEventListener('keydown',event=>{
+    if(event.isComposing||event.keyCode===229)return;
+    if(event.key==='Escape'){
+      event.preventDefault();
+      $('#dialog').close();
+    }else if(event.key==='ArrowDown'){
+      event.preventDefault();
+      focusWorkspaceControl($('#report-library-results .library-row:not([hidden])'),input);
+    }
+  });
   refreshOpenReportLibrary();
+  input.focus({preventScroll:true});
   void refreshTaskIndex();
 }
 function modal(title,content){modalGeneration+=1;reportVersionDialog=null;closeArchivedFiles();syncReportVersionControls();window.RHTaskMenu?.close();previousFocus=document.activeElement;$('#dialog-title').textContent=title;$('#dialog-content').innerHTML=content;window.RHChoice.enhanceSelects($('#dialog-content'));$('#dialog').showModal()}
@@ -3698,7 +3733,11 @@ document.addEventListener('click',async event=>{
     }
     else if(action==='close')$('#dialog').close();
     else if(action==='tasks')toggleTasks();
-    else if(action==='archived-tasks'){showArchived=!showArchived;renderTaskList()}
+    else if(action==='archived-tasks'||action==='return-recent'){
+      showArchived=action==='archived-tasks'&&!showArchived;
+      renderTaskList();
+      focusWorkspaceControl(showArchived?$('.rail-archive-back'):$('#task-list [data-task]'),$('.rail-new-task'));
+    }
     else if(action==='dismiss-tasks')closeTasks({restoreFocus:true});
     else if(['start','resume','cancel','update','retry-save','finish-draft'].includes(action))await taskAction(action);
     else if(action==='export')await exportReport({format:button.dataset.exportFormat});

@@ -9,7 +9,16 @@
     <button type="button" data-mode="desk" aria-pressed="false" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7V4h8v3M3 7h18v13H3zM3 12h18M10 11v3h4v-3"/></svg>ResDesk</button>
   </div>
 </section>
-<button class="rail-new-task" type="button" data-action="new"><span aria-hidden="true">＋</span><span class="rail-new-task__label">新建任务</span></button><section class="task-rail" aria-label="任务历史"><p class="rail-section-label" id="task-list-heading"><span id="task-list-label">最近任务</span></p><div class="task-list" id="task-list" data-task-list></div></section>
+<button class="rail-new-task" type="button" data-action="new"><span aria-hidden="true">＋</span><span class="rail-new-task__label">新建任务</span></button>
+<section class="task-rail" aria-label="任务历史">
+  <p class="rail-section-label" id="task-list-heading">
+    <span id="task-list-label">最近任务</span>
+    <button type="button" class="rail-archive-back" data-action="return-recent" aria-label="返回最近任务" aria-controls="task-list" title="返回最近任务" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>归档任务
+    </button>
+  </p>
+  <div class="task-list" id="task-list" data-task-list></div>
+</section>
 <footer class="rail-footer" data-account-menu-root>
   <button class="rail-account-trigger" type="button" data-account-menu-toggle aria-haspopup="menu" aria-controls="account-menu" aria-expanded="false"><img class="rail-account-trigger__mark" src="brand.svg" width="22" height="22" alt="" aria-hidden="true"><strong class="rail-account-trigger__name" data-account-label>离线研究</strong></button>
   <button class="rail-help-trigger" type="button" data-user-guide aria-label="打开使用说明" title="使用说明"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.7 9a2.4 2.4 0 0 1 4.6 1c0 1.5-2.3 1.7-2.3 3.3"/><path d="M12 16.5h.01"/></svg></button>

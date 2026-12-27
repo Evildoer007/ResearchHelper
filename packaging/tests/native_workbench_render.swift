@@ -320,7 +320,7 @@ struct NativeWorkbenchRender {
       owner.openSettings()
       try wait {
         truth(
-          "!!document.querySelector('.workspace-settings-dialog iframe:not([hidden])')?.contentDocument?.querySelector('#preferences')",
+          "!!document.querySelector('.workspace-settings-dialog iframe:not([inert])')?.contentDocument?.querySelector('#preferences')",
           owner.webView)
       }
       if width < 620 {
@@ -340,6 +340,27 @@ struct NativeWorkbenchRender {
       _ = try script(
         "document.querySelector('.workspace-settings-dialog iframe').contentDocument.querySelector('.settings-close').click();true",
         owner.webView)
+    }
+    // Exercise first layout at the saved page zoom, not only changes in a live frame.
+    let view = owner.webView!
+    owner.window.setContentSize(NSSize(width: 940, height: 800))
+    for scale: CGFloat in [0.8, 0.9, 1, 1.1, 1.25, 1.4] {
+      try wait { truth("!document.querySelector('.workspace-settings-dialog')", view) }
+      view.pageZoom = scale
+      _ = try script("window.dispatchEvent(new CustomEvent('researchhelper:zoom',{detail:{scale:\(scale)}}))", view)
+      owner.openSettings()
+      try wait { truth("!!document.querySelector('.workspace-settings-dialog iframe:not([inert])')?.contentDocument?.querySelector('#interface-scale')", view) }
+      try check("settings opens within its native frame at \(scale)", truth("""
+        (() => {
+          const frame = document.querySelector('.workspace-settings-dialog iframe');
+          const doc = frame.contentDocument, select = doc.querySelector('#interface-scale');
+          const box = doc.querySelector('.setup-card').getBoundingClientRect();
+          const trigger = select.parentElement.querySelector('.choice-trigger').getBoundingClientRect();
+          return Number(select.value) === \(scale) && Math.abs(box.width-frame.clientWidth) <= 2 &&
+            box.left >= -1 && trigger.width > 0 && trigger.right <= frame.clientWidth + 1;
+        })()
+        """, view))
+      _ = try script("\(settingsFrame).contentDocument.querySelector('.settings-close').click();true", view)
     }
     try check(
       "unsent research preserved throughout native views",

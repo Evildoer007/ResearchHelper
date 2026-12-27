@@ -27,7 +27,30 @@ html[data-browser-scale] .task-search-dialog {
   justify-content: space-between;
   gap: 8px;
 }
+.task-rail .rail-archive-back:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 28px;
+  padding: 0 6px 0 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  font: inherit;
+  color: var(--color-ink-soft);
+}
+.task-rail .rail-archive-back svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.task-rail .rail-archive-back:is(:hover, :focus-visible) { background: var(--glass-soft); color: var(--color-ink); }
 @media (max-width: 700px), (pointer: coarse) {
+  .task-rail .rail-archive-back:not([hidden]) { min-height: 44px; }
   .task-search-dialog :is(input, button) { min-height: 44px; }
   .task-rail .rail-task-search { width: 44px; height: 44px; flex: none; }
 }

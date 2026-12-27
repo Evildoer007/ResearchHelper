@@ -93,7 +93,19 @@ try{
   await page.keyboard.press('Escape');
   check('task search returns focus to its trigger',await rail.locator('.rail-task-search').evaluate(el=>el===document.activeElement));
   await page.locator('[data-account-menu-toggle]').click();
+  await page.locator('#account-menu [data-action=archived-tasks]').click();
+  const back=rail.getByRole('button',{name:'返回最近任务',exact:true});
+  check('archive has a direct return even without archived rows',await back.isVisible());
+  await back.click();
+  check('one click restores recent tasks',await rail.locator('#task-list-label').innerText()==='最近任务'&&!await back.isVisible());
+  await page.locator('[data-account-menu-toggle]').click();
   await page.locator('#account-menu [data-action=library]').click();
+  const reportSearch=page.locator('#dialog [data-report-search]');
+  await reportSearch.fill('券商');
+  check('library finds the broker case across sections',await page.locator('#dialog [data-history]:visible').count()===1&&await page.locator('#dialog [data-history=broker]').isVisible());
+  await reportSearch.fill('无此报告ZZZ');
+  check('unmatched library query hides empty groups',await page.locator('#dialog .library-section:visible').count()===0&&await page.locator('#dialog [data-empty-reports]').isVisible());
+  await reportSearch.fill('');
   check('all six research examples stay accessible in the report library',
     await page.locator('#dialog [aria-label="研究案例"] [data-history]').count()===6);
   await page.locator('#dialog [data-action=close]').click();
@@ -640,12 +652,29 @@ try{
   await settingsDialog.screenshot({path:path.join(output,'settings-general.png'),animations:'disabled'});
   record.screens.push('settings-general.png');
   await frame.locator('[data-theme-set=dark]').click();
+  const priorViewport=page.viewportSize();
+  await page.setViewportSize({width:940,height:800});
   for(const scale of [.8,.9,1,1.1,1.25,1.4]){
     await frame.locator('#interface-scale').selectOption(String(scale));
     check('OH six scale option '+scale,await frame.locator('#interface-scale').inputValue()===String(scale));
+    await page.waitForFunction(scale=>Number(document.documentElement.dataset.uiScale)===scale,scale);
+    const trigger=frame.locator('#interface-scale ~ .choice-trigger');
+    await trigger.press('Enter');
+    const menu=frame.locator('#interface-scale ~ .choice-menu');
+    await menu.waitFor({state:'visible'});
+    check('settings content fits and percentages stay on one line at '+scale,await menu.evaluate(list=>{
+      const pane=list.closest('.settings-options'),labels=list.querySelectorAll('.choice-label');
+      return pane.scrollWidth<=pane.clientWidth+1&&labels.length===6&&[...labels].every(label=>{
+        const range=document.createRange();range.selectNodeContents(label);
+        return range.getClientRects().length===1;
+      });
+    }));
+    await page.keyboard.press('Escape');
+    await menu.waitFor({state:'hidden'});
     check('settings scale fits '+scale,await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   }
   await frame.locator('#interface-scale').selectOption('1');
+  await page.setViewportSize(priorViewport);
   check('settings shows five sections and leaves sign-out in the workspace menu',
     JSON.stringify(await frame.locator('.settings-nav a').evaluateAll(links=>links.map(link=>link.hash)))===
       JSON.stringify(['#preferences','#runtime','#model','#data','#storage'])&&

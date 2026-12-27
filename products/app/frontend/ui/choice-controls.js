@@ -128,6 +128,10 @@ function setChoiceOpen(choice, open, { focus = false } = {}) {
   }
   if (open && focus) {
     const selected = menu.querySelector('[role="option"][aria-selected="true"]:not([disabled])') || menu.querySelector('[role="option"]:not([disabled])');
+    if (selected && choice.closest('.optionhelper-scale-row') && menu.scrollHeight > menu.clientHeight) {
+      // Scroll only the list. Moving the settings pane would also move its trigger.
+      menu.scrollTop = selected.offsetTop - (menu.clientHeight - selected.offsetHeight) / 2;
+    }
     selected?.focus({ preventScroll: true });
   } else if (!open && focus) {
     trigger.focus({ preventScroll: true });

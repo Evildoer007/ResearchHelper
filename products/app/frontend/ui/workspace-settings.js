@@ -54,7 +54,7 @@
         url.searchParams.set('instance',instance);
         url.searchParams.set('scale',String(readScale()));
         frame = document.createElement('iframe');frame.title = '设置中心';
-        frame.hidden = true;frame.inert = true;
+        frame.inert = true;
         const current = frame;
         current.addEventListener('error',()=>failLoad(current),{once:true});
         loadState = 'loading';status.textContent = '正在加载设置…';retry.hidden = true;
@@ -101,7 +101,7 @@
         if (message.type === 'researchhelper.settings-ready') {
           if(loadState!=='loading')return;
           clearLoadTimer();loadState='ready';
-          frame.hidden = false;frame.inert = false;loading.hidden = true;close.hidden = true;
+          frame.inert = false;loading.hidden = true;close.hidden = true;
           sendToFrame('scale',{scale:readScale()});
           awaitingFocus = true;
           handOffFocus();
