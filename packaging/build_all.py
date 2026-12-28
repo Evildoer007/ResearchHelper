@@ -12,7 +12,7 @@ import traceback
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from source_snapshot import source_files, freeze_sources, digest
 from build_environment import verify_environment
-from artifact_integrity import verify_directory
+from artifact_integrity import DEMO_DELTA, demo_member, verify_directory
 from build_progress import stage as build_stage, run_logged
 from persist_build_python import persist
 
@@ -152,9 +152,19 @@ def verify_release_binding(release, payload, target, *, source_root=None, retain
                 if source.name in files:
                     raise RuntimeError('冻结源码中的研究内核文件重名')
                 files[source.name] = checksum
-        runtime = Path(payload) / 'demo/researchhelper'
-        verify_runtime(runtime, {'files': files})
-        expected = runtime_manifest((runtime / 'VERSION').read_text().strip(), files)
+        demo = release.get('directory_artifacts', {}).get('demo', {})
+        if demo.get('layout') == DEMO_DELTA:
+            runtime_files = {Path(name).name: value for name, value in demo['files'].items()
+                             if Path(name).parent == Path('researchhelper')
+                             and (name.endswith('.py') or name == 'researchhelper/VERSION')}
+            if runtime_files != files:
+                raise RuntimeError('demo共享内核与冻结源码不一致')
+            version = demo_member(demo, 'researchhelper/VERSION').decode().strip()
+        else:
+            runtime = Path(payload) / 'demo/researchhelper'
+            verify_runtime(runtime, {'files': files})
+            version = (runtime / 'VERSION').read_text().strip()
+        expected = runtime_manifest(version, files)
     else:
         expected = runtime_identity(Path(source_root) if source_root else Path(payload).parents[2])
     if release.get('platform') != target or release.get('runtime') != expected or release.get('version') != expected['version']:

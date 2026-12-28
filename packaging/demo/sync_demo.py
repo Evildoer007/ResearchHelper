@@ -16,7 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'packaging'))
-from artifact_integrity import verify_directory
+from artifact_integrity import DEMO_DELTA, demo_member, verify_directory
 from build_current import build_lock, verify_current_build, write_record
 from release_retention import permanent_cleanup_enabled
 
@@ -119,7 +119,8 @@ def release_files(candidate, version):
     files = {release_name(name): value for name, value in verified['files'].items()}
     if any(not isinstance(value, str) or not re.fullmatch('[0-9a-f]{64}', value) for value in files.values()):
         raise ValueError('发布文件摘要格式不符')
-    manifest = json.loads((source / 'manifest.json').read_text())
+    manifest = json.loads(demo_member(artifact, 'manifest.json') if artifact.get('layout') == DEMO_DELTA
+                          else (source / 'manifest.json').read_bytes())
     runtime = manifest.get('runtime', {})
     if (manifest.get('source') != 'ResearchHelper' or manifest.get('version') != version or
             runtime.get('version') != version or runtime.get('protocol_id') != 'researchhelper.module-request' or
@@ -391,7 +392,12 @@ def sync_current(candidate_path, package_path, browser_path, *, root=ROOT, recov
                             raise RuntimeError('恢复副本与原文件不一致')
                     staged = stage / str(index) / name
                     staged.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(source / ('manifest.json' if name == 'researchhelper-release.json' else name), staged)
+                    entry = 'manifest.json' if name == 'researchhelper-release.json' else name
+                    artifact = candidate['directory_artifacts']['demo']
+                    if artifact.get('layout') == DEMO_DELTA:
+                        staged.write_bytes(demo_member(artifact, entry))
+                    else:
+                        shutil.copyfile(source / entry, staged)
                     if digest(staged) != files[name]:
                         raise RuntimeError('暂存文件与发布清单不一致')
                 if acceptance(candidate_path, package_path, browser_path, root) != (candidate, evidence):

@@ -28,7 +28,8 @@
 |tests/|跨层验证，单层测试留在所属目录|
 |assets/、LICENSES/|离线资源、图标与许可|
 |data/、result/|本地数据、报告、现版候选和必要验收样本|
-|dist/、versions/|当前安装包与内容寻址清单|
+|dist/|当前macOS安装包与Skill压缩包|
+|versions/|切换期间的回退文件及旧版清单|
 |demo/|主项目生成的展示副本|
 
 研究实现只维护一份。生成的App、独立Skill和demo使用自包含内核，不依赖开发仓库绝对路径。不要修改.skills中的安装副本或把界面逻辑另外复制进demo。

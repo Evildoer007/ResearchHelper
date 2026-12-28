@@ -337,7 +337,9 @@ def accept_current(selected, root=ROOT):
     candidate = verify_current_build(selected, root, check_downloads=False)
     if candidate['platform'] != 'macos':
         raise RuntimeError('当前包后运行验收仅支持macOS；未声称Windows实机通过')
-    out = Path(tempfile.mkdtemp(prefix='postbuild-' + selected.parent.name + '-', dir=root/'result/acceptance'))
+    acceptance = root / 'result/acceptance'
+    acceptance.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix='postbuild-' + selected.parent.name + '-', dir=acceptance))
     record = {'status': 'running', 'candidate': str(selected), 'manifest_sha256': candidate['manifest_sha256'],
               'model_calls': 0, 'real_data_requests': 0, 'production_store_touched': False,
               'native_window_opened': False, 'installed': False, 'all_prd_accepted': False,

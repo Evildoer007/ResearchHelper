@@ -16,8 +16,8 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from artifact_integrity import directory_record, verify_directory
-from build_all import build_candidate, verify_release_binding, temporary_build_workspace
+from artifact_integrity import DEMO_DELTA, directory_record, freeze_demo_delta, verify_directory
+from build_all import build_candidate, is_owned_build_workspace, verify_release_binding, temporary_build_workspace
 from source_snapshot import digest, source_files
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,15 +74,14 @@ def build_lock(root):
             release()
 
 
-def archive_file(file, root):
-    """Retain exact delivery bytes by product, version and full content hash."""
+def archive_path(file, root, value):
+    """Address a rollback file without creating it."""
     file, root = Path(file), Path(root).resolve()
     skill = re.fullmatch(r'ResearchHelper-Skill-(\d+\.\d+\.\d+)\.zip', file.name)
     app = re.fullmatch(r'ResearchHelper-(\d+\.\d+\.\d+)-(?:arm64\.dmg|windows-x64-setup\.exe)', file.name)
     match = skill or app
-    if file.is_symlink() or not file.is_file():
-        raise RuntimeError('交付物不是普通文件：' + str(file))
-    value = digest(file)
+    if not re.fullmatch('[0-9a-f]{64}', value):
+        raise RuntimeError('交付物摘要格式无效')
     if match:
         folder = root / 'versions' / ('skill' if skill else 'app') / ('v' + match.group(1)) / value
     elif file.name == 'current-release.json':
@@ -92,7 +91,17 @@ def archive_file(file, root):
         raise RuntimeError('交付目录含非交付文件，拒绝覆盖：' + file.name)
     if folder.is_symlink() or any(parent.is_symlink() for parent in folder.parents if parent != root):
         raise RuntimeError('版本归档路径不能是符号链接')
-    target = folder / file.name
+    return folder / file.name
+
+
+def archive_file(file, root):
+    """Retain exact delivery bytes by product, version and full content hash."""
+    file = Path(file)
+    if file.is_symlink() or not file.is_file():
+        raise RuntimeError('交付物不是普通文件：' + str(file))
+    value = digest(file)
+    target = archive_path(file, root, value)
+    folder = target.parent
     if target.exists():
         if target.is_symlink() or digest(target) != value:
             raise RuntimeError('已有内容寻址归档不一致：' + str(target))
@@ -108,7 +117,7 @@ def archive_file(file, root):
     finally:
         temporary.unlink(missing_ok=True)
     write_record(folder / 'artifact.json', {'filename': file.name, 'sha256': value,
-                 'version': match.group(1) if match else None,
+                 'version': folder.parent.name[1:] if file.name != 'current-release.json' else None,
                  'status': 'retained_bytes', 'formal_release_verified': False})
     return target
 
@@ -251,8 +260,41 @@ def current_sources_match(root, expected):
         raise RuntimeError('源码或源清单已变化，拒绝把旧快照写入当前交付')
 
 
+def _verify_previous_delivery(root, prior, files):
+    """Never replace an edited download or an unrelated candidate."""
+    if not prior:
+        if macos_candidate_marker(root).exists() or files:
+            raise RuntimeError('现有安装包或回执无法确认归属，已保留下载目录')
+        return
+    record, old = prior
+    manifest = record.with_name('release-manifest.json')
+    if (manifest.is_symlink() or digest(manifest) != old['manifest_sha256']
+            or json.loads(manifest.read_bytes())['artifacts'] != old['artifacts']):
+        raise RuntimeError('上一版交付清单不完整，已保留下载目录')
+    expected = {Path(item['path']).name: item['sha256'] for item in old['artifacts'].values()}
+    if any(expected.get(file.name) != digest(file) for file in files):
+        raise RuntimeError('现有安装包与上次交付不符，已保留原文件')
+
+
+def _accept_staged(record, receipt, root):
+    """Exercise the bytes in our owned scratch workspace before replacing dist."""
+    from accept_current import accept_current
+    from release_retention import _accepted_current_candidate
+    accepted = accept_current(record, root)
+    if accepted.get('status') != 'scoped_passed':
+        raise RuntimeError('离线验收失败，未替换上一版')
+    receipt['postbuild_acceptance'] = {
+        'status': accepted['status'], 'path': accepted['receipt'], 'sha256': digest(accepted['receipt'])}
+    write_record(record, receipt)
+    if not _accepted_current_candidate(root, record, staged=True):
+        raise RuntimeError('离线验收回执与暂存包不匹配，未替换上一版')
+    current_sources_match(root, receipt['source_hashes'])
+    verify_current_build(record, root, check_downloads=False)
+
+
 def materialize_candidate(root, built, temporary):
-    """Keep only demo, product manifests and receipts; not a second bare App/runtime."""
+    """Publish one checked delivery. Keep old bytes only until acceptance completes."""
+    from release_retention import single_delivery_enabled
     current_sources_match(root, built['source_hashes'])
     original = Path(built['payload'])
     release = json.loads((original / 'release-manifest.json').read_text())
@@ -263,13 +305,17 @@ def materialize_candidate(root, built, temporary):
     from reconcile_delivery import reconcile_downloads
     reconcile_downloads(root,delivery)
     prior = active_macos_candidate(root) if platform == 'macos' else None
-    previous = archive_deliveries(delivery, root)
+    compact = platform == 'macos' and single_delivery_enabled(root)
+    existing = delivery_entries(delivery, root)
+    if compact:
+        _verify_previous_delivery(root, prior, existing)
+    previous = [archive_path(file, root, digest(file)) for file in existing]
     downloads = Path(temporary) / 'downloads'
     downloads.mkdir()
     artifacts = {}
     for name, item in release['artifacts'].items():
         source = Path(item['path'])
-        archived = archive_file(source, root)
+        archived = delivery / source.name if compact else archive_file(source, root)
         shutil.copyfile(source, downloads / source.name)
         artifacts[name] = dict(item, path=str(archived))
     if len(artifacts) != 2:
@@ -277,7 +323,6 @@ def materialize_candidate(root, built, temporary):
     record_id = Path(built['log']).parent.name
     output = root / 'result/build-candidates' / record_id
     output.mkdir(parents=True, exist_ok=False)
-    shutil.copytree(original / 'demo', output / 'demo')
     components = {}
     for name, item in release['component_manifests'].items():
         file = output / (name + '-manifest.json')
@@ -286,10 +331,16 @@ def materialize_candidate(root, built, temporary):
             raise RuntimeError('产品清单复制不一致：' + name)
         components[name] = {'path': str(file), 'sha256': item['sha256']}
     predecessor = {}
-    if prior and previous:
+    if compact:
+        predecessor['storage'] = 'single_delivery'
+        demo = freeze_demo_delta(original / 'demo', output)
+    else:
+        shutil.copytree(original / 'demo', output / 'demo')
+        demo = directory_record(output / 'demo')
+    if prior and (previous or (compact and prior[1].get('storage') == 'single_delivery')):
         predecessor['previous_macos_candidate'] = {'path': str(prior[0]), 'manifest_sha256': prior[1]['manifest_sha256']}
     release.update(**predecessor, artifacts=artifacts, component_manifests=components,
-                   directory_artifacts={'demo': directory_record(output / 'demo')})
+                   directory_artifacts={'demo': demo})
     write_record(output / 'release-manifest.json', release)
     verify_release_binding(release, output, platform, source_root=root)
     verify_directory(release['directory_artifacts']['demo'], output)
@@ -303,10 +354,18 @@ def materialize_candidate(root, built, temporary):
     record = output / 'candidate.json'
     write_record(record, receipt)
     try:
+        if compact:
+            _accept_staged(record, receipt, root)
+        if set(archive_deliveries(delivery, root)) != set(previous):
+            raise RuntimeError('打包期间下载目录有变化，未替换')
         replace_delivery(downloads, delivery, archived={file.name: file.parent.name for file in previous})
     except BaseException:
         receipt['status'] = 'failed_local_delivery'
         write_record(record, receipt)
+        if compact:
+            delta = Path(demo['path'])
+            if delta.is_file() and not delta.is_symlink() and digest(delta) == demo['archive_sha256']:
+                delta.unlink()
         raise
     receipt.update(status='built_local_candidate', dist_updated=True)
     try:
@@ -389,11 +448,15 @@ def build_current(root=ROOT, *, builder=build_candidate, install_skill=True):
     download_inventory(root, target)
     with build_lock(root):
         reconcile_downloads(root,target)
-        delivery_entries(target, root)
-        parent = root / 'result/build-work';parent.mkdir(parents=True, exist_ok=True)
+        downloads = delivery_entries(target, root)
+        from release_retention import single_delivery_enabled
+        if sys.platform == 'darwin' and single_delivery_enabled(root):
+            _verify_previous_delivery(root, active_macos_candidate(root), downloads)
+        else:
+            (root / 'result/build-work').mkdir(parents=True, exist_ok=True)
         with temporary_build_workspace(root) as folder:
             built = builder(root=root, workspace=Path(folder))
-            print('[7/7] 校验交付物，原子更新本地候选', flush=True)
+            print('[7/7] 核验交付物并更新本地候选', flush=True)
             receipt, record = materialize_candidate(root, built, folder)
             # Scratch payloads are not installations.
             raw = Path(built['log']).parent / 'candidate.json'
@@ -405,19 +468,24 @@ def build_current(root=ROOT, *, builder=build_candidate, install_skill=True):
         if receipt['platform'] == 'macos':
             marker = macos_candidate_marker(root)
             write_record(marker, {'candidate': str(record), 'manifest_sha256': receipt['manifest_sha256']})
-    # Only after commit and scratch-workspace cleanup is it safe to retire old
-    # delivery bytes. Failure cannot remove the current, verified candidate.
+    # The one-click path finalizes its rollback copy after the Skill is ready.
     from release_retention import retire_after_build
-    try:
-        receipt['release_retirement'] = retire_after_build(root, record)
-    except Exception as error:
-        receipt['release_retirement'] = {'status': 'requires_review', 'error': str(error)}
-        print('旧交付物清理未完成，现版保留：' + str(error), flush=True)
     try:
         receipt['project_skill_installation'] = project_skill_step(record,root,install_skill=install_skill)
     except Exception as error:
         receipt['project_skill_installation'] = {'status': 'requires_review', 'error': str(error)}
         print('项目级Skill未更新，保留原安装：' + str(error), flush=True)
+    try:
+        if (receipt.get('storage') == 'single_delivery' and
+                receipt['project_skill_installation']['status'] not in ('installed', 'already_current')):
+            receipt['release_retirement'] = {'status': 'deferred_until_acceptance', 'deleted': 0}
+        else:
+            if receipt.get('storage') == 'single_delivery':
+                write_record(record, receipt)
+            receipt['release_retirement'] = retire_after_build(root, record)
+    except Exception as error:
+        receipt['release_retirement'] = {'status': 'requires_review', 'error': str(error)}
+        print('旧交付物清理未完成，现版保留：' + str(error), flush=True)
     receipt['elapsed_seconds'] = round(time.monotonic() - started, 1)
     write_record(record, receipt)
     print('[7/7] 本地候选完成，用时' + str(receipt['elapsed_seconds']) + '秒。未安装App、同步demo或正式发布。', flush=True)
@@ -426,7 +494,9 @@ def build_current(root=ROOT, *, builder=build_candidate, install_skill=True):
         print('项目级Skill：' + installed['installation'] + '；已与本候选核对一致。', flush=True)
     for key, file in receipt['downloads'].items():
         print({'skill': 'Skill', 'dmg': 'macOS安装包', 'setup': 'Windows安装包'}[key] + '：' + file, flush=True)
-    print('离线demo：' + receipt['directory_artifacts']['demo']['path'] + '\n回执：' + str(record) +
+    demo_status = ('demo仅保留变动文件，未覆盖两份演示。' if receipt.get('storage') == 'single_delivery'
+                   else '离线demo：' + receipt['directory_artifacts']['demo']['path'])
+    print(demo_status + '\n回执：' + str(record) +
           '\n日志：' + receipt['log'] + '\n临时源码与编译目录已清理。', flush=True)
     retirement = receipt['release_retirement']
     if retirement['status'] == 'retired_permanently':
@@ -434,7 +504,10 @@ def build_current(root=ROOT, *, builder=build_candidate, install_skill=True):
     elif retirement['status'] == 'retired_recoverably':
         print('旧安装包与候选demo已移入废纸篓，可恢复；仓库仅保留现版交付。', flush=True)
     elif retirement['status'] == 'deferred_until_acceptance':
-        print('旧交付物保留，离线验收通过后再直接清理。',flush=True)
+        if receipt.get('storage') == 'single_delivery':
+            print('包内验收通过，待核对项目级Skill后清理旧包。', flush=True)
+        else:
+            print('旧交付物保留，离线验收通过后再直接清理。',flush=True)
     elif retirement['status'] == 'nothing_superseded_to_remove':
         print('仓库无待清理的旧安装包或候选demo。', flush=True)
     elif retirement['status'] == 'requires_review':
@@ -462,9 +535,16 @@ def verify_current_build(record, root=ROOT, *, check_downloads=True):
     if not record.is_relative_to(root / 'result/build-candidates') or record.name != 'candidate.json':
         raise RuntimeError('须明确指定本项目保留的候选回执')
     candidate = json.loads(record.read_text())
-    if candidate.get('schema') != 'researchhelper.current-build.v1' or candidate.get('status') != 'built_local_candidate':
+    compact = candidate.get('storage') == 'single_delivery'
+    staging = compact and not check_downloads and candidate.get('status') == 'prepared_local_candidate'
+    expected_status = 'prepared_local_candidate' if staging else 'built_local_candidate'
+    if candidate.get('schema') != 'researchhelper.current-build.v1' or candidate.get('status') != expected_status:
         raise RuntimeError('候选尚未完成本地交付')
-    if not candidate.get('temporary_workspace_removed') or Path(candidate['snapshot']).exists():
+    if staging:
+        scratch = Path(candidate['snapshot']).parent
+        if not is_owned_build_workspace(scratch, root) or scratch.resolve() != scratch:
+            raise RuntimeError('临时交付物不属于本次构建')
+    elif not candidate.get('temporary_workspace_removed') or Path(candidate['snapshot']).exists():
         raise RuntimeError('候选临时源码尚未清理')
     output = record.parent
     if Path(candidate['payload']).resolve() != output:
@@ -473,18 +553,35 @@ def verify_current_build(record, root=ROOT, *, check_downloads=True):
     if digest(manifest) != candidate['manifest_sha256']:
         raise RuntimeError('候选清单已变化')
     release = json.loads(manifest.read_text())
-    for key in ('artifacts', 'directory_artifacts', 'source_hashes', 'previous_macos_candidate'):
+    for key in ('artifacts', 'directory_artifacts', 'source_hashes', 'previous_macos_candidate', 'storage'):
         if release.get(key) != candidate.get(key):
             raise RuntimeError('候选与发行清单不一致：' + key)
-    verify_release_binding(release, output, candidate['platform'], retained=True)
+    if compact:
+        target, _ = candidate_downloads(candidate, root)
+        version = release['version']
+        names = {'dmg': f'ResearchHelper-{version}-arm64.dmg', 'skill': f'ResearchHelper-Skill-{version}.zip'}
+        if (candidate['platform'] != 'macos' or not re.fullmatch(r'\d+\.\d+\.\d+', version)
+                or set(candidate['artifacts']) != set(names) or set(candidate['directory_artifacts']) != {'demo'}
+                or candidate['directory_artifacts']['demo'].get('layout') != DEMO_DELTA):
+            raise RuntimeError('单份交付的平台或文件集合无效')
+        for key, name in names.items():
+            expected = target / name
+            if candidate['artifacts'][key]['path'] != str(expected) or candidate['downloads'][key] != str(expected):
+                raise RuntimeError('交付路径与安装包名称不符')
+        if staging:
+            # The frozen manifest always names the final paths. Only this process
+            # may substitute the same verified bytes during its offline checks.
+            candidate = dict(candidate, artifacts={key: dict(item, path=str(scratch/'downloads'/names[key]))
+                                                   for key, item in candidate['artifacts'].items()})
     for item in candidate['artifacts'].values():
         file = Path(item['path'])
-        if not file.resolve().is_relative_to(root / 'versions') or file.parent.name != item['sha256']:
+        if not compact and (not file.resolve().is_relative_to(root / 'versions') or file.parent.name != item['sha256']):
             raise RuntimeError('候选归档未绑定内容哈希')
-        if file.is_symlink() or digest(file) != item['sha256'] or file.stat().st_size != item['bytes']:
+        if file.resolve() != file or not file.is_file() or digest(file) != item['sha256'] or file.stat().st_size != item['bytes']:
             raise RuntimeError('候选归档已变化')
     for item in candidate['directory_artifacts'].values():
         verify_directory(item, output)
+    verify_release_binding(release, output, candidate['platform'], retained=True)
     if check_downloads:
         from reconcile_delivery import download_inventory
         target, expected = candidate_downloads(candidate, root)
@@ -566,6 +663,9 @@ def resumable_macos_candidate(root):
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         return None
     target, expected = candidate_downloads(candidate, root)
+    if candidate.get('storage') == 'single_delivery' and any(not (target/name).is_file() for name in expected):
+        # No permanent mirror. Rebuild a missing installer, never trust a partial download.
+        return None
     installation = candidate.get('project_skill_installation', {}).get('status')
     if installation not in ('installed', 'already_current') or not _accepted_current_candidate(root, selected):
         return selected

@@ -1,5 +1,6 @@
 {
-  "schema": "researchhelper.release-retention.v2",
+  "schema": "researchhelper.release-retention.v3",
+  "storage": "single_delivery",
   "macos": "current_candidate_only",
   "recovery": "permanent"
 }

@@ -22,7 +22,7 @@ ResearchHelper采用与OptionHelper相同的分层原则：共享源码、App、
 |data/|项目数据，不随包分发|
 |result/|研究报告、现版候选和必要验收样本|
 |dist/|当前DMG与Skill ZIP|
-|versions/|内容寻址交付物及其清单|
+|versions/|切换期间的回退文件及历史清单。macOS验收成功后自动清理已替换的旧包|
 |demo/|由主项目生成的离线展示副本|
 
 ## 一、唯一实现

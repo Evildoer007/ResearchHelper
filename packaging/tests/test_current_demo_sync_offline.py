@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('current_demo_sync', ROOT / 'packaging/demo/sync_demo.py')
 sync = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sync)
-from artifact_integrity import directory_record
+from artifact_integrity import directory_record, freeze_demo_delta
 
 
 class CurrentDemoSyncTests(unittest.TestCase):
@@ -90,6 +90,32 @@ class CurrentDemoSyncTests(unittest.TestCase):
     def contents(self):
         return [{file.relative_to(target).as_posix(): file.read_bytes() for file in target.rglob('*') if file.is_file()}
                 for target in self.targets]
+
+    def test_delta_sync_reuses_local_bytes_but_updates_both_manifests_and_desktop(self):
+        import zipfile
+        import shutil
+        payload = self.candidate_path.parent
+        (self.targets[0]/'index.html').write_bytes((self.source/'index.html').read_bytes())
+        shutil.copyfile(self.source/'manifest.json', payload/'demo-manifest.json')
+        record = freeze_demo_delta(self.source, payload)
+        self.candidate['directory_artifacts']['demo'] = record
+        with zipfile.ZipFile(record['path']) as zipped:
+            self.assertEqual(zipped.namelist(), [record['files']['public/workspace.js']])
+        shutil.rmtree(self.source)
+        self.run_sync()
+        for folder in self.targets:
+            for name, value in record['files'].items():
+                self.assertEqual(sync.digest(folder/name), value)
+            self.assertEqual(sync.digest(folder/'researchhelper-release.json'), record['files']['manifest.json'])
+            self.assertEqual((folder/'.local/private.sqlite').read_bytes(), b'private original')
+
+    def test_delta_refuses_a_modified_base_before_writing_either_copy(self):
+        payload = self.candidate_path.parent
+        (self.targets[0]/'index.html').write_bytes((self.source/'index.html').read_bytes())
+        (payload/'demo-manifest.json').write_bytes((self.source/'manifest.json').read_bytes())
+        self.candidate['directory_artifacts']['demo'] = freeze_demo_delta(self.source, payload)
+        (self.targets[0]/'index.html').write_bytes(b'local edit')
+        self.assert_rejected_unchanged()
 
     def assert_rejected_unchanged(self):
         before = self.contents()

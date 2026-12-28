@@ -103,8 +103,22 @@ def previous_macos_release(root, record, identity, replaced):
             candidate.get('directory_artifacts') != release.get('directory_artifacts')):
         raise RuntimeError('旧候选与冻结发布清单不符')
     artifacts = release['artifacts']
-    if set(artifacts) != {'dmg', 'skill'} or {row['path'] for row in artifacts.values()} != {
-            name for name in replaced if Path(name).suffix in {'.dmg', '.zip'}}:
+    if release.get('storage') == 'single_delivery':
+        # The signed-off release named dist. Only its verified rollback bytes
+        # under versions may be removed, never the new files at those names.
+        from build_current import archive_path
+        if (candidate.get('storage') != release['storage'] or
+                any(Path(row['path']).parent != root/'dist' for row in artifacts.values())):
+            raise RuntimeError('上一版下载路径与交付位置不一致')
+        artifacts = {key: dict(row, path=str(archive_path(row['path'], root, row['sha256'])))
+                     for key, row in artifacts.items()}
+        release = dict(release, artifacts=artifacts)
+    expected = {row['path'] for row in artifacts.values()}
+    actual = {name for name in replaced if Path(name).suffix in {'.dmg', '.zip'}}
+    # A deleted dist file is rebuilt, but only a file that was actually
+    # superseded can authorize deletion of its matching rollback copy.
+    if (set(artifacts) != {'dmg', 'skill'} or not actual <= expected
+            or (release.get('storage') != 'single_delivery' and actual != expected)):
         raise RuntimeError('旧候选与被替换的下载不符')
     for role, row in artifacts.items():
         archive = Path(row['path'])
@@ -116,6 +130,29 @@ def previous_macos_release(root, record, identity, replaced):
                 type(row['bytes']) is not int or row['bytes'] < 0):
             raise RuntimeError('旧归档未绑定发布路径及内容摘要')
     return path, release
+
+
+def _project_skill_rollback(root, record, source):
+    """Only the exact installation replaced during this accepted build can retire."""
+    from artifact_integrity import directory_record
+    from skill.install_project_skill import verify_installation
+    candidate = verify_candidate(record, root)
+    installed = candidate['project_skill_installation']
+    _, prior = previous_macos_release(root, record, candidate['previous_macos_candidate'],
+                                      candidate['previous_artifacts'])
+    old = prior['component_manifests']['skill']['sha256']
+    release = json.loads(record.with_name('release-manifest.json').read_bytes())
+    new = release['component_manifests']['skill']['sha256']
+    live = root / '.skills/researchhelper'
+    if (candidate.get('storage') != 'single_delivery' or not _accepted_current_candidate(root, record)
+            or installed.get('status') != 'installed' or installed.get('recovery') != str(source)
+            or installed.get('installation') != str(live) or installed.get('manifest_sha256') != new
+            or old == new or source.parent != root/'result/skill-installation-recovery'
+            or not re.fullmatch(r'ResearchHelper-project-skill-\d{8}-\d{6}-\d{6}-' + old[:12], source.name)
+            or not ordinary_path(source, root) or not ordinary_path(live, root)
+            or verify_installation(live) != new or verify_installation(source) != old):
+        raise RuntimeError('新旧Skill安装与交付清单不符，保留回退副本')
+    return directory_record(source)
 
 
 def inventory(root, record, *, include_old_demos=False, include_test_images=False,
@@ -137,6 +174,8 @@ def inventory(root, record, *, include_old_demos=False, include_test_images=Fals
         bound_archives = {row['path']: row for row in predecessor[1]['artifacts'].values()}
     # Keep an independently built other-platform delivery's exact archive too.
     for folder in (root / 'dist', root / 'result/windows-candidate'):
+        if current.get('storage') == 'single_delivery' and folder == root/'dist':
+            continue  # dist is itself protected. A matching rollback copy is expendable.
         if folder.is_symlink():
             raise RuntimeError('Download directory cannot be a symlink')
         if not folder.is_dir():
@@ -204,8 +243,9 @@ def inventory(root, record, *, include_old_demos=False, include_test_images=Fals
                 skipped.append({'path': str(path), 'reason': str(error)})
     replaced_images = None if replaced is None else {name for name in replaced
         if name not in protected and Path(name).suffix == '.dmg'}
-    if include_old_demos and (replaced_images is None or replaced_images):
-        from artifact_integrity import verify_directory
+    compact_predecessor = predecessor and predecessor[1].get('storage') == 'single_delivery'
+    if include_old_demos and (compact_predecessor or replaced_images is None or replaced_images):
+        from artifact_integrity import DEMO_DELTA, verify_directory
         records = (predecessor[0],) if predecessor else (root / 'result/build-candidates').glob('*/candidate.json')
         for old_record in records:
             if old_record.resolve() == record:
@@ -215,10 +255,20 @@ def inventory(root, record, *, include_old_demos=False, include_test_images=Fals
                     raise RuntimeError('旧候选回执无法在本地核验，保留旧Demo')
                 old = predecessor[1] if predecessor else json.loads(old_record.read_text())
                 if not isinstance(old,dict):raise RuntimeError('candidate receipt is not an object')
-                if replaced_images is not None and old.get('artifacts', {}).get('dmg', {}).get('path') not in replaced_images:
+                if (not compact_predecessor and replaced_images is not None
+                        and old.get('artifacts', {}).get('dmg', {}).get('path') not in replaced_images):
                     continue
                 demo = old['directory_artifacts']['demo']
                 path = Path(demo['path'])
+                if demo.get('layout') == DEMO_DELTA:
+                    if (path != old_record.parent/'demo-delta.zip' or not ordinary_path(path, root)
+                            or not path.exists()):
+                        continue
+                    if (not is_local_release_record(path, root) or digest(path) != demo['archive_sha256']
+                            or not _bound_demo(root, path, demo)):
+                        raise RuntimeError('上版demo差异包与清单不符')
+                    add_file(path, 'superseded_demo_delta', demo['archive_sha256'])
+                    continue
                 if path != old_record.parent / 'demo' or not ordinary_path(path, root):
                     raise RuntimeError('demo outside its own candidate')
                 if not path.exists():
@@ -237,6 +287,18 @@ def inventory(root, record, *, include_old_demos=False, include_test_images=Fals
                                 'directory': demo})
             except (KeyError, OSError, ValueError, RuntimeError, TypeError, AttributeError) as error:
                 skipped.append({'path': str(old_record), 'reason': str(error)})
+    recovery = current.get('project_skill_installation', {}).get('recovery')
+    if predecessor and current.get('storage') == 'single_delivery' and recovery:
+        try:
+            source = Path(recovery)
+            directory = _project_skill_rollback(root, record, source)
+            relative = source.relative_to(root).as_posix()
+            if any(name == relative or name.startswith(relative + '/') for name in tracked):
+                raise RuntimeError('旧Skill在Git跟踪范围内')
+            targets.append(dict(path=str(source), category='superseded_skill_installation', directory=directory,
+                                bytes=sum((source/name).stat().st_size for name in directory['files'])))
+        except (KeyError, OSError, ValueError, RuntimeError, TypeError) as error:
+            skipped.append(dict(path=str(recovery), reason=str(error)))
     return {'root': str(root), 'candidate': str(record), 'protected_archives': sorted(protected),
             'include_old_demos': include_old_demos, 'include_test_images': include_test_images,
             'include_old_apps': include_old_apps, **({'replaced_only': True} if replaced_only else {}),
@@ -254,7 +316,8 @@ def retention_policy(root):
     policy=json.loads(path.read_text())
     legacy=dict(schema='researchhelper.release-retention.v1',macos='current_candidate_only',recovery='trash')
     direct=dict(schema='researchhelper.release-retention.v2',macos='current_candidate_only',recovery='permanent')
-    if policy not in (legacy,direct):
+    compact = dict(direct, schema='researchhelper.release-retention.v3', storage='single_delivery')
+    if policy not in (legacy,direct,compact):
         raise RuntimeError('Unknown release retention policy; no cleanup performed')
     return policy
 
@@ -262,6 +325,10 @@ def retention_policy(root):
 def permanent_cleanup_enabled(root):
     policy=retention_policy(root)
     return policy is not None and policy['recovery']=='permanent'
+
+
+def single_delivery_enabled(root):
+    return (retention_policy(root) or {}).get('storage') == 'single_delivery'
 
 
 def _require_inactive(plan):
@@ -364,10 +431,19 @@ def _delete_inventory(plan,root):
                 skipped.append(dict(path=item['path'],reason='App未匹配到发布清单，保留目录'))
                 continue
             item=dict(item,release_app_manifest=manifest)
+        elif item['category'] == 'superseded_skill_installation':
+            if _project_skill_rollback(root, Path(plan['candidate']), Path(item['path'])) != item['directory']:
+                raise RuntimeError('Skill回退副本已变化，保留原件')
         elif 'directory' in item:
             if not _bound_demo(root,Path(item['path']),item['directory']):
                 skipped.append(dict(path=item['path'],reason='demo未匹配发布清单，保留目录'))
                 continue
+        elif item['category'] == 'superseded_demo_delta':
+            source = Path(item['path'])
+            demo = json.loads((source.parent/'candidate.json').read_bytes())['directory_artifacts']['demo']
+            if (source.name != 'demo-delta.zip' or demo.get('path') != str(source)
+                    or demo.get('archive_sha256') != item['sha256'] or not _bound_demo(root, source, demo)):
+                raise RuntimeError('旧demo差异包清单已变化')
         elif 'previous_macos_candidate' not in plan or item['category'] != 'superseded_archive':
             from reconcile_delivery import _archive_authority
             try:_archive_authority(Path(item['path']),Path(item['path']).name,root,item['sha256'])
@@ -399,7 +475,10 @@ def _delete_inventory(plan,root):
             entry=dict(path=str(source),category=item['category'],bytes=item['bytes'],deleted=False)
             record['deletions'].append(entry);write_record(receipt,record)
             if files is not None:_delete_known_tree(source,files,links=links)
-            else:source.unlink()
+            else:
+                source.unlink()
+                if item['category'] == 'superseded_archive' and single_delivery_enabled(root):
+                    _remove_empty_archive(source, root, item['sha256'])
             entry['deleted']=True;record['bytes_deleted']+=item['bytes'];write_record(receipt,record)
         verify_candidate(plan['candidate'],root)
         record['status']='retired_permanently'
@@ -523,14 +602,39 @@ def apply_inventory(plan, *, recovery=None):
 
 
 
-def _accepted_current_candidate(root,record):
+def _remove_empty_archive(source, root, checksum):
+    """Remove only our sidecar, and only if its directory is otherwise empty."""
+    folder = source.parent
+    metadata = folder / 'artifact.json'
+    if (folder.name != checksum or not is_local_release_record(metadata, root)
+            or set(folder.iterdir()) != {metadata}):
+        return
+    expected = dict(filename=source.name, sha256=checksum, version=folder.parent.name.removeprefix('v'),
+                    status='retained_bytes', formal_release_verified=False)
+    try:
+        if json.loads(metadata.read_bytes()) != expected:
+            return
+    except (OSError, ValueError):
+        return
+    if metadata.relative_to(root).as_posix() in _tracked_paths(root):
+        return
+    metadata.unlink()
+    for directory in (folder, folder.parent, folder.parent.parent):
+        try:
+            directory.rmdir()
+        except OSError:
+            break
+
+
+def _accepted_current_candidate(root,record,*,staged=False):
     """Require the completed, same-candidate offline receipt before auto-delete."""
     try:
         record=Path(record)
         if not is_local_release_record(record,root):return False
         candidate=json.loads(record.read_text())
+        expected_status = 'prepared_local_candidate' if staged else 'built_local_candidate'
         if (not isinstance(candidate,dict) or candidate.get('schema')!='researchhelper.current-build.v1'
-                or candidate.get('status')!='built_local_candidate'
+                or candidate.get('status')!=expected_status
                 or not re.fullmatch('[0-9a-f]{64}',str(candidate.get('manifest_sha256','')))):return False
         binding=candidate.get('postbuild_acceptance')
         if not isinstance(binding,dict) or binding.get('status')!='scoped_passed':return False
@@ -539,6 +643,10 @@ def _accepted_current_candidate(root,record):
         raw=path.read_bytes()
         if hashlib.sha256(raw).hexdigest()!=binding['sha256']:return False
         accepted=json.loads(raw)
+        if candidate.get('storage') == 'single_delivery' and (
+                not isinstance(accepted, dict) or accepted.get('production_store_touched') is not False
+                or accepted.get('model_calls') != 0 or accepted.get('real_data_requests') != 0):
+            return False
         return (isinstance(accepted,dict) and accepted.get('status')=='scoped_passed'
             and accepted.get('candidate')==str(record)
             and accepted.get('manifest_sha256')==candidate.get('manifest_sha256')
