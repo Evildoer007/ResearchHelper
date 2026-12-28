@@ -59,5 +59,22 @@ try {
       assert.equal(await page.evaluate(()=>window.selected),'12');
     }
   }
+  // Native WebKit may suspend its animation clock while the window is covered.
+  // Keyboard dismissal and the close button must work even with a paused animation.
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  await dialog.evaluate(el=>{
+    const animate=el.animate.bind(el);
+    el.animate=(...args)=>{const animation=animate(...args);animation.pause();return animation};
+  });
+  for(const method of ['escape','button']){
+    await page.locator('#origin').focus();
+    await page.keyboard.press('Control+k');
+    await dialog.locator('input').fill('行业研究 12');
+    if(method==='escape')await page.keyboard.press('Escape');
+    else await dialog.getByRole('button',{name:'关闭搜索'}).click();
+    await dialog.waitFor({state:'hidden',timeout:900});
+    assert(await page.locator('#origin').evaluate(el=>el===document.activeElement));
+    assert.equal(await page.evaluate(()=>document.querySelector('dialog[open]')),null);
+  }
   console.log('Passed composition, focus, scrolling and selection across 6 theme/viewport combinations');
 } finally {await browser.close();}

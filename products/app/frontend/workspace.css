@@ -6,6 +6,12 @@
 [data-workspace-shell][data-initializing="true"] *::after {
   transition: none !important;
 }
+/* A covered WKWebView may suspend CSS transitions mid-frame. These controls
+   show the live mode and hit targets. Keep the separate mode animation intact. */
+html[data-native-shell="macos"] [data-workspace-shell] .mode-switch--rail::before,
+html[data-native-shell="macos"] [data-workspace-shell] :is(.mode-switch button,.views button,.assistant-panel,.assistant-toggle) {
+  transition: none !important;
+}
 .document-excerpt{padding:20px 0;border-bottom:1px solid var(--line)}
 .document-excerpt__head{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px 20px}
 .document-excerpt__head strong{white-space:nowrap}.document-excerpt p{max-width:75ch;line-height:1.8;margin:12px 0}
@@ -270,7 +276,10 @@ a.library-row:hover strong{text-decoration:underline;text-underline-offset:.15em
 .task-context .operation-list button{min-height:44px;padding-inline:8px;text-align:start;font-size:14px}
 #context-summary > .button-quiet{min-height:44px;padding-inline:8px}
 #notice{display:none;position:fixed;z-index:2000;bottom:12px;left:50%;transform:translateX(-50%);max-width:calc(100vw - 24px);padding:12px 18px;background:var(--ink);color:var(--paper);border-radius:8px;font-size:13px;pointer-events:none}#notice.show{display:block}
-@media(max-width:700px){#notice{top:calc(64px + env(safe-area-inset-top,0px));bottom:auto;width:calc(100vw - 32px);overflow-wrap:anywhere}}
+@media(max-width:700px){
+  #notice{width:calc(100vw - 32px);overflow-wrap:anywhere;bottom:max(12px,env(safe-area-inset-bottom,0px))}
+  [data-workspace-shell][data-mode=chat] ~ #notice{top:calc(64px + env(safe-area-inset-top,0px));bottom:auto}
+}
 #dialog{width:min(740px,calc(100% - 32px));max-height:85vh;padding:0;border:1px solid var(--line);border-radius:24px;background:var(--paper);color:var(--ink);overflow:auto}
 #dialog::backdrop{background:#0006}
 #dialog>header{display:flex;justify-content:space-between;align-items:center;gap:16px;position:sticky;top:0;padding:16px 16px 12px 24px;background:var(--paper);border-bottom:1px solid var(--line)}

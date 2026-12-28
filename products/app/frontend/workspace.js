@@ -160,7 +160,19 @@ const messageActions=window.RHMessageActions.createMessageActions({
   canRun:()=>workspaceReady&&!leaving,
   restoreFocus:origin=>focusWorkspaceControl(origin,$('#chat-input')),
 });
-function notice(message){$('#notice').textContent=message;$('#notice').classList.add('show');clearTimeout(notice.timer);notice.timer=setTimeout(()=>$('#notice').classList.remove('show'),5500)}
+function dismissNotice(){
+  clearTimeout(notice.timer);
+  notice.task=null;
+  $('#notice').classList.remove('show');
+  $('#notice').textContent='';
+}
+function notice(message,task=null){
+  clearTimeout(notice.timer);
+  notice.task=task;
+  $('#notice').textContent=message;
+  $('#notice').classList.add('show');
+  notice.timer=setTimeout(dismissNotice,5500);
+}
 function loginURL(){const query=new URLSearchParams(location.search);query.delete('account');return '/login/index.html'+(query.size?'?'+query:'')}
 function leaveWorkspace(){
   if(leaving)return;
@@ -817,8 +829,11 @@ function switchMode(mode,trigger=null){
 function renderAssistant(){
   conversationReader.enter(conversationReadingKey());
   const readOnly=!!historical||isBackupArchive(selected);
-  const desk=artifactsOpen&&!readOnly,compact=matchMedia('(max-width:700px)').matches;
-  const region=$('.composer-dock'),panel=$('#assistant-panel'),toggle=$('[data-action="assistant-toggle"]');
+  const desk=artifactsOpen&&!readOnly,compact=compactTasks.matches;
+  const region=$('.composer-dock'),panel=$('#assistant-panel'),toggle=assistantToggle;
+  // Keep the same launcher and its handlers, outside scrollable data on phones.
+  const dock=compact&&desk?$('.workbench-head__actions'):region;
+  if(toggle.parentElement!==dock)dock.prepend(toggle);
   region.hidden=readOnly;region.classList.toggle('is-open',desk&&assistantOpen);
   assistantAvatar.setActivity(assistantActivity(selected));
   assistantAvatar.setActive(desk&&!compact&&!assistantOpen);
@@ -1162,6 +1177,7 @@ function syncTaskContextAvailability(){
   }
 }
 function render(){
+  if(notice.task&&notice.task!==deskStateKey())dismissNotice();
   if(archiveFilePanel&&!archivedFilesCurrent(archiveFilePanel)){
     if($('#dialog').open&&archiveFilePanel.content.isConnected)$('#dialog').close();
     closeArchivedFiles();
@@ -1201,7 +1217,16 @@ function render(){
   if(!hasDesk){artifactExport.updated();syncReportVersionControls();return}
   const views=$('.views');
   views.hidden=archived;
-  views.querySelectorAll('button').forEach((button,i)=>{button.setAttribute('aria-selected',String(i===stage));button.tabIndex=i===stage?0:-1});
+  // Only the active tab owns the mounted panel. WebKit also follows this
+  // relation when keyboard focus moves to a control inside the report.
+  views.querySelectorAll('[role="tab"]').forEach(button=>{
+    const current=Number(button.dataset.stage)===stage;
+    if(button.getAttribute('aria-selected')===String(current))return;
+    if(current)button.setAttribute('aria-controls','content');
+    else button.removeAttribute('aria-controls');
+    button.setAttribute('aria-selected',String(current));
+    button.tabIndex=current?0:-1;
+  });
   window.RHWorkspaceControls.syncViewIndicator();
   $('#content').setAttribute('aria-labelledby',archived?'task-title':'view-'+stage);
   if(historical){renderPane(historyView());return}
@@ -3224,7 +3249,7 @@ async function taskAction(action){
         originComposer?$('#chat-input'):originDesk?$('#view-'+stage):$('#chat-input'));
   }
 }
-const artifactExport=window.RHArtifactExport.create({notify:notice});
+const artifactExport=window.RHArtifactExport.create({notify:message=>notice(message,deskStateKey())});
 function download(name,text,mime='text/html'){return artifactExport.saveText(name,text,mime)}
 function encodeBase64(bytes){
   let binary='';

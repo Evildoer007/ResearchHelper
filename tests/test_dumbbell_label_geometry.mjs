@@ -1,10 +1,8 @@
-/* Verify actual SVG labels against their own category rows, including A4 panels. */
+/* Archived dumbbells now render as grouped bars. Check real SVG positions and source values. */
 import assert from 'node:assert/strict';
-import {createRequire} from 'node:module';
-import {writeFile,mkdir} from 'node:fs/promises';
 import path from 'node:path';
-const root=process.cwd(),output=path.join(root,'result/acceptance/report-corrections-20261101');await mkdir(output,{recursive:true});
-const {chromium}=createRequire(import.meta.url)('/Users/haoranxu/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+import {chromium} from './browser_runtime.mjs';
+const root=path.resolve(import.meta.dirname,'..');
 const browser=await chromium.launch({headless:true,channel:'chrome'}),cases=[];
 try{
  const page=await browser.newPage();const errors=[];page.on('pageerror',error=>errors.push(error.message));
@@ -19,30 +17,51 @@ try{
    const result=await page.evaluate(({width,height,data})=>{
     const node=document.getElementById('plot');node.style.cssText='width:'+width+'px;height:'+height+'px';
     const before=JSON.stringify(data),chart=echarts.init(node,null,{renderer:'svg'});
-    const option=RHVisuals.option('dumbbell',data,'research',{width,height});chart.setOption(option,true);
+    const legacy={scheme:'dumbbell',data};
+    const adapted=RHVisuals.adapt(legacy);
+    const option=RHVisuals.option(adapted.scheme,adapted.data,'research',{width,height});
+    chart.setOption(option,true);
+    const origin=node.getBoundingClientRect();
     const texts=[...node.querySelectorAll('svg text')].map(el=>{
-     const box=el.getBBox(),m=el.getCTM();return {text:el.textContent,x:box.x*m.a+box.y*m.c+m.e,y:box.x*m.b+box.y*m.d+m.f,width:box.width,height:box.height};
+     const box=el.getBoundingClientRect();
+     return {text:el.textContent,x:box.left+box.width/2-origin.left,top:box.top,bottom:box.bottom};
     });
-    const checks=[];
-    for(let row=0;row<data.pairs.length;row++){
-     const y=chart.convertToPixel({xAxisIndex:0,yAxisIndex:0},[data.pairs[row][0],row])[1];
-     const category=texts.find(item=>item.text===data.labels[row]);
-     for(let period=0;period<2;period++){
-      if(period===0&&data.pairs[row][0]===data.pairs[row][1])continue;
-      const expected=option.series[period+1].label.formatter({value:[data.pairs[row][period],row]});
-      const own=texts.filter(item=>item.text===expected&&Math.abs(item.y+item.height/2-y)<1.1);
-      checks.push({row,period,expected,matches:own.length,on_own_row:own.length===1,clear_of_category:own.length===1&&own[0].x>=category.x+category.width+4});
-     }
-    }
-    const series=option.series.slice(1).map(s=>s.data.map(item=>item.value));
-    chart.dispose();return {checks,series,input_unchanged:JSON.stringify(data)===before};
+    const categories=data.labels.map(label=>texts.find(item=>item.text===label));
+    const checks=data.labels.map((label,row)=>{
+     const category=categories[row],axisX=chart.convertToPixel({xAxisIndex:0},row);
+     const bars=option.series.map((series,period)=>{
+      const seriesData=chart.getModel().getSeriesByIndex(period).getData();
+      const rect=seriesData.getItemLayout(row);
+      const label=seriesData.getItemGraphicEl(row).getTextContent();
+      const x=rect.x+rect.width/2;
+      const expected=series.label.formatter({value:series.data[row]});
+      const matches=texts.filter(t=>t.text===expected&&Math.abs(t.x-x)<1.2);
+      return {x,expected,matches:matches.length,hidden:label.ignore,
+       clear:matches.every(t=>t.bottom<=category.top)};
+     });
+     return {label,aligned:Math.abs(category.x-axisX)<1.2&&bars[0].x<axisX&&bars[1].x>axisX,
+      bars,hideOverlap:option.series.every(s=>s.labelLayout.hideOverlap)};
+    });
+    chart.dispose();
+    return {checks,scheme:adapted.scheme,series:option.series.map(s=>[s.name,s.type,s.data]),
+     inputUnchanged:JSON.stringify(data)===before};
    },{width,height,data});
-   assert(result.input_unchanged,name+' source data changed');
-   assert.deepEqual(result.series,[0,1].map(period=>data.pairs.map((pair,row)=>[pair[period],row])));
-   assert(result.checks.every(row=>row.on_own_row&&row.clear_of_category),JSON.stringify({name,width,height,...result}));
-   cases.push({name,width,height,...result});
+   assert(result.inputUnchanged,name+' source data changed');
+   assert.equal(result.scheme,'grouped_bar');
+   assert.deepEqual(result.series,data.periods.map((period,i)=>[period,'bar',data.pairs.map(pair=>pair[i])]));
+   for(const row of result.checks){
+    const detail=JSON.stringify({name,width,height,...row});
+    assert(row.aligned&&row.bars.every(bar=>bar.clear),detail);
+    // Every label the renderer keeps must appear once over its own bar.
+    assert(row.bars.some(bar=>bar.matches===1),detail);
+    for(const bar of row.bars){
+     if(bar.hidden)assert(row.hideOverlap,detail);
+     assert.equal(bar.matches,bar.hidden?0:1,detail);
+    }
+   }
+   cases.push({name,width,height});
   }
  }
- assert.equal(errors.length,0);await writeFile(path.join(output,'endpoint-layout.json'),JSON.stringify({status:'passed',cases,model_calls:0,data_requests:0,headless:true},null,2));
- console.log(JSON.stringify({status:'passed',cases:cases.length,labels:cases.reduce((sum,row)=>sum+row.checks.length,0)}));
+ assert.deepEqual(errors,[]);
+ console.log(JSON.stringify({status:'passed',cases:cases.length}));
 }finally{await browser.close()}

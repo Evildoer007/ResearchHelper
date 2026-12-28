@@ -8,12 +8,16 @@ const code=readFileSync(path.join(root,'products/app/frontend/workspace.js'),'ut
 const start=code.indexOf('function sourceRecordName(record){');
 const end=code.indexOf('function sourceRecordButtons(task){',start);
 assert(start>=0&&end>start);
-const label=vm.runInNewContext(code.slice(start,end)+'\nsourceRecordName');
+const context=vm.createContext({window:{}});
+const dataModule=path.join(root,'products/app/frontend/ui/research-data.js');
+vm.runInContext(readFileSync(dataModule,'utf8'),context,{filename:dataModule});
+const label=vm.runInContext(code.slice(start,end)+'\nsourceRecordName',context);
 assert.equal(label({source:'official',operation:'release_catalog',parameters:{channel:'nbs_release'}}),'国家统计局发布目录');
 assert.equal(label({source:'official',operation:'release_catalog',parameters:{channel:'fed_fomc'}}),'FOMC声明目录');
 assert.equal(label({source:'official',operation:'release_catalog',parameters:{channel:'unknown'}}),'官方发布目录');
 assert.equal(label({source:'official',operation:'release_catalog'}),'官方发布目录');
 assert.equal(label({source:'official',kind:'material',operation:'release_original',snapshot:{official_origin:{title:'FOMC声明 2026-09-16'}}}),'FOMC声明 2026-09-16');
 assert.equal(label({source:'ifind',kind:'api',operation:'date_sequence'}),'iFinD 序列数据');
+assert.equal(label({source:'tinyshare',kind:'api',operation:'daily'}),'Tinyshare 日行情');
 for (const [channel,name] of [['pbc_news','中国人民银行发布目录'],['mof_news','财政部发布目录'],['cninfo','巨潮公告目录'],['hkex','披露易公告目录']]) assert.equal(label({source:'official',operation:'release_catalog',parameters:{channel}}),name);
-console.log(JSON.stringify({status:'passed',checks:10,nativeWindowOpened:false}));
+console.log(JSON.stringify({status:'passed',checks:11,nativeWindowOpened:false}));

@@ -18,34 +18,28 @@
     trigger.type='button';trigger.className='rail-task-search';
     trigger.setAttribute('aria-label','搜索任务');trigger.title='搜索任务';
     trigger.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>';
-    let destroyed=false,exiting=false,origin=null,animation=null,restoreOnClose=true,snapshot='';
+    let destroyed=false,origin=null,entrance=null,restoreOnClose=true,snapshot='';
     let composing=false,imeEscape=false;
     const isComposition=event=>composing||event.isComposing||event.keyCode===229;
-    function animate(kind,done){
-      animation?.cancel();animation=null;
-      if(matchMedia('(prefers-reduced-motion: reduce)').matches||!dialog.animate||!dialog.isConnected){done?.();return}
-      const exit=kind==='exit';
-      animation=dialog.animate(exit?[{opacity:1,transform:'scale(1)'},{opacity:0,transform:'scale(.99)'}]:[{opacity:0,transform:'translateY(4px) scale(.97)'},{opacity:1,transform:'none'}],{duration:exit?150:250,easing:'cubic-bezier(.22,1,.36,1)'});
-      const current=animation;
-      const complete=()=>{if(destroyed||animation!==current)return;animation=null;done?.()};
-      current.onfinish=complete;
-      // WebKit may defer finish events while its window is hidden. The real
-      // completion promise settles independently; identity guards prevent
-      // double completion or an old animation closing a new surface.
-      current.finished?.then(complete,()=>{});
+    function animateOpen(){
+      if(!dialog.animate||matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+      entrance=dialog.animate([
+        {opacity:0,transform:'translateY(4px) scale(.97)'},
+        {opacity:1,transform:'none'},
+      ],{duration:250,easing:'cubic-bezier(.22,1,.36,1)'});
     }
     function finishClose(restore){
-      animation?.cancel();animation=null;restoreOnClose=false;
+      // Dismiss synchronously. A covered WebKit window can pause animation
+      // callbacks indefinitely while the modal still blocks the workspace.
+      if(!dialog.open)return;
+      entrance?.cancel();entrance=null;restoreOnClose=false;
       composing=false;imeEscape=false;
-      dialog.close();dialog.inert=false;exiting=false;
+      dialog.close();
       // Own the close-to-focus transition synchronously. A queued native close
       // event must not steal focus from a newly opened surface or selection.
       if(restore&&!destroyed&&!document.querySelector('dialog[open]'))restoreFocus(origin);
     }
-    function dismiss(){
-      if(!dialog.open||exiting)return;
-      exiting=true;dialog.inert=true;animate('exit',()=>finishClose(true));
-    }
+    function dismiss(){finishClose(true)}
     function render(resetScroll=false){
       const query=input.value.trim().toLocaleLowerCase();
       const rows=entries(query),disabled=!canSelect();
@@ -74,9 +68,9 @@
       }
     }
     function open(){
-      if(destroyed||!canOpen()||exiting)return;
+      if(destroyed||!canOpen())return;
       if(document.querySelector('dialog[open]')!==dialog&&document.querySelector('dialog[open]'))return;
-      if(!dialog.open){origin=document.activeElement;beforeOpen();input.value='';composing=false;imeEscape=false;restoreOnClose=true;dialog.showModal();animate('enter')}
+      if(!dialog.open){origin=document.activeElement;beforeOpen();input.value='';composing=false;imeEscape=false;restoreOnClose=true;dialog.showModal();animateOpen()}
       render(true);input.focus({preventScroll:true});
     }
     function shortcut(event){
@@ -115,7 +109,7 @@
       }
       if(isComposition(event))return;
       imeEscape=false;
-      if(event.key!=='Tab'||exiting)return;
+      if(event.key!=='Tab')return;
       const controls=[input,close,...list.querySelectorAll('button:not(:disabled)')],first=controls[0],last=controls.at(-1);
       if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}
       else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}
@@ -130,9 +124,9 @@
     document.addEventListener('keydown',shortcut);
     return Object.freeze({
       mount(host){if(host&&!destroyed)host.append(trigger)},
-      refresh(){if(dialog.open&&!exiting)render()},
+      refresh(){if(dialog.open)render()},
       destroy(){
-        if(destroyed)return;destroyed=true;composing=false;imeEscape=false;animation?.cancel();
+        if(destroyed)return;destroyed=true;composing=false;imeEscape=false;entrance?.cancel();
         document.removeEventListener('keydown',shortcut);window.removeEventListener('researchhelper:search-tasks',open);
         dialog.close();dialog.remove();trigger.remove();origin=null;
       },
