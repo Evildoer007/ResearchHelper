@@ -41,6 +41,7 @@ class CurrentPublicationDeliveryTests(legacy.PublicationDeliveryTests):
         with TemporaryDirectory() as folder,patch.object(socket.socket,'connect',side_effect=AssertionError('Offline only')):
             for format in ('html','pdf','docx','xlsx','csv'):
                 result=export_report(self.content,ROOT,folder,profile='detailed',format=format)
+                self.assertEqual(canonical(self.content), self.original, f'{format} export mutated the report')
                 path=Path(result['path']);raw=path.read_bytes();source=Path(result['source_html'])
                 self.assertEqual(hashlib.sha256(raw).hexdigest(),result['sha256']);self.assertEqual(result['model_calls'],0)
                 self.assertTrue(result['converted_from_saved_html']);self.assertTrue(source.is_file())
@@ -67,7 +68,6 @@ class CurrentPublicationDeliveryTests(legacy.PublicationDeliveryTests):
                 if format=='csv':
                     rows=list(csv.reader(io.StringIO(raw.decode('utf-8-sig'))));self.assertEqual(len(rows),len(facts)+1)
                     for row,fact in zip(rows[1:],facts):self.assertEqual(Decimal(row[3]),Decimal(str(fact.get('raw_value',fact['value']))))
-        self.assertEqual(hashlib.sha256(legacy.CONTENT.read_bytes()).hexdigest(),self.source_hash)
 
 
 class CurrentLogicVisualUpgradeTests(visual_legacy.LogicVisualUpgradeTests):

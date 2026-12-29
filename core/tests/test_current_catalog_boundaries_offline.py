@@ -61,7 +61,12 @@ class CurrentCatalogBoundaryTests(unittest.TestCase):
         bootstrap = fixture.fixture.request('/api/bootstrap')[0]
         guides = bootstrap['research_guides']
         methods = dict(guides['questions'])
-        self.assertEqual(len(methods), 9)
+        self.assertCountEqual([title for title, _ in guides['questions']], [
+            '投资机会如何形成', '个股业绩与现金流', '个股估值与可比公司',
+            'ETF跟踪、交易与持仓', '指数贡献与市场宽度', '行业景气、估值与轮动',
+            '产业链盈利传导', '公告、政策与事件窗口', '宏观读数与政策传导', '跨市场比较与传导',
+        ])
+        self.assertIn('推翻判断的事实', methods['投资机会如何形成'])
         self.assertIn('同一份额类别', methods['ETF跟踪、交易与持仓'])
         self.assertIn('香港开市前的声明', methods['跨市场比较与传导'])
         self.assertIn('## 风险提示', guides['report'])

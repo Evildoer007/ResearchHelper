@@ -2458,8 +2458,8 @@ def _acquire_planned(engine,task):
 
 
 def _uncovered_financial_requests(task, requests):
-    """Keep a proposed financial query unless every scoped cell was read from iFinD."""
-    from .draft_sources import _financial_cell_address, _financial_request_cells
+    """Reuse scoped iFinD observations without changing the saved plan."""
+    from .draft_sources import _financial_cell_address
     from .evidence import current_query_reference
     from .financial_sources import stated_financial_input_scope
 
@@ -2482,14 +2482,46 @@ def _uncovered_financial_requests(task, requests):
     for request in requests:
         if (isinstance(request, dict) and (request.get('source'), request.get('operation'))
                 == ('ifind', 'basic_data_service')):
-            question_ids = request.get('question_ids')
-            cells = _financial_request_cells(task, request.get('parameters'))
-            if (isinstance(question_ids, list) and question_ids and all(isinstance(ident, str) for ident in question_ids)
-                    and cells and cells <= scope['cells']
-                    and all(covered[cell].issuperset(question_ids) for cell in cells)):
+            request = _missing_financial_fields(task, request, scope['cells'], covered)
+            if request is None:
                 continue
         pending.append(request)
     return pending
+
+
+def _missing_financial_fields(task, request, scope, covered):
+    """Drop a field only if all requested companies and questions have a matching observation."""
+    from .draft_sources import _financial_request_cells
+    from .financial_sources import financial_request_parameters, validate_metadata_request
+
+    questions = request.get('question_ids')
+    if not isinstance(questions, list) or not questions or not all(isinstance(q, str) for q in questions):
+        return request
+    params = request.get('parameters')
+    cells = _financial_request_cells(task, params)
+    if not cells.intersection(scope):
+        return request
+    # A resumed plan can already have fetched explanatory fields that the
+    # question never named. Reuse those too, on the exact same cell and question.
+    reused = {cell for cell in cells if cell in covered and covered[cell].issuperset(questions)}
+    if not reused:
+        return request
+
+    # Never repair a malformed or unauthorized proposal by removing a field.
+    # The normal dispatch path must still report the original error.
+    try:
+        wire = financial_request_parameters(task, 'basic_data_service', params)
+        validate_metadata_request(task, 'basic_data_service', wire)
+    except ContractError:
+        return request
+    needed = {field for _, field, _, _ in cells - reused}
+    if not needed:
+        return None
+    if 'indicators' in params:
+        narrowed = dict(params, indicators=[field for field in params['indicators'] if field in needed])
+    else:
+        narrowed = dict(params, indipara=[row for row in params['indipara'] if row['indicator'] in needed])
+    return dict(request, parameters=narrowed)
 
 
 def _acquire_mixed_latest(engine, task):
@@ -2611,12 +2643,15 @@ def _acquire_stated_research_inputs(engine, task):
     elif finance:
         from .sse_financial_overview import requests as overview_requests
 
-        # A default consolidation basis is an inference for an open study.
-        # Let the planner batch the named and explanatory fields together.
-        # The normal post-plan coverage pass still fills any omitted cells.
-        from .opportunity import requested
-        plan_first = (configured and task.get('run_mode') == 'model'
-                      and not financial_statement_labels(task['question']) and not requested(task))
+        # Resume the saved batch before fetching more cells, even if only the
+        # writing budget remains. A new plan can batch explanatory fields with
+        # named ones unless the basis is explicit or price data can avoid it.
+        from .opportunity import priced_study_scope
+        plan_first = (configured and task.get('run_mode') == 'model' and (
+            _retained_plan(task) is not None
+            or (_remaining_call(task) and not financial_statement_labels(task['question'])
+                and priced_study_scope(task, finance) is None)
+        ))
         if not plan_first and (configured or overview_requests(task, finance, set())):
             _acquire_stated_financial(engine, task, finance, use_ifind=bool(configured))
         elif not plan_first:

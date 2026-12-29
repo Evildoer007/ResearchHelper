@@ -12,12 +12,13 @@ from researchhelper.draft_analysis import PEER_NET_AFTER_GROSS, PEER_PROFIT_FIEL
 from researchhelper.draft_sources import observations
 from researchhelper.draft_visuals import FIELDS, _validated, financial_peer_tables
 from researchhelper.drafts import compose, normalize_report, source_binding
+from researchhelper.financial_sources import FINANCIAL_FIELD_NAMES
 from researchhelper.publication_content import requested_financial_statement
 from researchhelper.report_designer import design
 from researchhelper.tinyshare_sources import analysis_field
 
 
-def peer_content(*, missing=False, mixed=False, explicit_ratio=False, fields=tuple(FIELDS)):
+def peer_content(*, missing=False, mixed=False, explicit_ratio=False, fields=tuple(FINANCIAL_FIELD_NAMES)):
     task = sample()
     task.update(draft_source_reader_version=14, source_records=[], questions=[], evidence=[],
                 calculations=[], knowledge={}, gaps=[], tracking=[], theses=[], objects=['600519.SH','002594.SZ'])
@@ -80,6 +81,8 @@ def test_two_panels_preserve_all_values_and_exact_change_links(profile):
     charts = list(document['visual_sources'].values())
     assert len(charts)==2 and {item['kind'] for item in charts}=={'peer_financial_changes'}
     facts = {row['id']:row for row in content['draft']['facts']}
+    # The iFinD response must not acquire SSE-only fields from the visual catalog.
+    assert {row['field'] for row in facts.values()} == set(FINANCIAL_FIELD_NAMES)
     assert len(facts)==len(document['dataset']['rows'])==32
     basis_link = paper.get_element_by_id('logic-1').xpath('.//a[@href="#draft-basis-1"]')[0]
     basis = paper.get_element_by_id(basis_link.get('href')[1:])

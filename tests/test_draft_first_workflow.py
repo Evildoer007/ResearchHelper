@@ -630,6 +630,40 @@ class DraftFirstWorkflowTests(unittest.TestCase):
                 changes = [row for row in result['draft_report']['calculations'] if row['method']=='raw_change_v1']
                 self.assertEqual(len(changes), 0 if plan=='partial_return' else 2)
 
+    def test_strategy_plan_extends_each_prefetched_period_without_repeating_cells(self):
+        from researchhelper.draft_workflow import _missing_financial_fields
+        from researchhelper.financial_sources import financial_request_parameters
+
+        self.agent.source_credentials = {'ifind': {'access_token': 'fixture'}}
+        self.missing_financial_fields = ('fixture_projection_only',)
+        question = ('研究比亚迪002594.SZ，比较2026年与2025年上半年合并报表的营业收入、净利润和经营现金流，'
+                    '形成策略逻辑并生成报告。')
+        task = self.agent.create(question, research_mode='current', limits={'model_calls': 2})
+        result = self.agent.start(task['id'])
+        self.assertTrue(result['delivery'])
+        self.assertEqual(self.model.calls, ['draft_plan', 'draft_report'])
+        fields = ('ths_revenue_stock', 'ths_np_stock', 'ths_ncf_from_oa_stock', 'ths_operating_cost_stock')
+        expected = [(day, field) for day in ('20250630', '20260630') for field in fields]
+        submitted = [(item['indiparams'][0], item['indicator']) for row in result['source_records']
+                     if row['operation'] == 'basic_data_service' for item in row['parameters']['indipara']]
+        self.assertCountEqual(submitted, expected)
+        self.assertCountEqual([(row['period'], row['field']) for row in result['draft_report']['facts']], expected)
+
+        plan = result['draft_acquisition_checkpoint']['requests'][0]
+        original = copy.deepcopy(plan)
+        params = plan['parameters']
+        self.assertCountEqual(params['indicators'], fields)
+        known = {('002594.SZ', field, params['report_period'], '1'): set(plan['question_ids']) for field in fields[:3]}
+        wire = financial_request_parameters(result, plan['operation'], params)
+        pending = _missing_financial_fields(result, dict(plan, parameters=wire), set(known), known)
+        self.assertEqual([item['indicator'] for item in pending['parameters']['indipara']], [fields[-1]])
+        completed = {**known, ('002594.SZ', fields[-1], params['report_period'], '1'): set(plan['question_ids'])}
+        self.assertIsNone(_missing_financial_fields(result, plan, set(known), completed))
+        for other in (dict(plan, question_ids=['unrelated']), dict(plan, parameters=dict(params, statement_type='2')),
+                      dict(plan, parameters=dict(params, indicators=[*fields, fields[0]]))):
+            self.assertEqual(_missing_financial_fields(result, other, set(known), known), other)
+        self.assertEqual(plan, original)
+
     def test_direct_financial_report_uses_only_requested_fields_and_never_calls_model(self):
         from lxml import html
         from researchhelper.report_designer import render_html

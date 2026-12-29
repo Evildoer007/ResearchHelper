@@ -105,12 +105,11 @@ def evidence_tests(task, facts, calculations):
     return result
 
 
-def priced_study_ready(task, facts):
-    """Skip a paid planning round only for a closed, already observed company comparison."""
+def priced_study_scope(task, finance=None):
+    """Identify a closed financial comparison with a specified price window before fetching."""
     if (not requested(task) or task.get('research_mode') != 'current' or task.get('materials')
             or task.get('update_from') or task.get('parent') or len(task.get('questions', ())) != 1):
-        return False
-    from .draft_sources import _financial_cell_address
+        return None
     from .evidence import declared_security_codes
     from .financial_sources import stated_financial_input_scope
     from .mainland_quotes import close_windows
@@ -118,14 +117,26 @@ def priced_study_ready(task, facts):
 
     text = scope_question(task)
     if re.search(r'公告|政策|同业|同行|相对|跑赢|基准|跨市场|大盘|最新|最近|市盈|市净|估值水平|股息|分红|成交|复权收益|行业数据|订单|产销|汇率|(?i:\bpe\b|\bpb\b)', text):
-        return False
-    finance = stated_financial_input_scope(task)
+        return None
+    if finance is None:
+        finance = stated_financial_input_scope(task)
     windows = close_windows(task)
     if not finance or len(windows) != 1 or len(declared_security_codes(task)) != 1:
-        return False
+        return None
     window, = windows
     if window['start'] == window['end'] or len({cell[2] for cell in finance['cells']}) < 2:
+        return None
+    return finance, window
+
+
+def priced_study_ready(task, facts):
+    """Skip paid planning only after all required facts and price endpoints are present."""
+    from .draft_sources import _financial_cell_address
+
+    scope = priced_study_scope(task)
+    if scope is None:
         return False
+    finance, window = scope
     sources = {row['id']: row for row in task['source_records']}
     observed = {_financial_cell_address(task, fact, sources.get(fact['artifact_id']), include_alternatives=True)
                 for fact in facts if fact.get('value') is not None}
